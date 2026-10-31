@@ -50,6 +50,21 @@ UPSTREAM_DENY_PRIVATE=true
 
 鉴权：`Authorization: Bearer <TOOLS_API_KEY>` 或 `X-API-Key`。
 
+### 搜索后端
+
+`SEARCH_PROVIDER` 默认 `ddg`，可选 `searxng`（`SEARXNG_URL`）、`tavily`（`TAVILY_API_KEY`）、`parallel`。使用 [Parallel Search MCP](https://docs.parallel.ai/integrations/mcp/search-mcp) 时在**本服务**环境变量中设置并重启：
+
+```env
+SEARCH_PROVIDER=parallel
+# 可选；留空则为匿名免密钥搜索
+# PARALLEL_API_KEY=
+```
+
+- 匿名模式无需 Parallel 账号或密钥；设置 `PARALLEL_API_KEY` 后以 `Authorization: Bearer` 发送。
+- 返回字段与其他后端一致（`title` / `url` / `snippet`），主站搜索工具与 Chatflow 搜索节点无需改动。
+- `SEARCH_TIMEOUT_MS` 限制单次请求耗时，`SEARCH_MAX_RESULTS` 限制条数，`MAX_RESPONSE_BYTES` 限制上游响应体大小。
+- 与其他后端一样复用共享连接池与并发信号量；后端失败直接报错，不会静默切换。
+
 ### `POST /v1/chat/completions`
 
 OpenAI 兼容子集。用户自定义模型示例：
