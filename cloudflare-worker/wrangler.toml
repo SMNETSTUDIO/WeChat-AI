@@ -12,8 +12,10 @@ compatibility_date = "2025-07-01"
 compatibility_flags = ["nodejs_compat"]
 
 [vars]
-# Comma-separated origins, e.g. "http://1.2.3.4:8787,http://5.6.7.8:8787"
+# Comma-separated origins, e.g. "https://origin1.example.com,https://origin2.example.com"
 ORIGINS = ""
+# Timeout before upstream response headers arrive (does not cut open SSE streams)
+ORIGIN_TTFB_TIMEOUT_MS = "15000"
 # Lightweight process health (background only — does not block user requests)
 HEALTH_PATH = "/health"
 HEALTH_INTERVAL_MS = "15000"

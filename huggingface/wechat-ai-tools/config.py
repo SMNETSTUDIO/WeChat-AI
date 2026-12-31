@@ -18,6 +18,9 @@ class Settings(BaseSettings):
     )
 
     tools_api_key: str = Field(default="", alias="TOOLS_API_KEY")
+    allow_insecure_no_auth: bool = Field(default=False, alias="ALLOW_INSECURE_NO_AUTH")
+    cors_origins: str = Field(default="", alias="CORS_ORIGINS")
+    debug: bool = Field(default=False, alias="DEBUG")
 
     upstream_llm_base_url: str = Field(
         default="https://api.openai.com/v1",
@@ -30,6 +33,8 @@ class Settings(BaseSettings):
     upstream_deny_private: bool = Field(default=True, alias="UPSTREAM_DENY_PRIVATE")
     upstream_timeout_ms: int = Field(default=60_000, alias="UPSTREAM_TIMEOUT_MS")
     max_body_bytes: int = Field(default=1_048_576, alias="MAX_BODY_BYTES")
+    max_response_bytes: int = Field(default=4 * 1024 * 1024, alias="MAX_RESPONSE_BYTES")
+    max_concurrent_requests: int = Field(default=32, alias="MAX_CONCURRENT_REQUESTS")
 
     search_provider: str = Field(default="ddg", alias="SEARCH_PROVIDER")
     searxng_url: str = Field(default="", alias="SEARXNG_URL")

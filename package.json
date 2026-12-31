@@ -12,11 +12,14 @@
     "diag": "pnpm --filter @wechat-ai/api diag",
     "typecheck": "pnpm -r run typecheck",
     "test": "pnpm -r run test",
+    "accept": "node scripts/accept.mjs",
+    "cf:sync": "node scripts/sync-cf-worker.mjs",
+    "cf:check": "node scripts/sync-cf-worker.mjs --check",
     "release:pack": "node scripts/release-pack.mjs",
     "docker:build": "node scripts/docker-build.mjs",
     "docker:up": "node scripts/docker-build.mjs --up"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=22"
   }
 }

@@ -57,7 +57,7 @@ Dashboard **不能**直接上传整个 `src/` 文件夹；「Upload your static 
 | `ORIGIN_PROXY_SECRET` | Secret（可选） | 随机长串 |
 | `ADSENSE_CLIENT` | Text（可选） | 如 `ca-pub-…`；有值则注入广告脚本 |
 | `ADSENSE_ENABLED` | Text（可选） | 默认 `true`；设 `false` 关闭注入 |
-| `ADSENSE_SKIP_PATHS` | Text（可选） | 默认 `/admin,/api/,/__lb/,/cdn/,/health` |
+| `ADSENSE_SKIP_PATHS` | Text（可选） | 默认 `/admin,/app,/chatflow,/api/,/__lb/,/cdn/,/health` |
 | `ADSENSE_ADS_TXT` | Text（可选） | 自定义 `ads.txt` 全文；空则按 CLIENT 自动生成 |
 
 5. **Settings → Domains & Routes / Custom Domains** 绑定主域名  

@@ -31,8 +31,11 @@ async def openai_chat_completions(
         raise HTTPException(status_code=400, detail="invalid JSON body") from exc
     if not isinstance(body, dict):
         raise HTTPException(status_code=400, detail="body must be a JSON object")
-    if "messages" not in body:
-        raise HTTPException(status_code=400, detail="messages is required")
+    messages = body.get("messages")
+    if not isinstance(messages, list) or len(messages) == 0:
+        raise HTTPException(status_code=400, detail="messages must be a non-empty list")
+    if body.get("stream") is True:
+        raise HTTPException(status_code=400, detail="streaming is not supported")
 
     try:
         return await chat_completions(body, settings)

@@ -1,4 +1,6 @@
 .env
+.env.*
+!.env.example
 .venv
 venv
 __pycache__
@@ -10,3 +12,5 @@ __pycache__
 !README.md
 tests
 .ruff_cache
+*.pem
+*.key

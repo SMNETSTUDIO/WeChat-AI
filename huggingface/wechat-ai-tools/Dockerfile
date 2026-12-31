@@ -1,15 +1,5 @@
 # syntax=docker/dockerfile:1
 # wechat-ai-tools — Hugging Face Spaces / self-hosted Docker image
-#
-# Build:
-#   docker build -t wechat-ai-tools:latest -f huggingface/wechat-ai-tools/Dockerfile huggingface/wechat-ai-tools
-#   # or from this directory:
-#   docker build -t wechat-ai-tools:latest .
-#
-# Run:
-#   docker run --rm -p 7860:7860 --env-file .env wechat-ai-tools:latest
-#
-# HF Spaces: set SDK to Docker; Space will use this Dockerfile.
 
 FROM python:3.12-slim-bookworm
 
@@ -24,7 +14,6 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     HOST=0.0.0.0 \
     PORT=7860
 
-# Non-root user (HF Spaces compatible)
 RUN groupadd --system --gid 1000 app \
   && useradd --system --uid 1000 --gid app --create-home --home-dir /home/app app
 
@@ -40,7 +29,6 @@ USER app
 EXPOSE 7860
 
 HEALTHCHECK --interval=30s --timeout=8s --start-period=20s --retries=3 \
-  CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:7860/health', timeout=5)"
+  CMD python -c "import os, urllib.request; p = os.environ.get('PORT', '7860'); urllib.request.urlopen(f'http://127.0.0.1:{p}/health', timeout=5)"
 
-# HF Spaces and local both use PORT (default 7860)
-CMD ["sh", "-c", "uvicorn app:app --host ${HOST:-0.0.0.0} --port ${PORT:-7860}"]
+CMD ["sh", "-c", "exec uvicorn app:app --host \"${HOST:-0.0.0.0}\" --port \"${PORT:-7860}\" --workers \"${WEB_CONCURRENCY:-1}\" --limit-concurrency \"${UVICORN_LIMIT_CONCURRENCY:-64}\" --timeout-graceful-shutdown 15"]

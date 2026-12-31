@@ -16,8 +16,8 @@ jobs:
   update:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: MacRimi/repo-growth@v1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: MacRimi/repo-growth@aa67f0c60a4d2c83750b36ebaeb29198a010161b # v1
         with:
           title: WeChat-AI growth
           output: assets/repo-growth.svg

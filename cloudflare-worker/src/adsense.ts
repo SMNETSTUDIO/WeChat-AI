@@ -35,14 +35,20 @@ export function adsTxtFromClient(client: string): string {
  * where googlesyndication is unreachable), and the HTMLRewriter pass strips
  * Content-Encoding, defeating the origin's pre-compressed shells.
  */
+let cachedSkipRaw: string | undefined;
+let cachedSkipList: string[] = [];
+
 export function parseSkipPaths(env: LbEnv): string[] {
   const raw =
     env.ADSENSE_SKIP_PATHS?.trim() ||
     "/admin,/app,/chatflow,/api/,/__lb/,/cdn/,/health";
-  return raw
+  if (raw === cachedSkipRaw) return cachedSkipList;
+  cachedSkipRaw = raw;
+  cachedSkipList = raw
     .split(",")
     .map((s) => s.trim())
     .filter(Boolean);
+  return cachedSkipList;
 }
 
 export function pathSkipped(pathname: string, skips: string[]): boolean {
@@ -75,7 +81,7 @@ export function shouldInjectAdsense(
 
 /**
  * Inject AdSense loader into `<head>` of successful HTML responses.
- * Strips Content-Length / Content-Encoding because the body changes.
+ * Strips Content-Length / Content-Encoding and weakens ETag because the body changes.
  */
 export function injectAdsenseScript(
   response: Response,
@@ -83,6 +89,8 @@ export function injectAdsenseScript(
 ): Response {
   const ct = (response.headers.get("content-type") || "").toLowerCase();
   if (!ct.includes("text/html")) return response;
+  const cd = (response.headers.get("content-disposition") || "").toLowerCase();
+  if (cd.includes("attachment")) return response;
   if (response.status < 200 || response.status >= 300) return response;
 
   const safe = client.replace(/[^a-zA-Z0-9-]/g, "");
@@ -94,6 +102,11 @@ export function injectAdsenseScript(
   const headers = new Headers(response.headers);
   headers.delete("content-length");
   headers.delete("content-encoding");
+  const etag = headers.get("etag");
+  if (etag) {
+    const clean = etag.replace(/^W\//i, "").replace(/"/g, "");
+    headers.set("etag", `W/"${clean}-ads-${safe}"`);
+  }
   headers.set("X-WeChat-AI-Adsense", "1");
 
   return new HTMLRewriter()

@@ -1,24 +1,12 @@
 /**
- * Build an OTA release pack from the monorepo (file list + sha256 + bodies).
+ * Build an OTA release pack from the monorepo (file list + sha256 + optional Ed25519 signature).
  *
  *   pnpm release:pack
- *   node scripts/release-pack.mjs
- *   node scripts/release-pack.mjs --bump minor
- *   node scripts/release-pack.mjs --version 0.3.0 --out dist/release
- *   node scripts/release-pack.mjs --no-bump
- *
- * Default: bump root package.json patch (0.2.0 → 0.2.1), write it back, then pack
- * so OTA files + runtime version stay in sync without manual APP_VERSION.
- *
- * Writes:
- *   <out>/<version>/manifest.json
- *   <out>/<version>/files.json   (paths + sha + base64 for push)
- *   package.json version (unless --no-write)
+ *   node scripts/release-pack.mjs --sign-key ./ota-private.pem
  */
-import { createHash } from "node:crypto";
+import { createHash, sign } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { applyRootVersion, parseVersionArgs, repoRoot } from "./lib/version.mjs";
 
 const root = repoRoot;
@@ -47,6 +35,9 @@ const DENY_SEG = new Set([
   ".wa-backup",
   "dist",
   "coverage",
+  ".ilink",
+  "tokens",
+  "ui-shots",
 ]);
 
 const INSTALL_TRIGGERS = new Set([
@@ -74,13 +65,26 @@ function parseArgs(argv) {
     bump: parsed.bump,
     write: parsed.write,
     outDir: path.join(root, "dist", "release"),
+    signKeyFile: process.env.OTA_SIGNING_PRIVKEY_FILE || "",
     help: parsed.help,
   };
 
   for (let i = 0; i < parsed.rest.length; i++) {
     const a = parsed.rest[i];
     if (a === "--out" || a === "-o") {
-      out.outDir = path.resolve(parsed.rest[++i]);
+      const next = parsed.rest[++i];
+      if (!next) {
+        console.error(`missing value for ${a}`);
+        process.exit(1);
+      }
+      out.outDir = path.resolve(next);
+    } else if (a === "--sign-key") {
+      const next = parsed.rest[++i];
+      if (!next) {
+        console.error("missing value for --sign-key");
+        process.exit(1);
+      }
+      out.signKeyFile = path.resolve(next);
     } else {
       console.error("unknown argument:", a);
       process.exit(1);
@@ -96,6 +100,7 @@ function parseArgs(argv) {
   --version X         set exact version (implies no auto-bump)
   --no-write          do not write package.json (pack only)
   --out dir           output root (default dist/release)
+  --sign-key pem      sign manifest with Ed25519 private key PEM
 `);
     process.exit(0);
   }
@@ -109,12 +114,13 @@ function sha256(buf) {
 
 function isDenied(relPosix) {
   const lower = relPosix.toLowerCase();
-  const base = lower.split("/").pop() || "";
-  if (base.startsWith(".env")) return true;
-  if (base === ".ds_store") return true;
-  if (/\.(db|db-wal|db-shm|log|bak)$/i.test(base)) return true;
-  for (const s of lower.split("/")) {
-    if (DENY_SEG.has(s)) return true;
+  const segs = lower.split("/");
+  const base = segs[segs.length - 1] || "";
+  if (base.startsWith(".")) return true;
+  if (/\.test\.(ts|tsx|js|mjs|cjs)$/i.test(base)) return true;
+  if (/\.(db|db-wal|db-shm|sqlite|log|bak|pem|key|p12)$/i.test(base)) return true;
+  for (const s of segs) {
+    if (DENY_SEG.has(s) || (s.startsWith(".") && s !== ".")) return true;
   }
   return false;
 }
@@ -144,12 +150,29 @@ function walk(absDir, relPrefix, list) {
   }
   for (const ent of entries) {
     const name = ent.name;
-    if (DENY_SEG.has(name.toLowerCase())) continue;
+    if (DENY_SEG.has(name.toLowerCase()) || name.startsWith(".")) continue;
     const rel = (relPrefix ? `${relPrefix}/${name}` : name).replace(/\\/g, "/");
     const abs = path.join(absDir, name);
     if (ent.isDirectory()) walk(abs, rel, list);
     else if (ent.isFile() && isAllowed(rel)) list.push(rel);
   }
+}
+
+function computeSigningPayload(meta) {
+  const fileLines = meta.files
+    .map((f) => `${f.path}:${f.sha256}:${f.size}`)
+    .sort()
+    .join("\n");
+  return Buffer.from(
+    [
+      `version:${meta.version}`,
+      `createdAt:${meta.createdAt}`,
+      `requiresInstall:${meta.requiresInstall ? "1" : "0"}`,
+      `packSha256:${meta.packSha256}`,
+      fileLines,
+    ].join("\n"),
+    "utf8",
+  );
 }
 
 function main() {
@@ -216,6 +239,12 @@ function main() {
     fileCount: files.length,
   };
 
+  if (args.signKeyFile) {
+    const pem = fs.readFileSync(args.signKeyFile, "utf8");
+    const sig = sign(null, computeSigningPayload(manifest), pem);
+    manifest.signature = sig.toString("base64url");
+  }
+
   const outDir = path.join(args.outDir, version);
   fs.mkdirSync(outDir, { recursive: true });
   fs.writeFileSync(
@@ -226,6 +255,8 @@ function main() {
     path.join(outDir, "files.json"),
     JSON.stringify({
       version,
+      createdAt: manifest.createdAt,
+      signature: manifest.signature,
       files: files.map((f) => ({
         path: f.path,
         sha256: f.sha256,
@@ -236,11 +267,8 @@ function main() {
   );
 
   console.log(`Packed ${files.length} files (${totalBytes} bytes) → ${outDir}`);
-  console.log(`version=${version} packSha256=${packSha256.slice(0, 12)}…`);
+  console.log(`version=${version} packSha256=${packSha256.slice(0, 12)}… signed=${Boolean(manifest.signature)}`);
   console.log(`requiresInstall=${requiresInstall}`);
-  console.log(
-    `Next: /admin → 部署节点 → 上传通道包 → 选择 ${path.join(outDir, "files.json")}`,
-  );
 }
 
 main();

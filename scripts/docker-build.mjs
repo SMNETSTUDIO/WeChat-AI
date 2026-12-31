@@ -151,7 +151,7 @@ function main() {
   }
 
   if (peeled.pack) {
-    runNodeScript("release-pack.mjs", ["--no-bump"]);
+    runNodeScript("release-pack.mjs", ["--version", version, "--no-write"]);
     const filesJson = path.join(
       repoRoot,
       "dist",
@@ -184,7 +184,7 @@ function main() {
   console.log(`$ ${cmd.join(" ")}`);
   const r = spawnSync(cmd[0], cmd.slice(1), {
     stdio: "inherit",
-    shell: process.platform === "win32",
+    shell: false,
     env: process.env,
     cwd: repoRoot,
   });

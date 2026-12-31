@@ -41,15 +41,16 @@ COPY packages/ilink/package.json ./packages/ilink/
 COPY packages/llm/package.json ./packages/llm/
 
 # tsx is a runtime dependency of @wechat-ai/api; install all workspace packages
-RUN pnpm install --frozen-lockfile
+RUN pnpm install --frozen-lockfile && pnpm store prune
 
 # Application source (TypeScript run via tsx)
 COPY apps/api ./apps/api
 COPY packages ./packages
 COPY scripts ./scripts
 
-# Non-root user + writable home for tools
-RUN mkdir -p /home/appuser \
+# Remove test artifacts and create non-root user + writable home
+RUN find apps packages -name '*.test.ts' -delete \
+  && mkdir -p /home/appuser \
   && groupadd --system --gid 1001 nodejs \
   && useradd --system --uid 1001 --gid nodejs --home-dir /home/appuser --no-create-home appuser \
   && chown -R appuser:nodejs /app /pnpm /home/appuser

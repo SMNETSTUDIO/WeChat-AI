@@ -10,10 +10,16 @@ export interface LbEnv {
   HEALTH_PATH?: string;
   HEALTH_INTERVAL_MS?: string;
   HEALTH_TIMEOUT_MS?: string;
-  /** If "true", await probes on every request (slow — debug only) */
+  /** If "true", await probes on request when interval elapsed (slow — debug only) */
   HEALTH_ON_REQUEST?: string;
+  /** Optional TTFB timeout (ms) for proxied upstream requests before headers arrive */
+  ORIGIN_TTFB_TIMEOUT_MS?: string;
   ORIGIN_HOST_MODE?: string;
   ORIGIN_PROXY_SECRET?: string;
+  /** Optional dedicated secret for /__lb/health; defaults to ORIGIN_PROXY_SECRET */
+  LB_HEALTH_SECRET?: string;
+  /** Opt-in to fallback to X-Forwarded-For when CF-Connecting-IP is absent */
+  TRUST_XFF?: string;
   /**
    * Google AdSense client id, e.g. `ca-pub-…`.
    * When set, Worker injects adsbygoogle.js into public HTML and may serve /ads.txt.
@@ -23,7 +29,7 @@ export interface LbEnv {
   ADSENSE_ENABLED?: string;
   /**
    * Comma-separated path prefixes that never get ads.
-   * Default: /admin,/api/,/__lb/,/cdn/,/health
+   * Default: /admin,/app,/chatflow,/api/,/__lb/,/cdn/,/health
    */
   ADSENSE_SKIP_PATHS?: string;
   /** Optional full ads.txt body; if empty, generated from ADSENSE_CLIENT */
@@ -31,27 +37,54 @@ export interface LbEnv {
 }
 
 const states = new Map<string, OriginState>();
-let rr = 0;
+let rr = Math.floor(Math.random() * 1024);
 let bgProbeRunning = false;
+let cachedOriginsRaw: string | undefined;
+let cachedOriginsList: string[] = [];
+
+function isLoopbackHost(hostPort: string): boolean {
+  const bare = hostPort.replace(/\/.*$/, "").toLowerCase();
+  return (
+    bare === "localhost" ||
+    bare.startsWith("localhost:") ||
+    bare === "127.0.0.1" ||
+    bare.startsWith("127.0.0.1:") ||
+    bare === "[::1]" ||
+    bare.startsWith("[::1]:")
+  );
+}
 
 export function parseOrigins(raw: string | undefined): string[] {
-  if (!raw?.trim()) return [];
+  const norm = raw?.trim() || "";
+  if (norm === cachedOriginsRaw) return cachedOriginsList;
+  cachedOriginsRaw = norm;
+  if (!norm) {
+    cachedOriginsList = [];
+    return cachedOriginsList;
+  }
   const out: string[] = [];
-  for (const part of raw.split(/[,\n]/)) {
+  for (const part of norm.split(/[,\n]/)) {
     let s = part.trim();
     if (!s) continue;
     s = s.replace(/\/$/, "");
-    if (!/^https?:\/\//i.test(s)) s = "http://" + s;
+    if (!/^https?:\/\//i.test(s)) {
+      s = (isLoopbackHost(s) ? "http://" : "https://") + s;
+    }
     try {
-      out.push(new URL(s).origin);
+      const u = new URL(s);
+      if (u.protocol === "http:" || u.protocol === "https:") {
+        out.push(u.origin);
+      }
     } catch {
       /* skip */
     }
   }
-  return [...new Set(out)];
+  cachedOriginsList = [...new Set(out)];
+  return cachedOriginsList;
 }
 
 export function getOrCreateStates(origins: string[]): OriginState[] {
+  const allowed = new Set(origins);
   for (const url of origins) {
     if (!states.has(url)) {
       states.set(url, {
@@ -63,7 +96,7 @@ export function getOrCreateStates(origins: string[]): OriginState[] {
     }
   }
   for (const key of [...states.keys()]) {
-    if (!origins.includes(key)) states.delete(key);
+    if (!allowed.has(key)) states.delete(key);
   }
   return origins.map((u) => states.get(u)!);
 }
@@ -81,13 +114,10 @@ export async function probeOrigin(
       method: "GET",
       redirect: "manual",
       signal: ctrl.signal,
+      cf: { cacheTtl: 0, cacheEverything: false },
       headers: { Accept: "application/json, */*", "Cache-Control": "no-store" },
-    });
-    try {
-      await res.arrayBuffer();
-    } catch {
-      /* */
-    }
+    } as RequestInit);
+    await res.body?.cancel().catch(() => {});
     const ok = res.status >= 200 && res.status < 400;
     state.healthy = ok;
     state.failCount = ok ? 0 : state.failCount + 1;
