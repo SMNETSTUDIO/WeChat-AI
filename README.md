@@ -7,9 +7,9 @@
 直连腾讯 **iLink**，数据存 **PostgreSQL**（支持可选 Redis 缓存，不限平台），登录用 **LINUX DO OAuth**。
 Connects directly to Tencent **iLink**, stores data in **PostgreSQL** (with optional provider-agnostic Redis cache), and authenticates via **LINUX DO OAuth**.
 
-[功能 Features](#功能-features) · [架构 Architecture](#架构-architecture) · [快速开始 Quick Start](#快速开始-quick-start) · [文档 Docs](#文档-docs) · [许可证 License](#许可证-license)
+[功能 Features](#功能-features) · [架构 Architecture](#架构-architecture) · [快速开始 Quick Start](#快速开始-quick-start) · [文档 Docs](#文档-docs) · [广告合作 Contact](#广告合作-contact) · [许可证 License](#许可证-license)
 
-[![community](https://github.com/user-attachments/assets/653f2b6b-ee32-4f0f-abe0-1ba96e4bb473)](https://linux.do/) [![Telegram Group](https://img.shields.io/badge/Telegram-Group-blue?logo=telegram&style=flat)](https://t.me/smnet_group/105727)
+[![Official Website](https://img.shields.io/badge/Website-smnetstudio.github.io%2FWeChat--AI-0071e3?style=flat)](https://smnetstudio.github.io/WeChat-AI/) [![community](https://github.com/user-attachments/assets/653f2b6b-ee32-4f0f-abe0-1ba96e4bb473)](https://linux.do/) [![Telegram Group](https://img.shields.io/badge/Telegram-Group-blue?logo=telegram&style=flat)](https://t.me/smnet_group/105727) [![Ad & Sponsorship](https://img.shields.io/badge/Ad_%26_Sponsorship-smnetstudio%40duck.com-0969da?style=flat)](mailto:smnetstudio@duck.com)
 
 </div>
 
@@ -134,6 +134,12 @@ pnpm accept          # 离线自动化门禁 offline automated gate
   Roleplay content leaves the machine via LLM APIs; assess your own privacy posture.
 - iLink 协议以实测为准，字段可能变更；适配层见 `packages/ilink`。
   The iLink protocol is based on observed behavior and may change; the adapter lives in `packages/ilink`.
+
+## 广告合作 Contact
+
+广告投放、赞助与商务合作请联系：[smnetstudio@duck.com](mailto:smnetstudio@duck.com)
+
+For advertising, sponsorship, or business inquiries, please contact: [smnetstudio@duck.com](mailto:smnetstudio@duck.com)
 
 ## 许可证 License
 
