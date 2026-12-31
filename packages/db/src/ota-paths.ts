@@ -3,7 +3,6 @@
  * Paths are POSIX-style relative to monorepo root (no leading slash).
  */
 
-/** Exact root files included in a release pack. */
 export const OTA_ROOT_FILES = [
   "package.json",
   "pnpm-workspace.yaml",
@@ -11,7 +10,6 @@ export const OTA_ROOT_FILES = [
   "tsconfig.base.json",
 ] as const;
 
-/** Directory prefixes allowed (recursive). */
 export const OTA_DIR_PREFIXES = [
   "apps/api/",
   "packages/core/",
@@ -29,6 +27,9 @@ const DENY_SEGMENT = new Set([
   ".wa-backup",
   "dist",
   "coverage",
+  ".ilink",
+  "tokens",
+  "ui-shots",
 ]);
 
 const DENY_BASENAME = new Set([
@@ -36,11 +37,21 @@ const DENY_BASENAME = new Set([
   ".env.local",
   ".env.production",
   ".ds_store",
+  ".npmrc",
 ]);
 
-const DENY_EXT = new Set([".db", ".db-wal", ".db-shm", ".log", ".bak"]);
+const DENY_EXT = new Set([
+  ".db",
+  ".db-wal",
+  ".db-shm",
+  ".sqlite",
+  ".log",
+  ".bak",
+  ".pem",
+  ".key",
+  ".p12",
+]);
 
-/** Files that force requiresInstall when present in the changed set. */
 export const OTA_INSTALL_TRIGGER_FILES = new Set([
   "pnpm-lock.yaml",
   "package.json",
@@ -54,13 +65,13 @@ export const OTA_INSTALL_TRIGGER_FILES = new Set([
 
 /**
  * Normalize to POSIX relative path without leading `./` or `/`.
- * Returns null if path escapes or is empty.
+ * Returns null if path escapes, contains control chars, or is empty.
  */
 export function normalizeOtaPath(input: string): string | null {
   if (!input || typeof input !== "string") return null;
-  let p = input.replace(/\\/g, "/").trim();
+  if (/[\x00-\x1f\x7f]/.test(input)) return null;
+  const p = input.replace(/\\/g, "/").trim();
   if (!p || p.startsWith("/") || /^[a-zA-Z]:/.test(p)) return null;
-  // collapse ./ and //
   const parts: string[] = [];
   for (const seg of p.split("/")) {
     if (!seg || seg === ".") continue;
@@ -73,22 +84,20 @@ export function normalizeOtaPath(input: string): string | null {
 
 export function isDeniedOtaPath(relPath: string): boolean {
   const lower = relPath.toLowerCase();
-  const base = lower.split("/").pop() || "";
+  const segs = lower.split("/");
+  const base = segs[segs.length - 1] || "";
   if (DENY_BASENAME.has(base)) return true;
-  if (base.startsWith(".env")) return true;
+  if (base.startsWith(".")) return true;
+  if (/\.test\.(ts|tsx|js|mjs|cjs)$/i.test(base)) return true;
   for (const ext of DENY_EXT) {
     if (lower.endsWith(ext)) return true;
   }
-  const segs = lower.split("/");
   for (const s of segs) {
-    if (DENY_SEGMENT.has(s)) return true;
+    if (DENY_SEGMENT.has(s) || (s.startsWith(".") && s !== ".")) return true;
   }
   return false;
 }
 
-/**
- * Whether a normalized relative path may appear in an OTA pack / be written.
- */
 export function isAllowedOtaPath(relPath: string): boolean {
   const n = normalizeOtaPath(relPath);
   if (!n) return false;
@@ -98,14 +107,12 @@ export function isAllowedOtaPath(relPath: string): boolean {
 
   for (const prefix of OTA_DIR_PREFIXES) {
     if (!n.startsWith(prefix)) continue;
-    // packages/* : only package.json, tsconfig.json, and src/**
     if (prefix.startsWith("packages/")) {
       const rest = n.slice(prefix.length);
       if (rest === "package.json" || rest === "tsconfig.json") return true;
       if (rest.startsWith("src/")) return true;
       return false;
     }
-    // apps/api and scripts: all non-denied files under prefix
     return true;
   }
   return false;
@@ -117,7 +124,6 @@ export function pathRequiresInstall(relPath: string): boolean {
   return OTA_INSTALL_TRIGGER_FILES.has(n);
 }
 
-/** Validate version string for release ids (semver-ish or freeform label). */
 export function isValidReleaseVersion(v: string): boolean {
   if (!v || v.length > 64) return false;
   return /^[0-9A-Za-z][0-9A-Za-z._+-]*$/.test(v);

@@ -35,6 +35,22 @@ function normalizeBaseUrl(url: string): string {
   return url.trim().replace(/\/+$/, "");
 }
 
+function isDisallowedLiteralIp(host: string): boolean {
+  const h = host.replace(/^\[|\]$/g, "").toLowerCase();
+  if (h === "::1" || h === "::" || h.startsWith("fe8") || h.startsWith("fe9") || h.startsWith("fea") || h.startsWith("feb") || h.startsWith("fec") || h.startsWith("fc") || h.startsWith("fd") || h.startsWith("::ffff:")) {
+    return true;
+  }
+  const m = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!m) return false;
+  const [a, b] = [Number(m[1]), Number(m[2])];
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  return false;
+}
+
 function assertSafeBaseUrl(url: string): string {
   const u = normalizeBaseUrl(url);
   if (!u) throw new Error("base_url required");
@@ -47,19 +63,41 @@ function assertSafeBaseUrl(url: string): string {
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new Error("base_url must be http(s)");
   }
-  const host = (parsed.hostname || "").toLowerCase();
+  if (parsed.username || parsed.password) {
+    throw new Error("base_url must not embed credentials");
+  }
+  if (parsed.search || parsed.hash) {
+    throw new Error("base_url must not contain query or fragment");
+  }
+  const host = (parsed.hostname || "").toLowerCase().replace(/\.+$/, "");
   if (
+    !host ||
     host === "localhost" ||
-    host === "127.0.0.1" ||
-    host === "0.0.0.0" ||
+    host.endsWith(".localhost") ||
     host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    host.endsWith(".arpa") ||
     host === "metadata" ||
-    host === "metadata.google.internal"
+    host === "metadata.google.internal" ||
+    host === "metadata.tencentyun.com" ||
+    isDisallowedLiteralIp(host)
   ) {
     throw new Error("base_url host not allowed");
   }
-  // Main site still must not dial user URL; HF tools re-checks private IPs.
   return u;
+}
+
+function providerAad(ownerUserId: string, id: string): string {
+  return `llm:${ownerUserId}:${id}`;
+}
+
+function decryptProviderKey(p: UserLlmProvider, secret: string): string {
+  if (p.api_key_enc.startsWith("v2.")) {
+    return decryptSecret(p.api_key_enc, secret, {
+      aad: providerAad(p.owner_user_id, p.id),
+    });
+  }
+  return decryptSecret(p.api_key_enc, secret);
 }
 
 export function toPublicProvider(
@@ -68,7 +106,7 @@ export function toPublicProvider(
 ): UserLlmProviderPublic {
   let masked = "****";
   try {
-    masked = maskApiKey(decryptSecret(p.api_key_enc, secret));
+    masked = maskApiKey(decryptProviderKey(p, secret));
   } catch {
     masked = "****";
   }
@@ -97,7 +135,9 @@ export async function listLlmProvidersByOwner(
 ): Promise<UserLlmProvider[]> {
   const ids = await db.redis.smembers(K.llmProvidersByOwner(ownerUserId));
   if (!ids.length) return [];
-  const rows = await Promise.all(ids.map((id) => getLlmProvider(db, id)));
+  const rows = await db.mgetJson<UserLlmProvider>(
+    ids.map((id) => K.llmProvider(id)),
+  );
   return rows
     .filter((r): r is UserLlmProvider => Boolean(r))
     .sort((a, b) => (a.created_at < b.created_at ? 1 : -1));
@@ -129,7 +169,9 @@ export async function createLlmProvider(
     owner_user_id: input.ownerUserId,
     name,
     base_url: baseUrl,
-    api_key_enc: encryptSecret(apiKey, input.secret),
+    api_key_enc: encryptSecret(apiKey, input.secret, {
+      aad: providerAad(input.ownerUserId, id),
+    }),
     default_model: model,
     enabled: 1,
     created_at: now,
@@ -166,7 +208,9 @@ export async function updateLlmProvider(
     row.base_url = assertSafeBaseUrl(patch.baseUrl);
   }
   if (patch.apiKey !== undefined && patch.apiKey.trim()) {
-    row.api_key_enc = encryptSecret(patch.apiKey.trim(), patch.secret);
+    row.api_key_enc = encryptSecret(patch.apiKey.trim(), patch.secret, {
+      aad: providerAad(ownerUserId, id),
+    });
   }
   if (patch.defaultModel !== undefined) {
     const model = patch.defaultModel.trim().slice(0, 128);
@@ -200,15 +244,10 @@ export interface ResolvedUpstream {
   providerId: string;
 }
 
-/**
- * Resolve user custom upstream for a persona. Returns null → use platform LLM.
- * Caller must only use this with tools gateway (never dial baseUrl from main).
- */
 export async function resolvePersonaUpstream(
   db: RedisStore,
   opts: {
     llmProviderId: string | null | undefined;
-    /** Bot owner must own the provider */
     ownerUserId: string | null | undefined;
     secret: string;
   },
@@ -220,7 +259,7 @@ export async function resolvePersonaUpstream(
   if (row.owner_user_id !== opts.ownerUserId) return null;
   let apiKey: string;
   try {
-    apiKey = decryptSecret(row.api_key_enc, opts.secret);
+    apiKey = decryptProviderKey(row, opts.secret);
   } catch {
     return null;
   }

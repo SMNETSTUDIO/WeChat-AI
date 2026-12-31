@@ -1,12 +1,20 @@
 /**
- * Process-local TTL cache for hot Redis keys (session / user).
+ * Process-local TTL cache for hot Redis keys (session / user / prompt).
  * Cuts 1–2 remote RTTs from almost every authenticated API call.
  *
- * Not a correctness layer — always safe to miss and re-fetch Redis.
+ * Cross-node invalidation is propagated via Redis Pub/Sub (`wa:cache:inv`)
+ * whenever a RedisStore registers the subscriber.
  * Disable with REDIS_L1_CACHE=false.
  */
 
 const enabled = process.env.REDIS_L1_CACHE !== "false";
+
+function envMs(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
+}
 
 interface Entry<T> {
   value: T;
@@ -15,12 +23,14 @@ interface Entry<T> {
 
 export class TtlCache<T> {
   private map = new Map<string, Entry<T>>();
+  private inflight = new Map<string, Promise<T>>();
   private readonly ttlMs: number;
   private readonly max: number;
 
   constructor(ttlMs: number, max = 4000) {
-    this.ttlMs = Math.max(100, ttlMs);
-    this.max = Math.max(32, max);
+    const safeTtl = Number.isFinite(ttlMs) ? ttlMs : 0;
+    this.ttlMs = Math.max(100, safeTtl);
+    this.max = Math.max(32, Number.isFinite(max) ? max : 4000);
   }
 
   get(key: string): T | undefined {
@@ -31,131 +41,211 @@ export class TtlCache<T> {
       this.map.delete(key);
       return undefined;
     }
+    // Refresh recency for true LRU eviction
+    this.map.delete(key);
+    this.map.set(key, e);
     return e.value;
   }
 
   set(key: string, value: T): void {
     if (!enabled) return;
-    if (this.map.size >= this.max) {
-      // Drop oldest ~10% (Map insertion order)
-      const n = Math.ceil(this.max * 0.1);
-      let i = 0;
-      for (const k of this.map.keys()) {
-        this.map.delete(k);
-        if (++i >= n) break;
+    if (this.map.has(key)) {
+      this.map.delete(key);
+    } else if (this.map.size >= this.max) {
+      const now = Date.now();
+      for (const [k, v] of this.map) {
+        if (now > v.exp) this.map.delete(k);
+      }
+      if (this.map.size >= this.max) {
+        const n = Math.ceil(this.max * 0.1);
+        let i = 0;
+        for (const k of this.map.keys()) {
+          this.map.delete(k);
+          if (++i >= n) break;
+        }
       }
     }
     this.map.set(key, { value, exp: Date.now() + this.ttlMs });
   }
 
+  /** Single-flight read-through helper. */
+  async getOrLoad(key: string, load: () => Promise<T>): Promise<T> {
+    const hit = this.get(key);
+    if (hit !== undefined) return hit;
+    if (!enabled) return load();
+    const pending = this.inflight.get(key);
+    if (pending) return pending;
+    const p = load()
+      .then((val) => {
+        this.set(key, val);
+        return val;
+      })
+      .finally(() => {
+        if (this.inflight.get(key) === p) this.inflight.delete(key);
+      });
+    this.inflight.set(key, p);
+    return p;
+  }
+
   del(key: string): void {
     this.map.delete(key);
+    this.inflight.delete(key);
   }
 
   clear(): void {
     this.map.clear();
+    this.inflight.clear();
   }
 }
 
-/** Session sid → userId (+ createdAt). Default 45s. */
 export const sessionCache = new TtlCache<{ userId: string; createdAt?: string }>(
-  Number(process.env.REDIS_L1_SESSION_MS ?? "45000"),
+  envMs("REDIS_L1_SESSION_MS", 45_000),
   8000,
 );
 
-/** userId → User JSON shape. Default 30s. */
 export const userCache = new TtlCache<unknown>(
-  Number(process.env.REDIS_L1_USER_MS ?? "30000"),
+  envMs("REDIS_L1_USER_MS", 30_000),
   4000,
 );
 
-/** Default persona id cache. Default 60s. */
 export const defaultPersonaIdCache = new TtlCache<string | null>(
-  Number(process.env.REDIS_L1_DEFAULT_PERSONA_MS ?? "60000"),
+  envMs("REDIS_L1_DEFAULT_PERSONA_MS", 60_000),
   4,
 );
 
-/** Published prompt by personaId. Default 60s. */
 export const promptCache = new TtlCache<string | null>(
-  Number(process.env.REDIS_L1_PROMPT_MS ?? "60000"),
+  envMs("REDIS_L1_PROMPT_MS", 60_000),
   500,
 );
 
 /**
- * Single-flight TTL snapshot for whole-collection reads.
- *
- * Square listings (public personas / stickers) previously did
- * SMEMBERS + MGET(all) on *every* page / search / sort request. The set only
- * changes on publish / review, so one short-lived process snapshot serves the
- * whole page-flip session, and concurrent requests share one Redis fetch
- * instead of stampeding it.
- *
- * Multi-node note: a peer node sees a publish after at most `ttlMs`. Same
- * tradeoff already taken by promptCache / userCache above.
+ * Single-flight TTL snapshot for whole-collection reads with generation guard
+ * so invalidate() prevents stale in-flight loads from overwriting fresh state.
  */
 export class SnapshotCache<T> {
   private value: T | undefined;
   private exp = 0;
+  private gen = 0;
   private inflight: Promise<T> | null = null;
   private readonly ttlMs: number;
 
   constructor(ttlMs: number) {
-    this.ttlMs = Math.max(0, ttlMs);
+    this.ttlMs = Number.isFinite(ttlMs) ? Math.max(0, ttlMs) : 0;
   }
 
   async get(load: () => Promise<T>): Promise<T> {
     if (!enabled || this.ttlMs === 0) return load();
     if (this.value !== undefined && Date.now() < this.exp) return this.value;
     if (this.inflight) return this.inflight;
+    const myGen = this.gen;
     const p = load()
       .then((v) => {
-        this.value = v;
-        this.exp = Date.now() + this.ttlMs;
+        if (this.gen === myGen) {
+          this.value = v;
+          this.exp = Date.now() + this.ttlMs;
+        }
         return v;
       })
       .finally(() => {
-        this.inflight = null;
+        if (this.inflight === p) this.inflight = null;
       });
     this.inflight = p;
     return p;
   }
 
   invalidate(): void {
+    this.gen += 1;
     this.value = undefined;
     this.exp = 0;
+    this.inflight = null;
   }
 }
 
-/** Default TTL for public square snapshots. Keep short — listings must feel live. */
-export const SQUARE_SNAPSHOT_MS = Number(
-  process.env.REDIS_L1_SQUARE_MS ?? "10000",
-);
+export const SQUARE_SNAPSHOT_MS = envMs("REDIS_L1_SQUARE_MS", 10_000);
 
-/**
- * Super-admin id (earliest-created admin). Resolving it scans every user, and
- * /auth/me asks for it on every admin page load.
- */
 export const superAdminIdCache = new TtlCache<string | null>(
-  Number(process.env.REDIS_L1_SUPERADMIN_MS ?? "120000"),
+  envMs("REDIS_L1_SUPERADMIN_MS", 120_000),
   4,
 );
 
+export type CacheInvalidationEvent =
+  | { kind: "session"; id: string }
+  | { kind: "user"; id: string }
+  | { kind: "superadmin" }
+  | { kind: "prompt"; id: string }
+  | { kind: "default_persona" }
+  | { kind: "square" }
+  | { kind: "sticker_square" };
+
+type InvalidationHook = (ev: CacheInvalidationEvent) => void;
+const externalHooks = new Set<InvalidationHook>();
+let publisherFn: ((ev: CacheInvalidationEvent) => void) | null = null;
+
+export function registerCacheInvalidationHook(fn: InvalidationHook): () => void {
+  externalHooks.add(fn);
+  return () => externalHooks.delete(fn);
+}
+
+export function setCacheInvalidationPublisher(
+  fn: ((ev: CacheInvalidationEvent) => void) | null,
+): void {
+  publisherFn = fn;
+}
+
+export function applyCacheInvalidation(ev: CacheInvalidationEvent): void {
+  switch (ev.kind) {
+    case "session":
+      sessionCache.del(ev.id);
+      break;
+    case "user":
+      userCache.del(ev.id);
+      break;
+    case "superadmin":
+      superAdminIdCache.clear();
+      break;
+    case "prompt":
+      promptCache.del(ev.id);
+      break;
+    case "default_persona":
+      defaultPersonaIdCache.clear();
+      break;
+    default:
+      break;
+  }
+  for (const h of externalHooks) {
+    try {
+      h(ev);
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+export function broadcastCacheInvalidation(ev: CacheInvalidationEvent): void {
+  applyCacheInvalidation(ev);
+  try {
+    publisherFn?.(ev);
+  } catch {
+    /* best effort */
+  }
+}
+
 export function invalidateSuperAdminCache(): void {
-  superAdminIdCache.clear();
+  broadcastCacheInvalidation({ kind: "superadmin" });
 }
 
 export function invalidateUserCache(userId: string): void {
-  userCache.del(userId);
+  broadcastCacheInvalidation({ kind: "user", id: userId });
 }
 
 export function invalidateSessionCache(sid: string): void {
-  sessionCache.del(sid);
+  broadcastCacheInvalidation({ kind: "session", id: sid });
 }
 
 export function invalidatePromptCache(personaId: string): void {
-  promptCache.del(personaId);
+  broadcastCacheInvalidation({ kind: "prompt", id: personaId });
 }
 
 export function invalidateDefaultPersonaCache(): void {
-  defaultPersonaIdCache.clear();
+  broadcastCacheInvalidation({ kind: "default_persona" });
 }

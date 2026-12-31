@@ -3,7 +3,6 @@ import { newId, nowIso } from "./client.js";
 import { K } from "./keys.js";
 import {
   getBotAccount,
-  listBotAccounts,
   listPeers,
   listPeersForBots,
 } from "./repos.js";
@@ -101,7 +100,6 @@ export async function expandBroadcastRecipients(
       seen.add(key);
       pairs.push({ botId, peerId });
     }
-    // One MGET, like the bots branch below — was one GET per target
     const toks = await db.mgetStrings(
       pairs.map((t) => K.contextToken(t.botId, t.peerId)),
     );
@@ -117,18 +115,18 @@ export async function expandBroadcastRecipients(
 
   let botIds: string[];
   if (input.scope === "all_bots") {
-    botIds = (await listBotAccounts(db)).map((b) => b.id);
+    botIds = (await db.redis.smembers(K.botsAll)) as string[];
   } else {
     const requested = [
       ...new Set((input.botIds ?? []).map((id) => id.trim()).filter(Boolean)),
     ];
-    const found = await Promise.all(
-      requested.map(async (id) => ({ id, bot: await getBotAccount(db, id) })),
-    );
+    const flags = requested.length
+      ? await db.existsMany(requested.map((id) => K.bot(id)))
+      : [];
     botIds = [];
-    for (const row of found) {
-      if (row.bot) botIds.push(row.id);
-      else missingBots.push(row.id);
+    for (let i = 0; i < requested.length; i++) {
+      if (flags[i]) botIds.push(requested[i]!);
+      else missingBots.push(requested[i]!);
     }
   }
 
@@ -141,7 +139,6 @@ export async function expandBroadcastRecipients(
     return { recipients, skippedNoToken, missingBots };
   }
 
-  // Batch context_token presence via MGET
   const ctxKeys = peers.map((p) =>
     K.contextToken(p.bot_account_id, p.peer_id),
   );
@@ -158,6 +155,8 @@ export async function expandBroadcastRecipients(
 
   return { recipients, skippedNoToken, missingBots };
 }
+
+const BROADCAST_TTL_SEC = 30 * 24 * 3600;
 
 export async function createBroadcastJob(
   db: RedisStore,
@@ -205,13 +204,9 @@ export async function createBroadcastJob(
               peerId: t.peerId.trim(),
             }))
         : [],
-    recipients: expanded.recipients,
+    // Stored separately in K.broadcastRecipients(id) so listing/polling jobs stays tiny.
+    recipients: [],
     stats: emptyStats(expanded.recipients.length),
-    // Peers without token are pre-skipped at expand; surface as initial skipped
-    // so UI can show "will skip M" without inflating total.
-    // We keep them out of recipients (cannot send); record count in stats.skipped
-    // only when targets mode requested unreachable peers — for all_bots/bots
-    // skippedNoToken is informational via expand preview, not job.stats.
     error: null,
     startedAt: null,
     finishedAt: null,
@@ -219,24 +214,58 @@ export async function createBroadcastJob(
     cursor: 0,
   };
 
-  // For explicit targets: unreachable ones never entered recipients — count as skipped
   if (input.scope === "targets" && expanded.skippedNoToken > 0) {
     job.stats.skipped = expanded.skippedNoToken;
     job.stats.total = expanded.recipients.length + expanded.skippedNoToken;
   }
 
-  await db.setJson(K.broadcast(job.id), job);
   const history = Math.max(10, input.historyLimit ?? DEFAULT_HISTORY);
-  await db.redis.lpush(K.broadcastsAll, job.id);
-  await db.redis.ltrim(K.broadcastsAll, 0, history - 1);
-  return job;
+  await Promise.all([
+    db.setJson(K.broadcast(job.id), job, BROADCAST_TTL_SEC),
+    db.setJson(
+      K.broadcastRecipients(job.id),
+      expanded.recipients,
+      BROADCAST_TTL_SEC,
+    ),
+  ]);
+  const pipe = db.redis.pipeline();
+  pipe.lpush(K.broadcastsAll, job.id);
+  pipe.rpush(K.broadcastsPending, job.id);
+  await pipe.exec();
+
+  // Delete evicted historical jobs instead of leaving them orphaned in Redis.
+  const len = await db.redis.llen(K.broadcastsAll);
+  if (len > history) {
+    const evicted = (await db.redis.lrange(
+      K.broadcastsAll,
+      history,
+      -1,
+    )) as string[];
+    await db.redis.ltrim(K.broadcastsAll, 0, history - 1);
+    if (evicted.length) {
+      await db.del(
+        ...evicted.flatMap((id) => [
+          K.broadcast(id),
+          K.broadcastRecipients(id),
+        ]),
+      );
+    }
+  }
+  return { ...job, recipients: expanded.recipients };
 }
 
 export async function getBroadcastJob(
   db: RedisStore,
   id: string,
+  includeRecipients = true,
 ): Promise<BroadcastJob | null> {
-  return db.getJson<BroadcastJob>(K.broadcast(id));
+  const job = await db.getJson<BroadcastJob>(K.broadcast(id));
+  if (!job) return null;
+  if (includeRecipients && (!job.recipients || job.recipients.length === 0)) {
+    const recs = await db.getJson<BroadcastTarget[]>(K.broadcastRecipients(id));
+    if (Array.isArray(recs)) job.recipients = recs;
+  }
+  return job;
 }
 
 export async function saveBroadcastJob(
@@ -244,7 +273,13 @@ export async function saveBroadcastJob(
   job: BroadcastJob,
 ): Promise<void> {
   job.updatedAt = nowIso();
-  await db.setJson(K.broadcast(job.id), job);
+  const hasSeparateRecs =
+    Array.isArray(job.recipients) && job.recipients.length > 0;
+  const metaToSave = hasSeparateRecs ? { ...job, recipients: [] } : job;
+  await db.setJson(K.broadcast(job.id), metaToSave, BROADCAST_TTL_SEC);
+  if (job.status !== "pending") {
+    await db.redis.lrem(K.broadcastsPending, 0, job.id);
+  }
 }
 
 export async function listBroadcastJobs(
@@ -260,14 +295,16 @@ export async function listBroadcastJobs(
   return rows.filter((j): j is BroadcastJob => Boolean(j));
 }
 
-/** Oldest pending job (queue order: list is newest-first, so scan from end). */
+/**
+ * Lightweight poll: only reads active pointer + pending queue (2 tiny commands when idle),
+ * never downloading 100 historical recipient snapshots every 2s.
+ */
 export async function findNextPendingBroadcast(
   db: RedisStore,
 ): Promise<BroadcastJob | null> {
-  // Prefer a previously running job that still has work (crash recovery)
   const activeId = (await db.redis.get(K.broadcastActive)) as string | null;
   if (activeId) {
-    const active = await getBroadcastJob(db, activeId);
+    const active = await getBroadcastJob(db, activeId, true);
     if (
       active &&
       (active.status === "running" || active.status === "pending") &&
@@ -275,38 +312,32 @@ export async function findNextPendingBroadcast(
     ) {
       return active;
     }
+    if (!active || active.status !== "running") {
+      await db.del(K.broadcastActive);
+    }
   }
 
-  // Scan recent jobs for any running first (resume), then oldest pending
-  const ids = (await db.redis.lrange(K.broadcastsAll, 0, 99)) as string[];
-  if (!ids.length) return null;
-  const rows = await db.mgetJson<BroadcastJob>(
-    ids.map((id) => K.broadcast(id)),
-  );
-  const jobs = rows.filter((j): j is BroadcastJob => Boolean(j));
-
-  const running = jobs.find(
-    (j) =>
-      j.status === "running" &&
-      (j.cursor ?? 0) < (j.recipients?.length ?? 0),
-  );
-  if (running) return running;
-
-  // Pending: process oldest first (list is newest-first → reverse)
-  for (let i = jobs.length - 1; i >= 0; i--) {
-    const j = jobs[i]!;
-    if (j.status === "pending") return j;
+  for (let i = 0; i < 10; i++) {
+    const nextId = (await db.redis.lindex(
+      K.broadcastsPending,
+      0,
+    )) as string | null;
+    if (!nextId) return null;
+    const job = await getBroadcastJob(db, nextId, true);
+    if (!job || job.status !== "pending") {
+      await db.redis.lrem(K.broadcastsPending, 0, nextId);
+      continue;
+    }
+    return job;
   }
   return null;
 }
 
 export async function hasRunningBroadcast(db: RedisStore): Promise<boolean> {
-  const ids = (await db.redis.lrange(K.broadcastsAll, 0, 49)) as string[];
-  if (!ids.length) return false;
-  const rows = await db.mgetJson<BroadcastJob>(
-    ids.map((id) => K.broadcast(id)),
-  );
-  return rows.some((j) => j?.status === "running");
+  const activeId = (await db.redis.get(K.broadcastActive)) as string | null;
+  if (!activeId) return false;
+  const active = await db.getJson<BroadcastJob>(K.broadcast(activeId));
+  return active?.status === "running";
 }
 
 export async function tryAcquireBroadcastLock(
@@ -331,15 +362,13 @@ export async function renewBroadcastLock(
   workerId: string,
   ttlSec = 60,
 ): Promise<boolean> {
-  const cur = await db.redis.get(K.broadcastLock(jobId));
-  if (cur !== workerId) return false;
-  await db.redis.set(
+  const { atomicRenewLock } = await import("./lua.js");
+  return atomicRenewLock(
+    db,
     K.broadcastLock(jobId),
     workerId,
-    "EX",
     Math.max(15, ttlSec),
   );
-  return true;
 }
 
 export async function releaseBroadcastLock(
@@ -348,8 +377,9 @@ export async function releaseBroadcastLock(
   workerId?: string,
 ): Promise<void> {
   if (workerId) {
-    const cur = await db.redis.get(K.broadcastLock(jobId));
-    if (cur && cur !== workerId) return;
+    const { atomicReleaseLock } = await import("./lua.js");
+    await atomicReleaseLock(db, K.broadcastLock(jobId), workerId);
+    return;
   }
   await db.del(K.broadcastLock(jobId));
 }
@@ -369,7 +399,7 @@ export async function cancelBroadcastJob(
   db: RedisStore,
   jobId: string,
 ): Promise<BroadcastJob | null> {
-  const job = await getBroadcastJob(db, jobId);
+  const job = await getBroadcastJob(db, jobId, false);
   if (!job) return null;
   if (job.status !== "pending" && job.status !== "running") {
     throw new Error(`cannot cancel job in status ${job.status}`);

@@ -14,3 +14,4 @@ export * from "./seed.js";
 export * from "./worker-fleet.js";
 export * from "./ota-paths.js";
 export * from "./ota-repos.js";
+export * from "./lua.js";

@@ -109,10 +109,9 @@ export async function consumeBindCode(
 ): Promise<BindCodeRecord | null> {
   const rawCode = code.trim().toUpperCase();
   if (!rawCode) return null;
-  const key = K.bindCode(rawCode);
-  const raw = await db.redis.get(key);
+  const { atomicGetDel } = await import("./lua.js");
+  const raw = await atomicGetDel(db, K.bindCode(rawCode));
   if (!raw) return null;
-  await db.redis.del(key);
   try {
     return JSON.parse(raw) as BindCodeRecord;
   } catch {
@@ -303,6 +302,8 @@ export async function createConnectRequest(
     createdAt: nowIso(),
   };
   const ttl = Math.max(30, ttlSec);
+  // Write payload first so a concurrent reader never sees a dangling pointer and deletes it.
+  await db.setJson(K.connectReq(request.id), request, ttl);
 
   const fromOk = await db.redis.set(
     K.connectFrom(from.botId, from.peerId),
@@ -311,7 +312,10 @@ export async function createConnectRequest(
     ttl,
     "NX",
   );
-  if (fromOk !== "OK") return { ok: false, reason: "race" };
+  if (fromOk !== "OK") {
+    await db.del(K.connectReq(request.id));
+    return { ok: false, reason: "race" };
+  }
 
   const toOk = await db.redis.set(
     K.connectTo(to.botId, to.peerId),
@@ -321,11 +325,10 @@ export async function createConnectRequest(
     "NX",
   );
   if (toOk !== "OK") {
-    await db.del(K.connectFrom(from.botId, from.peerId));
+    await db.del(K.connectReq(request.id), K.connectFrom(from.botId, from.peerId));
     return { ok: false, reason: "race" };
   }
 
-  await db.setJson(K.connectReq(request.id), request, ttl);
   return { ok: true, request };
 }
 
@@ -468,11 +471,8 @@ export async function incrP2PRequestDay(
   botId: string,
   peerId: string,
 ): Promise<number> {
-  const day = dayKey();
-  const key = K.p2pRequestDay(botId, peerId, day);
-  const n = await db.redis.incr(key);
-  if (n === 1) await db.redis.expire(key, 48 * 3600);
-  return n;
+  const { atomicIncrWithTtl } = await import("./lua.js");
+  return atomicIncrWithTtl(db, K.p2pRequestDay(botId, peerId, dayKey()), 48 * 3600);
 }
 
 export async function getP2PRequestDayCount(
@@ -536,7 +536,8 @@ export async function listBlockedUserIds(
 }
 
 /**
- * End P2P sessions / requests between two LINUX DO users (if both have binds).
+ * End P2P sessions / requests ONLY between userIdA and userIdB — never touch
+ * either user's active chats or requests with unrelated third parties.
  */
 async function endRelationsBetweenUsers(
   db: RedisStore,
@@ -547,15 +548,46 @@ async function endRelationsBetweenUsers(
     getBindByUser(db, userIdA),
     getBindByUser(db, userIdB),
   ]);
-  if (bindA) await endSessionsAndRequestsForPeer(db, bindA.botId, bindA.peerId);
-  if (bindB) await endSessionsAndRequestsForPeer(db, bindB.botId, bindB.peerId);
+  if (!bindA && !bindB) return;
+  const isPair = (x: PeerIdentity, y: PeerIdentity) => {
+    const match = (p: PeerIdentity, q: PeerIdentity) =>
+      (p.userId === userIdA && q.userId === userIdB) ||
+      (p.userId === userIdB && q.userId === userIdA);
+    if (match(x, y)) return true;
+    if (!bindA || !bindB) return false;
+    const isA = (p: PeerIdentity) => p.botId === bindA.botId && p.peerId === bindA.peerId;
+    const isB = (p: PeerIdentity) => p.botId === bindB.botId && p.peerId === bindB.peerId;
+    return (isA(x) && isB(y)) || (isB(x) && isA(y));
+  };
+
+  const candidates = [bindA, bindB].filter((b): b is UserWechatBind => Boolean(b));
+  const seenSess = new Set<string>();
+  const seenReq = new Set<string>();
+  for (const b of candidates) {
+    const [sess, outReq, inReq] = await Promise.all([
+      getP2PSessionForPeer(db, b.botId, b.peerId),
+      getOutboundRequest(db, b.botId, b.peerId),
+      getInboundRequest(db, b.botId, b.peerId),
+    ]);
+    if (sess && !seenSess.has(sess.id) && isPair(sess.a, sess.b)) {
+      seenSess.add(sess.id);
+      await deleteP2PSession(db, sess);
+    }
+    if (outReq && !seenReq.has(outReq.id) && isPair(outReq.from, outReq.to)) {
+      seenReq.add(outReq.id);
+      await deleteConnectRequest(db, outReq);
+    }
+    if (inReq && !seenReq.has(inReq.id) && isPair(inReq.from, inReq.to)) {
+      seenReq.add(inReq.id);
+      await deleteConnectRequest(db, inReq);
+    }
+  }
 }
 
 // ── Accept helper ──────────────────────────────────────
 
 /**
- * Accept inbound request: delete request, create session.
- * Returns null if request gone / not for this peer.
+ * Atomically consume inbound request and create session.
  */
 export async function acceptConnectRequest(
   db: RedisStore,
@@ -566,16 +598,22 @@ export async function acceptConnectRequest(
   | { ok: true; session: P2PSession; request: ConnectRequest }
   | { ok: false; reason: "no_request" | "not_target" }
 > {
-  const request = await getInboundRequest(db, botId, peerId);
-  if (!request) return { ok: false, reason: "no_request" };
+  const { atomicGetDel } = await import("./lua.js");
+  const reqId = await atomicGetDel(db, K.connectTo(botId, peerId));
+  if (!reqId) return { ok: false, reason: "no_request" };
+  const rawReq = await atomicGetDel(db, K.connectReq(reqId));
+  if (!rawReq) return { ok: false, reason: "no_request" };
+  let request: ConnectRequest;
+  try {
+    request = JSON.parse(rawReq) as ConnectRequest;
+  } catch {
+    return { ok: false, reason: "no_request" };
+  }
+  await db.del(K.connectFrom(request.from.botId, request.from.peerId));
   if (request.to.botId !== botId || request.to.peerId !== peerId) {
     return { ok: false, reason: "not_target" };
   }
 
-  // Clear request first so neither side can double-accept
-  await deleteConnectRequest(db, request);
-
-  // Ensure no leftover session on either side
   const [sa, sb] = await Promise.all([
     getP2PSessionForPeer(db, request.from.botId, request.from.peerId),
     getP2PSessionForPeer(db, request.to.botId, request.to.peerId),

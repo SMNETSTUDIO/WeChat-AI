@@ -5,17 +5,21 @@ const scryptAsync = promisify(scrypt) as (
   password: string,
   salt: Buffer,
   keylen: number,
-  options: { N: number; r: number; p: number },
+  options: { N: number; r: number; p: number; maxmem?: number },
 ) => Promise<Buffer>;
 
-const DEFAULT_N = 16384;
+const DEFAULT_N = 32768;
 const DEFAULT_R = 8;
 const DEFAULT_P = 1;
 const KEYLEN = 32;
 const SALT_LEN = 16;
-const MAX_PASSWORD_LEN = 128;
+export const MAX_PASSWORD_LEN = 128;
 
-/** Encoded: scrypt$N$r$p$saltB64$urlsafe$hashB64$urlsafe */
+const MAX_SCRYPT_N = 131072;
+const MAX_SCRYPT_R = 16;
+const MAX_SCRYPT_P = 4;
+
+/** Encoded: scrypt$N$r$p$saltB64url$hashB64url */
 export function assertPasswordPolicy(
   plain: string,
   minLength = 8,
@@ -48,34 +52,61 @@ function fromB64url(s: string): Buffer {
   return Buffer.from(b64, "base64");
 }
 
+function isPowerOfTwo(n: number): boolean {
+  return Number.isInteger(n) && n > 0 && (n & (n - 1)) === 0;
+}
+
 export async function hashPassword(plain: string): Promise<string> {
-  assertPasswordPolicy(plain, 1); // length already checked by caller typically
+  assertPasswordPolicy(plain, 1);
   const salt = randomBytes(SALT_LEN);
   const hash = await scryptAsync(plain, salt, KEYLEN, {
     N: DEFAULT_N,
     r: DEFAULT_R,
     p: DEFAULT_P,
+    maxmem: 256 * DEFAULT_N * DEFAULT_R,
   });
   return `scrypt$${DEFAULT_N}$${DEFAULT_R}$${DEFAULT_P}$${b64url(salt)}$${b64url(hash)}`;
 }
 
 /**
- * Constant-time-ish verify. Returns false on any parse/mismatch error.
+ * Constant-time verify with strict scrypt parameter bounds and password cap.
  */
 export async function verifyPassword(
   plain: string,
   encoded: string | null | undefined,
 ): Promise<boolean> {
-  if (!plain || !encoded || typeof encoded !== "string") return false;
+  if (
+    !plain ||
+    typeof plain !== "string" ||
+    plain.length > MAX_PASSWORD_LEN ||
+    !encoded ||
+    typeof encoded !== "string"
+  ) {
+    return false;
+  }
   const parts = encoded.split("$");
   if (parts.length !== 6 || parts[0] !== "scrypt") return false;
   const N = Number(parts[1]);
   const r = Number(parts[2]);
   const p = Number(parts[3]);
-  if (!Number.isFinite(N) || !Number.isFinite(r) || !Number.isFinite(p)) {
+  if (
+    !Number.isInteger(N) ||
+    !Number.isInteger(r) ||
+    !Number.isInteger(p) ||
+    !isPowerOfTwo(N)
+  ) {
     return false;
   }
-  if (N < 1024 || N > 1 << 20 || r < 1 || p < 1) return false;
+  if (
+    N < 1024 ||
+    N > MAX_SCRYPT_N ||
+    r < 1 ||
+    r > MAX_SCRYPT_R ||
+    p < 1 ||
+    p > MAX_SCRYPT_P
+  ) {
+    return false;
+  }
   let salt: Buffer;
   let expected: Buffer;
   try {
@@ -84,9 +115,14 @@ export async function verifyPassword(
   } catch {
     return false;
   }
-  if (!salt.length || !expected.length) return false;
+  if (!salt.length || expected.length !== KEYLEN) return false;
   try {
-    const actual = await scryptAsync(plain, salt, expected.length, { N, r, p });
+    const actual = await scryptAsync(plain, salt, expected.length, {
+      N,
+      r,
+      p,
+      maxmem: 256 * N * r,
+    });
     if (actual.length !== expected.length) return false;
     return timingSafeEqual(actual, expected);
   } catch {
@@ -94,7 +130,12 @@ export async function verifyPassword(
   }
 }
 
-/** Dummy hash for constant-time path when user missing */
+let cachedDummyHash: Promise<string> | null = null;
+
+/** Memoized dummy hash for constant-time path when user missing. */
 export async function dummyPasswordHash(): Promise<string> {
-  return hashPassword("dummy-password-for-timing-" + "x".repeat(16));
+  if (!cachedDummyHash) {
+    cachedDummyHash = hashPassword("dummy-password-for-timing-" + "x".repeat(16));
+  }
+  return cachedDummyHash;
 }

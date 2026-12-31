@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, createPublicKey, sign, verify } from "node:crypto";
 import type { RedisStore } from "./client.js";
 import { nowIso } from "./client.js";
 import { K } from "./keys.js";
@@ -11,12 +11,15 @@ import {
 
 /** ~384 KiB raw per chunk — safe for Upstash / pipeline sizes. */
 export const OTA_BLOB_CHUNK_BYTES = 384 * 1024;
+const OTA_BLOB_PIPE_BATCH = 4;
 
 /** Keep last N release versions in index. */
 export const OTA_RELEASE_HISTORY = 20;
 
 /** Update job / status TTL (seconds). */
 export const OTA_JOB_TTL_SEC = 30 * 60;
+
+const SHA256_RE = /^[a-f0-9]{64}$/;
 
 export interface ReleaseFileEntry {
   path: string;
@@ -34,6 +37,8 @@ export interface ReleaseMeta {
   /** Hash of sorted "path:sha256" lines for integrity */
   packSha256: string;
   fileCount: number;
+  /** Optional base64url Ed25519 signature over computeReleaseSigningPayload(meta) */
+  signature?: string;
 }
 
 export interface ReleaseBlobMeta {
@@ -56,7 +61,6 @@ export interface NodeUpdateJob {
   requestedAt: string;
   requestedBy?: string | null;
   requestedByUsername?: string | null;
-  /** Force re-apply even if already on version */
   force?: boolean;
 }
 
@@ -85,8 +89,61 @@ export function computePackSha256(files: ReleaseFileEntry[]): string {
   return createHash("sha256").update(lines, "utf8").digest("hex");
 }
 
+export function computeReleaseSigningPayload(meta: ReleaseMeta): Buffer {
+  const fileLines = [...meta.files]
+    .map((f) => `${f.path}:${f.sha256}:${f.size}`)
+    .sort()
+    .join("\n");
+  return Buffer.from(
+    [
+      `version:${meta.version}`,
+      `createdAt:${meta.createdAt}`,
+      `requiresInstall:${meta.requiresInstall ? "1" : "0"}`,
+      `packSha256:${meta.packSha256}`,
+      fileLines,
+    ].join("\n"),
+    "utf8",
+  );
+}
+
+export function signReleaseMeta(meta: ReleaseMeta, privateKeyPem: string): string {
+  return sign(null, computeReleaseSigningPayload(meta), privateKeyPem).toString("base64url");
+}
+
+export function verifyReleaseMetaSignature(
+  meta: ReleaseMeta,
+  publicKeyRaw: string,
+): boolean {
+  const sigB64 = (meta.signature || "").trim();
+  const raw = (publicKeyRaw || "").trim();
+  if (!sigB64 || !raw) return false;
+  try {
+    const key = raw.includes("BEGIN PUBLIC KEY")
+      ? createPublicKey(raw)
+      : createPublicKey({
+          key: Buffer.from(raw, "base64url"),
+          format: "der",
+          type: "spki",
+        });
+    return verify(
+      null,
+      computeReleaseSigningPayload(meta),
+      key,
+      Buffer.from(sigB64, "base64url"),
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function sha256Buffer(buf: Buffer): string {
   return createHash("sha256").update(buf).digest("hex");
+}
+
+function assertSha256(raw: string): string {
+  const h = (raw || "").trim().toLowerCase();
+  if (!SHA256_RE.test(h)) throw new Error("invalid_sha256");
+  return h;
 }
 
 export function buildReleaseMeta(input: {
@@ -94,6 +151,7 @@ export function buildReleaseMeta(input: {
   files: ReleaseFileEntry[];
   createdBy?: string | null;
   createdAt?: string;
+  signature?: string;
 }): ReleaseMeta {
   const version = input.version.trim();
   if (!isValidReleaseVersion(version)) {
@@ -105,7 +163,7 @@ export function buildReleaseMeta(input: {
     if (!p || !isAllowedOtaPath(p)) {
       throw new Error(`path_not_allowed:${f.path}`);
     }
-    if (!/^[a-f0-9]{64}$/i.test(f.sha256)) {
+    if (!SHA256_RE.test(f.sha256.toLowerCase())) {
       throw new Error(`invalid_sha256:${f.path}`);
     }
     if (!Number.isFinite(f.size) || f.size < 0) {
@@ -118,7 +176,6 @@ export function buildReleaseMeta(input: {
     });
   }
   files.sort((a, b) => a.path.localeCompare(b.path));
-  // dedupe paths
   for (let i = 1; i < files.length; i++) {
     if (files[i]!.path === files[i - 1]!.path) {
       throw new Error(`duplicate_path:${files[i]!.path}`);
@@ -135,6 +192,7 @@ export function buildReleaseMeta(input: {
     totalBytes,
     packSha256: computePackSha256(files),
     fileCount: files.length,
+    ...(input.signature ? { signature: input.signature } : {}),
   };
 }
 
@@ -149,7 +207,7 @@ export async function getReleaseMeta(
   version: string,
 ): Promise<ReleaseMeta | null> {
   const v = version.trim();
-  if (!v) return null;
+  if (!v || !isValidReleaseVersion(v)) return null;
   return db.getJson<ReleaseMeta>(K.releaseMeta(v));
 }
 
@@ -182,7 +240,9 @@ export async function blobExists(
   db: RedisStore,
   sha256: string,
 ): Promise<boolean> {
-  return (await db.redis.exists(K.releaseBlobMeta(sha256.toLowerCase()))) === 1;
+  const h = (sha256 || "").trim().toLowerCase();
+  if (!SHA256_RE.test(h)) return false;
+  return (await db.redis.exists(K.releaseBlobMeta(h))) === 1;
 }
 
 export async function putBlobChunks(
@@ -190,7 +250,7 @@ export async function putBlobChunks(
   sha256: string,
   data: Buffer,
 ): Promise<ReleaseBlobMeta> {
-  const hash = sha256.toLowerCase();
+  const hash = assertSha256(sha256);
   if (sha256Buffer(data) !== hash) {
     throw new Error("blob_sha256_mismatch");
   }
@@ -198,27 +258,30 @@ export async function putBlobChunks(
     const existing = await db.getJson<ReleaseBlobMeta>(K.releaseBlobMeta(hash));
     if (existing) return existing;
   }
-  // empty file: one empty chunk
   const n =
     data.length === 0
       ? 1
       : Math.ceil(data.length / OTA_BLOB_CHUNK_BYTES);
-  const pipe = db.redis.pipeline();
-  for (let i = 0; i < n; i++) {
-    const start = i * OTA_BLOB_CHUNK_BYTES;
-    const slice =
-      data.length === 0
-        ? Buffer.alloc(0)
-        : data.subarray(start, start + OTA_BLOB_CHUNK_BYTES);
-    pipe.set(K.releaseBlobChunk(hash, i), slice);
+  // Write chunks in small bounded pipeline batches to stay well within Upstash payload limits.
+  for (let startIdx = 0; startIdx < n; startIdx += OTA_BLOB_PIPE_BATCH) {
+    const pipe = db.redis.pipeline();
+    const endIdx = Math.min(n, startIdx + OTA_BLOB_PIPE_BATCH);
+    for (let i = startIdx; i < endIdx; i++) {
+      const start = i * OTA_BLOB_CHUNK_BYTES;
+      const slice =
+        data.length === 0
+          ? Buffer.alloc(0)
+          : data.subarray(start, start + OTA_BLOB_CHUNK_BYTES);
+      pipe.set(K.releaseBlobChunk(hash, i), slice);
+    }
+    await pipe.exec();
   }
   const meta: ReleaseBlobMeta = {
     sha256: hash,
     size: data.length,
     chunks: n,
   };
-  pipe.set(K.releaseBlobMeta(hash), JSON.stringify(meta));
-  await pipe.exec();
+  await db.setJson(K.releaseBlobMeta(hash), meta);
   return meta;
 }
 
@@ -226,35 +289,48 @@ export async function getBlob(
   db: RedisStore,
   sha256: string,
 ): Promise<Buffer | null> {
-  const hash = sha256.toLowerCase();
+  const hash = (sha256 || "").trim().toLowerCase();
+  if (!SHA256_RE.test(hash)) return null;
   const meta = await db.getJson<ReleaseBlobMeta>(K.releaseBlobMeta(hash));
   if (!meta || meta.chunks < 1) return null;
-  const parts: Buffer[] = [];
-  for (let i = 0; i < meta.chunks; i++) {
-    const buf = await db.redis.getBuffer(K.releaseBlobChunk(hash, i));
-    if (buf == null) return null;
-    parts.push(Buffer.isBuffer(buf) ? buf : Buffer.from(buf));
+  const parts: Buffer[] = new Array(meta.chunks);
+  for (let startIdx = 0; startIdx < meta.chunks; startIdx += OTA_BLOB_PIPE_BATCH) {
+    const pipe = db.redis.pipeline();
+    const endIdx = Math.min(meta.chunks, startIdx + OTA_BLOB_PIPE_BATCH);
+    for (let i = startIdx; i < endIdx; i++) {
+      pipe.getBuffer(K.releaseBlobChunk(hash, i));
+    }
+    const res = await pipe.exec();
+    for (let i = 0; i < endIdx - startIdx; i++) {
+      const row = res?.[i];
+      if (!row || row[0] || row[1] == null) return null;
+      const buf = row[1];
+      parts[startIdx + i] = Buffer.isBuffer(buf) ? buf : Buffer.from(buf as ArrayBuffer);
+    }
   }
-  const data = Buffer.concat(parts);
+  const data = Buffer.concat(parts, meta.size);
   if (data.length !== meta.size) return null;
   if (sha256Buffer(data) !== hash) return null;
   return data;
 }
 
-/**
- * Register release meta + set as current. Blobs must already exist for all files.
- */
 export async function publishRelease(
   db: RedisStore,
   meta: ReleaseMeta,
   opts?: { setCurrent?: boolean },
 ): Promise<void> {
+  if (!isValidReleaseVersion(meta.version)) {
+    throw new Error("invalid_version");
+  }
   const setCurrent = opts?.setCurrent !== false;
-  // verify blobs present
+  // Batch existence verification in 1-2 RTTs instead of N sequential calls.
+  const flags = await db.existsMany(
+    meta.files.map((f) => K.releaseBlobMeta(assertSha256(f.sha256))),
+  );
   const missing: string[] = [];
-  for (const f of meta.files) {
-    if (!(await blobExists(db, f.sha256))) {
-      missing.push(f.path);
+  for (let i = 0; i < meta.files.length; i++) {
+    if (!flags[i]) {
+      missing.push(meta.files[i]!.path);
       if (missing.length >= 10) break;
     }
   }
@@ -264,17 +340,47 @@ export async function publishRelease(
   await db.setJson(K.releaseMeta(meta.version), meta);
   const score = Date.parse(meta.createdAt) || Date.now();
   await db.redis.zadd(K.releaseVersions, score, meta.version);
-  // trim history
-  const card = await db.redis.zcard(K.releaseVersions);
-  if (card > OTA_RELEASE_HISTORY) {
-    await db.redis.zremrangebyrank(
-      K.releaseVersions,
-      0,
-      card - OTA_RELEASE_HISTORY - 1,
-    );
-  }
   if (setCurrent) {
     await db.setJson(K.releaseCurrent, meta);
+  }
+  // Trim history and GC evicted release metas + unreferenced blob chunks.
+  const card = await db.redis.zcard(K.releaseVersions);
+  if (card > OTA_RELEASE_HISTORY) {
+    const trimEnd = card - OTA_RELEASE_HISTORY - 1;
+    const evicted = (await db.redis.zrange(K.releaseVersions, 0, trimEnd)) as string[];
+    await db.redis.zremrangebyrank(K.releaseVersions, 0, trimEnd);
+    if (evicted.length) {
+      const keptVersions = (await db.redis.zrange(K.releaseVersions, 0, -1)) as string[];
+      const [evictedMetas, keptMetas] = await Promise.all([
+        db.mgetJson<ReleaseMeta>(evicted.map((v) => K.releaseMeta(v))),
+        db.mgetJson<ReleaseMeta>(keptVersions.map((v) => K.releaseMeta(v))),
+      ]);
+      const referenced = new Set<string>();
+      for (const km of keptMetas) {
+        if (!km) continue;
+        for (const f of km.files) referenced.add(f.sha256.toLowerCase());
+      }
+      const orphanHashes = new Set<string>();
+      for (const em of evictedMetas) {
+        if (!em) continue;
+        for (const f of em.files) {
+          const h = f.sha256.toLowerCase();
+          if (!referenced.has(h) && SHA256_RE.test(h)) orphanHashes.add(h);
+        }
+      }
+      await db.del(...evicted.map((v) => K.releaseMeta(v)));
+      if (orphanHashes.size) {
+        const list = [...orphanHashes];
+        const bmetas = await db.mgetJson<ReleaseBlobMeta>(list.map((h) => K.releaseBlobMeta(h)));
+        const keysToDel: string[] = [];
+        list.forEach((h, i) => {
+          keysToDel.push(K.releaseBlobMeta(h));
+          const chunks = bmetas[i]?.chunks ?? 0;
+          for (let c = 0; c < chunks; c++) keysToDel.push(K.releaseBlobChunk(h, c));
+        });
+        await db.del(...keysToDel);
+      }
+    }
   }
 }
 

@@ -40,7 +40,7 @@ loadEnvFile(path.join(root, ".env"));
 
 const url = process.env.REDIS_URL ?? "redis://127.0.0.1:6379";
 console.log(
-  `[redis] using ${url.replace(/:\/\/([^:]+):([^@]+)@/, "://$1:***@")}`,
+  `[redis] using ${url.replace(/:\/\/([^:@]*):([^@]+)@/, "://$1:***@")}`,
 );
 
 const db = openDatabase(url);

@@ -49,8 +49,9 @@ export function buildRedisOptions(redisUrl: string): {
         ? { family: 4 as const }
         : {}),
     retryStrategy(times) {
-      if (times > (isUpstash ? 6 : 8)) return null;
-      return Math.min(times * 150, 1500);
+      // Never return null: brief Upstash failovers (>3s) must recover cleanly.
+      const base = Math.min(250 * 2 ** Math.min(times, 6), 15_000);
+      return base + Math.floor(Math.random() * 250);
     },
     ...(isTls && !url.startsWith("rediss://")
       ? { tls: { rejectUnauthorized: true } }
@@ -87,15 +88,50 @@ export function getRedisCommandHook(): RedisCommandHook | null {
 
 export class RedisStore {
   readonly redis: Redis;
+  private lastErrLogAt = 0;
+  private cacheSub: Redis | null = null;
+  private cacheSubStarted = false;
 
   constructor(redisUrl: string) {
     const { url, options } = buildRedisOptions(redisUrl);
     this.redis = new Redis(url, options);
     this.redis.on("error", (err: Error) => {
-      if (process.env.LOG_LEVEL === "debug") {
+      const now = Date.now();
+      if (process.env.LOG_LEVEL === "debug" || now - this.lastErrLogAt >= 10_000) {
+        this.lastErrLogAt = now;
         console.error("[redis]", err.message);
       }
     });
+  }
+
+  /**
+   * Lazily attach a Redis Pub/Sub subscriber for cross-node L1 cache invalidation.
+   */
+  enableCacheInvalidation(
+    channel: string,
+    onEvent: (raw: string) => void,
+  ): void {
+    if (this.cacheSubStarted) return;
+    this.cacheSubStarted = true;
+    try {
+      const sub = this.redis.duplicate();
+      this.cacheSub = sub;
+      sub.on("error", () => {
+        /* logged via reconnect backoff */
+      });
+      sub.on("message", (_ch: string, msg: string) => {
+        try {
+          onEvent(msg);
+        } catch {
+          /* ignore */
+        }
+      });
+      void sub.subscribe(channel).catch(() => {
+        /* optional in standalone/mock contexts */
+      });
+    } catch {
+      /* ignore */
+    }
   }
 
   private note(
@@ -127,6 +163,14 @@ export class RedisStore {
   }
 
   async close(): Promise<void> {
+    if (this.cacheSub) {
+      try {
+        this.cacheSub.disconnect();
+      } catch {
+        /* ignore */
+      }
+      this.cacheSub = null;
+    }
     try {
       if (this.redis.status === "ready") await this.redis.quit();
       else this.redis.disconnect();
@@ -249,7 +293,9 @@ export class RedisStore {
     if (!keys.length) return;
     const t0 = Date.now();
     try {
-      await this.redis.del(...keys);
+      await this.forEachChunk(keys, async (slice) => {
+        await this.redis.del(...slice);
+      });
       this.note("del", t0, true, keys[0], keys.length);
     } catch (e) {
       this.note("del", t0, false, keys[0], keys.length);
@@ -269,7 +315,9 @@ export class RedisStore {
       for (const k of slice) add(pipe, k);
       const res = await pipe.exec();
       for (let i = 0; i < slice.length; i++) {
-        out[off + i] = res?.[i] ?? null;
+        const row = res?.[i] ?? null;
+        if (row?.[0]) throw row[0];
+        out[off + i] = row;
       }
     });
     return out;
@@ -323,20 +371,33 @@ export function nowIso(): string {
 /** Calendar day keys (usage, proactive caps, p2p daily limits) use China local date. */
 export const DEFAULT_DAY_TZ = "Asia/Shanghai";
 
+const dayFmtCache = new Map<string, Intl.DateTimeFormat>();
+const DAY_FMT_CACHE_MAX = 32;
+
+function getDayFormatter(timeZone: string): Intl.DateTimeFormat {
+  const tz = timeZone?.trim() || DEFAULT_DAY_TZ;
+  const hit = dayFmtCache.get(tz);
+  if (hit) return hit;
+  const fmt = new Intl.DateTimeFormat("en-CA", {
+    timeZone: tz,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  });
+  if (dayFmtCache.size >= DAY_FMT_CACHE_MAX) {
+    const first = dayFmtCache.keys().next().value;
+    if (first) dayFmtCache.delete(first);
+  }
+  dayFmtCache.set(tz, fmt);
+  return fmt;
+}
+
 /**
  * YYYY-MM-DD for `d` in `timeZone` (default Asia/Shanghai).
- * Do NOT use `toISOString().slice(0, 10)` for "today" — that is UTC and is still
- * the previous calendar day in China between 00:00 and 08:00 CST.
  */
 export function dayKey(d: Date = new Date(), timeZone = DEFAULT_DAY_TZ): string {
   try {
-    // en-CA yields YYYY-MM-DD
-    return new Intl.DateTimeFormat("en-CA", {
-      timeZone: timeZone?.trim() || DEFAULT_DAY_TZ,
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-    }).format(d);
+    return getDayFormatter(timeZone).format(d);
   } catch {
     return d.toISOString().slice(0, 10);
   }
@@ -344,7 +405,6 @@ export function dayKey(d: Date = new Date(), timeZone = DEFAULT_DAY_TZ): string 
 
 /**
  * Shift a calendar day by `n` days in `timeZone` (negative = past).
- * Safer than `Date.now() ± n*86400000` then UTC-slicing around midnight/DST edges.
  */
 export function dayKeyOffset(
   n: number,
@@ -356,12 +416,7 @@ export function dayKeyOffset(
   let m: number;
   let day: number;
   try {
-    const parts = new Intl.DateTimeFormat("en-CA", {
-      timeZone: tz,
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-    }).formatToParts(from);
+    const parts = getDayFormatter(tz).formatToParts(from);
     y = Number(parts.find((p) => p.type === "year")?.value);
     m = Number(parts.find((p) => p.type === "month")?.value);
     day = Number(parts.find((p) => p.type === "day")?.value);
@@ -373,7 +428,6 @@ export function dayKeyOffset(
   if (!Number.isFinite(y) || !Number.isFinite(m) || !Number.isFinite(day)) {
     return dayKey(new Date(from.getTime() + n * 86400000), tz);
   }
-  // Calendar arithmetic in UTC noon space (no DST in Asia/Shanghai)
   const shifted = new Date(Date.UTC(y, m - 1, day + n, 12, 0, 0));
   const yy = shifted.getUTCFullYear();
   const mm = String(shifted.getUTCMonth() + 1).padStart(2, "0");

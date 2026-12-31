@@ -182,8 +182,10 @@ export async function peekInviteCode(
   return rec;
 }
 
+import { atomicConsumeInvite, atomicCreateInvite } from "./lua.js";
+
 /**
- * Atomically consume a pending invite. Returns null if missing/expired/used.
+ * Atomically consume a pending invite via Lua GET+DEL+SREM.
  */
 export async function consumeInviteCode(
   db: RedisStore,
@@ -192,38 +194,30 @@ export async function consumeInviteCode(
 ): Promise<InviteCode | null> {
   const c = normalizeInviteCode(code);
   if (!c) return null;
-  const key = K.invite(c);
-  const raw = await db.redis.get(key);
+  const raw = await atomicConsumeInvite(db, K.invite(c), c);
   if (!raw) return null;
   let rec: InviteCode;
   try {
     rec = JSON.parse(raw) as InviteCode;
   } catch {
-    await db.redis.del(key);
     return null;
   }
-  if (rec.status !== "pending") {
-    await db.redis.del(key);
-    return null;
-  }
+  if (rec.status !== "pending") return null;
   if (rec.expiresAt && Date.parse(rec.expiresAt) < Date.now()) {
-    await db.redis.del(key);
     if (rec.inviterUserId) {
       await db.redis.srem(K.invitesByUser(rec.inviterUserId), c);
     }
     return null;
   }
-  await db.redis.del(key);
   if (rec.inviterUserId) {
     await db.redis.srem(K.invitesByUser(rec.inviterUserId), c);
   }
-  const used: InviteCode = {
+  return {
     ...rec,
     status: "used",
     usedByUserId,
     usedAt: nowIso(),
   };
-  return used;
 }
 
 export async function createInviteCode(
@@ -243,30 +237,20 @@ export async function createInviteCode(
     }
 > {
   const { inviterUserId, inviterUsername, settings } = input;
-  const pending = await countPendingInvites(db, inviterUserId);
-  if (pending >= settings.maxPendingPerUser) {
-    return {
-      ok: false,
-      error: "invite_pending_limit",
-      maxPending: settings.maxPendingPerUser,
-    };
-  }
-
-  const quota = await getInviteQuotaStatus(db, inviterUserId, settings);
-  if (
-    settings.quotaMax > 0 &&
-    settings.quotaWindowHours > 0 &&
-    quota.remaining <= 0
-  ) {
-    return { ok: false, error: "invite_quota", quota };
-  }
+  // Prune expired pending invites first so stale entries never block creation.
+  await listPendingInvites(db, inviterUserId);
 
   const ttl = Math.max(60, settings.codeTtlSec);
   const expiresAt = new Date(Date.now() + ttl * 1000).toISOString();
   const len = settings.codeLength || 10;
+  const windowMs =
+    settings.quotaMax > 0 && settings.quotaWindowHours > 0
+      ? settings.quotaWindowHours * 3600 * 1000
+      : 0;
 
   for (let i = 0; i < 12; i++) {
     const code = generateInviteCode(len);
+    const nowMs = Date.now();
     const rec: InviteCode = {
       code,
       inviterUserId,
@@ -275,34 +259,35 @@ export async function createInviteCode(
       expiresAt,
       status: "pending",
     };
-    const ok = await db.redis.set(
-      K.invite(code),
-      JSON.stringify(rec),
-      "EX",
-      ttl,
-      "NX",
-    );
-    if (ok !== "OK") continue;
-
-    await db.redis.sadd(K.invitesByUser(inviterUserId), code);
-
-    // Record generation for quota (member unique)
-    if (settings.quotaMax > 0 && settings.quotaWindowHours > 0) {
-      const logKey = K.inviteGenLog(inviterUserId);
-      const now = Date.now();
-      const member = `${now}:${code}:${newId("ig")}`;
-      await db.redis.zadd(logKey, now, member);
-      const windowMs = settings.quotaWindowHours * 3600 * 1000;
-      await db.redis.zremrangebyscore(logKey, 0, now - windowMs);
-      // Keep log a bit longer than window
-      await db.redis.pexpire(logKey, windowMs + 3600_000);
+    const status = await atomicCreateInvite(db, {
+      inviteKey: K.invite(code),
+      byUserKey: K.invitesByUser(inviterUserId),
+      genLogKey: K.inviteGenLog(inviterUserId),
+      recJson: JSON.stringify(rec),
+      ttlSec: ttl,
+      code,
+      maxPending: settings.maxPendingPerUser,
+      quotaMax: settings.quotaMax,
+      windowMs,
+      nowMs,
+      member: `${nowMs}:${code}:${newId("ig")}`,
+    });
+    if (status === "ERR_PENDING") {
+      return {
+        ok: false,
+        error: "invite_pending_limit",
+        maxPending: settings.maxPendingPerUser,
+      };
     }
+    if (status === "ERR_QUOTA") {
+      const quota = await getInviteQuotaStatus(db, inviterUserId, settings);
+      return { ok: false, error: "invite_quota", quota };
+    }
+    if (status === "ERR_COLLISION") continue;
 
-    const nextQuota = await getInviteQuotaStatus(
-      db,
-      inviterUserId,
-      settings,
-    );
+    // Keep sliding TTL on the pending-index set slightly past code expiry.
+    await db.redis.expire(K.invitesByUser(inviterUserId), ttl + 86_400);
+    const nextQuota = await getInviteQuotaStatus(db, inviterUserId, settings);
     return { ok: true, invite: rec, quota: nextQuota };
   }
   throw new Error("failed to allocate invite code");
@@ -314,11 +299,11 @@ export async function listPendingInvites(
 ): Promise<InviteCode[]> {
   const codes = (await db.redis.smembers(K.invitesByUser(userId))) as string[];
   if (!codes.length) return [];
-  const rows = await db.mgetJson<InviteCode>(
-    codes.map((c) => K.invite(c)),
-  );
+  const rows = await db.mgetJson<InviteCode>(codes.map((c) => K.invite(c)));
   const out: InviteCode[] = [];
   const stale: string[] = [];
+  const expiredKeys: string[] = [];
+  const now = Date.now();
   for (let i = 0; i < codes.length; i++) {
     const rec = rows[i];
     const code = codes[i]!;
@@ -326,16 +311,15 @@ export async function listPendingInvites(
       stale.push(code);
       continue;
     }
-    if (rec.expiresAt && Date.parse(rec.expiresAt) < Date.now()) {
+    if (rec.expiresAt && Date.parse(rec.expiresAt) < now) {
       stale.push(code);
-      await db.redis.del(K.invite(code));
+      expiredKeys.push(K.invite(code));
       continue;
     }
     out.push(rec);
   }
-  if (stale.length) {
-    await db.redis.srem(K.invitesByUser(userId), ...stale);
-  }
+  if (expiredKeys.length) await db.del(...expiredKeys);
+  if (stale.length) await db.redis.srem(K.invitesByUser(userId), ...stale);
   return out.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 }
 
@@ -352,21 +336,17 @@ export async function revokeInviteCode(
     return false;
   }
   if (rec.inviterUserId !== userId) return false;
-  await db.redis.del(K.invite(c));
+  await db.del(K.invite(c));
   await db.redis.srem(K.invitesByUser(userId), c);
   return true;
 }
 
-/** Revoke all pending invites for a user (e.g. on account delete). */
 export async function revokeAllInvitesForUser(
   db: RedisStore,
   userId: string,
 ): Promise<number> {
   const codes = (await db.redis.smembers(K.invitesByUser(userId))) as string[];
   if (!codes.length) return 0;
-  for (const c of codes) {
-    await db.redis.del(K.invite(c));
-  }
-  await db.redis.del(K.invitesByUser(userId));
+  await db.del(...codes.map((c) => K.invite(c)), K.invitesByUser(userId));
   return codes.length;
 }

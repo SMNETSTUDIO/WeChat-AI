@@ -3,6 +3,7 @@ import type { RedisStore } from "./client.js";
 import { newId, nowIso, dayKey } from "./client.js";
 import { K } from "./keys.js";
 import {
+  broadcastCacheInvalidation,
   defaultPersonaIdCache,
   invalidateDefaultPersonaCache,
   invalidatePromptCache,
@@ -10,12 +11,20 @@ import {
   invalidateSuperAdminCache,
   invalidateUserCache,
   promptCache,
+  registerCacheInvalidationHook,
   sessionCache,
   SnapshotCache,
   SQUARE_SNAPSHOT_MS,
   superAdminIdCache,
   userCache,
 } from "./hot-cache.js";
+import {
+  atomicDeleteMemory,
+  atomicGetDel,
+  atomicIncrWithTtl,
+  atomicReleaseLock,
+} from "./lua.js";
+import { decryptSecret, encryptSecret } from "./secret-crypto.js";
 import {
   forceReleaseBotLease,
   markBotPollable,
@@ -86,6 +95,52 @@ export function userPublicFields(user: User) {
   };
 }
 
+function cloneUser(u: User): User {
+  return { ...u };
+}
+
+function hashSessionKeyId(sid: string): string {
+  return sid.startsWith("h_")
+    ? sid
+    : `h_${crypto.createHash("sha256").update(sid).digest("hex")}`;
+}
+
+function resolveBotTokenSecret(): string | null {
+  const explicit = (
+    process.env.BOT_TOKEN_SECRET ||
+    process.env.LLM_PROVIDER_SECRET ||
+    ""
+  ).trim();
+  if (explicit.length >= 8) return explicit;
+  const fallback = (process.env.WECHAT_AI_TOKEN || "").trim();
+  if (fallback.length >= 16 && fallback !== "change-me-long-random-string") {
+    return fallback;
+  }
+  return null;
+}
+
+const MAX_IN_FLIGHT_CHUNKS = 4;
+
+async function runChunksBounded<T, R>(
+  items: T[],
+  chunkSize: number,
+  worker: (slice: T[], index: number) => Promise<R>,
+): Promise<R[]> {
+  const chunks: T[][] = [];
+  for (let off = 0; off < items.length; off += chunkSize) {
+    chunks.push(items.slice(off, off + chunkSize));
+  }
+  const results: R[] = new Array(chunks.length);
+  for (let i = 0; i < chunks.length; i += MAX_IN_FLIGHT_CHUNKS) {
+    const wave = chunks.slice(i, i + MAX_IN_FLIGHT_CHUNKS);
+    const vals = await Promise.all(
+      wave.map((slice, j) => worker(slice, i + j)),
+    );
+    for (let j = 0; j < vals.length; j++) results[i + j] = vals[j]!;
+  }
+  return results;
+}
+
 const USERNAME_RE = /^[a-zA-Z][a-zA-Z0-9_]{2,31}$/;
 const RESERVED_USERNAMES = new Set([
   "admin",
@@ -133,9 +188,7 @@ export async function releaseUsername(
 ): Promise<void> {
   const lower = username.trim().toLowerCase();
   if (!lower) return;
-  const key = K.userByName(lower);
-  const mapped = await db.redis.get(key);
-  if (mapped === userId) await db.redis.del(key);
+  await atomicReleaseLock(db, K.userByName(lower), userId);
 }
 
 export interface BotAccount {
@@ -381,11 +434,16 @@ export async function upsertUser(
 ): Promise<User> {
   const existing = await db.getJson<User>(K.user(input.id));
   const totalUsers = await countUsers(db);
-  const bootstrapAdmin =
+  let bootstrapAdmin = false;
+  if (
     Boolean(opts?.firstUserIsAdmin) &&
     !existing &&
     totalUsers === 0 &&
-    adminIds.size === 0;
+    adminIds.size === 0
+  ) {
+    bootstrapAdmin =
+      (await db.redis.set(K.bootstrapAdminSentinel, input.id, "NX")) === "OK";
+  }
   const isAdmin =
     input.forceAdmin ||
     bootstrapAdmin ||
@@ -459,7 +517,7 @@ export async function upsertUser(
   if (!curMapped || curMapped === user.id) pipe.set(newNameKey, user.id);
   await pipe.exec();
 
-  userCache.set(user.id, user);
+  userCache.set(user.id, cloneUser(user));
   if (user.is_admin) invalidateSuperAdminCache();
   return user;
 }
@@ -484,10 +542,15 @@ export async function createLocalUser(
   const username = validateLocalUsername(input.username);
   const id = newId("loc");
   const totalUsers = await countUsers(db);
-  const bootstrapAdmin =
+  let bootstrapAdmin = false;
+  if (
     Boolean(opts?.firstUserIsAdmin) &&
     totalUsers === 0 &&
-    adminIds.size === 0;
+    adminIds.size === 0
+  ) {
+    bootstrapAdmin =
+      (await db.redis.set(K.bootstrapAdminSentinel, id, "NX")) === "OK";
+  }
   const isAdmin =
     input.forceAdmin ||
     bootstrapAdmin ||
@@ -520,7 +583,7 @@ export async function createLocalUser(
   pipe.sadd(K.usersAll, user.id);
   if (user.is_admin) pipe.sadd(K.adminIds, user.id);
   await pipe.exec();
-  userCache.set(user.id, user);
+  userCache.set(user.id, cloneUser(user));
   if (user.is_admin) invalidateSuperAdminCache();
   return user;
 }
@@ -530,10 +593,10 @@ export async function getUser(
   id: string,
 ): Promise<User | undefined> {
   const cached = userCache.get(id) as User | undefined;
-  if (cached) return cached;
+  if (cached) return cloneUser(cached);
   const user = (await db.getJson<User>(K.user(id))) ?? undefined;
-  if (user) userCache.set(id, user);
-  return user;
+  if (user) userCache.set(id, cloneUser(user));
+  return user ? cloneUser(user) : undefined;
 }
 
 /** Lookup user by LINUX DO username (case-insensitive). */
@@ -546,20 +609,24 @@ export async function getUserByUsername(
   const id = await db.redis.get(K.userByName(name));
   if (id) return getUser(db, id);
 
-  // One-shot backfill for users created before the username index existed.
-  // Guarded: without this, every lookup of a non-existent username re-scanned
-  // and re-wrote the whole user table (N+1 writes per 404).
+  // One-shot cross-node backfill for legacy users created before userByName existed.
   if (usernameIndexBackfilled) return undefined;
+  const claimed = await db.redis.set(K.userByNameMigrated, "1", "NX");
+  if (claimed !== "OK") {
+    usernameIndexBackfilled = true;
+    const retryId = await db.redis.get(K.userByName(name));
+    return retryId ? getUser(db, retryId) : undefined;
+  }
   const users = await listUsers(db);
   const pipe = db.redis.pipeline();
   let hit: User | undefined;
   for (const u of users) {
     const un = (u.username || "").trim().toLowerCase();
     if (!un) continue;
-    pipe.set(K.userByName(un), u.id);
+    pipe.set(K.userByName(un), u.id, "NX");
     if (un === name) hit = u;
   }
-  await pipe.exec();
+  if (users.length) await pipe.exec();
   usernameIndexBackfilled = true;
   return hit;
 }
@@ -582,24 +649,32 @@ export async function listUsers(db: RedisStore): Promise<User[]> {
 export async function resolveSuperAdminId(
   db: RedisStore,
 ): Promise<string | null> {
-  // Scans every user; /auth/me asks for it on every admin page load, so cache
-  // it. Invalidated on admin grant/revoke and account delete.
-  const cached = superAdminIdCache.get("id");
-  if (cached !== undefined) return cached;
-  const users = await listUsers(db);
-  const admins = users.filter((u) => Boolean(u.is_admin));
-  if (!admins.length) {
-    superAdminIdCache.set("id", null);
-    return null;
-  }
-  admins.sort((a, b) => {
-    const c = (a.created_at || "").localeCompare(b.created_at || "");
-    if (c !== 0) return c;
-    return a.id.localeCompare(b.id);
+  return superAdminIdCache.getOrLoad("id", async () => {
+    const adminMemberIds = (await db.redis.smembers(K.adminIds)) as string[];
+    let admins: User[] = [];
+    if (adminMemberIds.length) {
+      const rows = await db.mgetJson<User>(
+        adminMemberIds.map((id) => K.user(id)),
+      );
+      admins = rows.filter((u): u is User => Boolean(u?.is_admin));
+    }
+    if (!admins.length) {
+      const users = await listUsers(db);
+      admins = users.filter((u) => Boolean(u.is_admin));
+      if (admins.length) {
+        const pipe = db.redis.pipeline();
+        for (const a of admins) pipe.sadd(K.adminIds, a.id);
+        await pipe.exec();
+      }
+    }
+    if (!admins.length) return null;
+    admins.sort((a, b) => {
+      const c = (a.created_at || "").localeCompare(b.created_at || "");
+      if (c !== 0) return c;
+      return a.id.localeCompare(b.id);
+    });
+    return admins[0]!.id;
   });
-  const id = admins[0]!.id;
-  superAdminIdCache.set("id", id);
-  return id;
 }
 
 export async function isSuperAdmin(
@@ -649,16 +724,19 @@ export async function setUserAdmin(
 ): Promise<User> {
   const user = await getUser(db, userId);
   if (!user) throw new Error("user not found");
-  user.is_admin = isAdmin ? 1 : 0;
-  user.updated_at = nowIso();
+  const next: User = {
+    ...user,
+    is_admin: isAdmin ? 1 : 0,
+    updated_at: nowIso(),
+  };
   const pipe = db.redis.pipeline();
-  pipe.set(K.user(userId), JSON.stringify(user));
+  pipe.set(K.user(userId), JSON.stringify(next));
   if (isAdmin) pipe.sadd(K.adminIds, userId);
   else pipe.srem(K.adminIds, userId);
   await pipe.exec();
-  userCache.set(userId, user);
+  invalidateUserCache(userId);
   invalidateSuperAdminCache();
-  return user;
+  return next;
 }
 
 export async function setUserBanned(
@@ -669,25 +747,30 @@ export async function setUserBanned(
 ): Promise<User> {
   const user = await getUser(db, userId);
   if (!user) throw new Error("user not found");
-  if (banned) {
-    user.is_banned = 1;
-    user.banned_at = nowIso();
-    user.banned_reason = opts?.reason?.trim() || null;
-    user.banned_by = opts?.actorId ?? null;
-  } else {
-    user.is_banned = 0;
-    user.banned_at = null;
-    user.banned_reason = null;
-    user.banned_by = null;
-  }
-  user.updated_at = nowIso();
-  await db.setJson(K.user(userId), user);
-  userCache.set(userId, user);
-  return user;
+  const next: User = banned
+    ? {
+        ...user,
+        is_banned: 1,
+        banned_at: nowIso(),
+        banned_reason: opts?.reason?.trim() || null,
+        banned_by: opts?.actorId ?? null,
+        updated_at: nowIso(),
+      }
+    : {
+        ...user,
+        is_banned: 0,
+        banned_at: null,
+        banned_reason: null,
+        banned_by: null,
+        updated_at: nowIso(),
+      };
+  await db.setJson(K.user(userId), next);
+  invalidateUserCache(userId);
+  return next;
 }
 
 /**
- * Delete user account (cascade bots, sessions, indexes). Best-effort libs/bind.
+ * Delete user account (cascade bots, sessions, providers, personas, stickers, indexes).
  */
 export async function deleteUserAccount(
   db: RedisStore,
@@ -703,35 +786,102 @@ export async function deleteUserAccount(
   }
 
   // Independent cleanups — run together instead of chaining round trips
-  const [, , codes] = await Promise.all([
+  const [
+    ,
+    ,
+    codes,
+    llmpIds,
+    loginSids,
+    personaIds,
+    stickerIds,
+    bindRaw,
+    trySids,
+  ] = await Promise.all([
     destroyAllSessionsForUser(db, userId),
     user.username
       ? releaseUsername(db, user.username, userId)
       : Promise.resolve(),
     db.redis.smembers(K.invitesByUser(userId)) as Promise<string[]>,
+    db.redis.smembers(K.llmProvidersByOwner(userId)) as Promise<string[]>,
+    db.redis.smembers(K.botLoginsByOwner(userId)) as Promise<string[]>,
+    db.redis.smembers(K.personasByOwner(userId)) as Promise<string[]>,
+    db.redis.smembers(K.stickersByOwner(userId)) as Promise<string[]>,
+    db.redis.get(K.bindUser(userId)) as Promise<string | null>,
+    (db.redis as unknown as { zrange?: (k: string, a: number, b: number) => Promise<string[]> })
+      .zrange
+      ? db.redis.zrange(K.trySessionsByUser(userId), 0, -1)
+      : Promise.resolve([] as string[]),
     db.redis.srem(K.usersAll, userId),
     db.redis.srem(K.adminIds, userId),
   ]);
 
-  // Pending invites owned by user — one DEL
-  if (codes.length) {
-    await db.redis.del(...codes.map((c) => K.invite(c)));
+  if (stickerIds.length) {
+    for (const sid of stickerIds) {
+      await deleteSticker(db, sid);
+    }
   }
 
-  // Best-effort related keys
-  await db.del(
+  const keysToDel: string[] = [
+    ...codes.map((c) => K.invite(c)),
+    ...llmpIds.map((id) => K.llmProvider(id)),
+    ...loginSids.map((sid) => K.botLogin(sid)),
+  ];
+  for (const tid of trySids) {
+    keysToDel.push(K.trySession(tid), K.trySessionMsgs(tid), K.trySessionCount(tid));
+  }
+
+  if (bindRaw) {
+    try {
+      const bind = JSON.parse(bindRaw) as { botId?: string; botAccountId?: string; peerId?: string };
+      const bId = bind?.botId || bind?.botAccountId;
+      if (bId && bind?.peerId) {
+        keysToDel.push(K.bindPeer(bId, bind.peerId));
+      }
+    } catch {
+      /* ignore corrupt bind record */
+    }
+  }
+
+  if (personaIds.length) {
+    const personas = await db.mgetJson<Persona>(
+      personaIds.map((id) => K.persona(id)),
+    );
+    const pipe = db.redis.pipeline();
+    for (let i = 0; i < personaIds.length; i++) {
+      const pid = personaIds[i]!;
+      const p = personas[i];
+      pipe.srem(K.personasPublic, pid);
+      pipe.srem(K.personasSystem, pid);
+      pipe.srem(K.personasAll, pid);
+      if (p?.slug) keysToDel.push(K.personaSlug(p.slug));
+      keysToDel.push(
+        K.persona(pid),
+        K.personaVersions(pid),
+        K.personaVersionSeq(pid),
+      );
+      invalidatePromptCache(pid);
+    }
+    await pipe.exec();
+    invalidatePublicPersonasSnapshot();
+  }
+
+  keysToDel.push(
     K.user(userId),
     K.personaLib(userId),
     K.stickerLib(userId),
     K.personasByOwner(userId),
     K.stickersByOwner(userId),
     K.botsByOwner(userId),
+    K.llmProvidersByOwner(userId),
+    K.botLoginsByOwner(userId),
+    K.trySessionsByUser(userId),
     K.bindUser(userId),
     K.blockSet(userId),
     K.invitesByUser(userId),
     K.inviteGenLog(userId),
     K.sessionsByUser(userId),
   );
+  await db.del(...keysToDel);
 
   invalidateUserCache(userId);
   invalidateSuperAdminCache();
@@ -746,8 +896,9 @@ export async function createAppSession(
   ttlSec = 7 * 24 * 3600,
 ): Promise<string> {
   const sid = newId("sess");
-  await db.setJson(K.session(sid), { userId, createdAt: nowIso() }, ttlSec);
-  await db.redis.sadd(K.sessionsByUser(userId), sid);
+  const hSid = hashSessionKeyId(sid);
+  await db.setJson(K.session(hSid), { userId, createdAt: nowIso() }, ttlSec);
+  await db.redis.sadd(K.sessionsByUser(userId), hSid);
   // Align index TTL roughly with session (refresh not needed for ban kicks)
   await db.redis.expire(K.sessionsByUser(userId), ttlSec + 3600);
   return sid;
@@ -757,12 +908,19 @@ export async function getAppSession(
   db: RedisStore,
   sid: string,
 ): Promise<{ userId: string } | null> {
-  const cached = sessionCache.get(sid);
+  if (!sid) return null;
+  const hSid = hashSessionKeyId(sid);
+  const cached = sessionCache.get(hSid);
   if (cached) return cached;
-  const sess = await db.getJson<{ userId: string; createdAt?: string }>(
-    K.session(sid),
+  let sess = await db.getJson<{ userId: string; createdAt?: string }>(
+    K.session(hSid),
   );
-  if (sess?.userId) sessionCache.set(sid, sess);
+  if (!sess && hSid !== sid) {
+    sess = await db.getJson<{ userId: string; createdAt?: string }>(
+      K.session(sid),
+    );
+  }
+  if (sess?.userId) sessionCache.set(hSid, sess);
   return sess;
 }
 
@@ -770,11 +928,21 @@ export async function destroyAppSession(
   db: RedisStore,
   sid: string,
 ): Promise<void> {
-  invalidateSessionCache(sid);
-  const sess = await db.getJson<{ userId: string }>(K.session(sid));
-  await db.del(K.session(sid));
+  if (!sid) return;
+  const hSid = hashSessionKeyId(sid);
+  invalidateSessionCache(hSid);
+  if (hSid !== sid) invalidateSessionCache(sid);
+  let sess = await db.getJson<{ userId: string }>(K.session(hSid));
+  if (!sess && hSid !== sid) {
+    sess = await db.getJson<{ userId: string }>(K.session(sid));
+  }
+  await db.del(K.session(hSid), ...(hSid !== sid ? [K.session(sid)] : []));
   if (sess?.userId) {
-    await db.redis.srem(K.sessionsByUser(sess.userId), sid);
+    await db.redis.srem(
+      K.sessionsByUser(sess.userId),
+      hSid,
+      ...(hSid !== sid ? [sid] : []),
+    );
   }
 }
 
@@ -788,19 +956,27 @@ export async function destroyAllSessionsForUser(
     await db.redis.del(K.sessionsByUser(userId));
     return 0;
   }
-  // One DEL for every session key + the index (was N+1 round trips)
-  for (const sid of sids) invalidateSessionCache(sid);
-  await db.redis.del(
+  for (const sid of sids) {
+    invalidateSessionCache(sid);
+    if (!sid.startsWith("h_")) invalidateSessionCache(hashSessionKeyId(sid));
+  }
+  await db.del(
     ...sids.map((sid) => K.session(sid)),
     K.sessionsByUser(userId),
   );
   return sids.length;
 }
 
+export interface OauthStatePayload {
+  redirect?: string;
+  codeVerifier?: string;
+  browserNonce?: string;
+}
+
 export async function saveOauthState(
   db: RedisStore,
   state: string,
-  payload: { redirect?: string },
+  payload: OauthStatePayload,
   ttlSec = 600,
 ): Promise<void> {
   await db.setJson(K.oauthState(state), payload, ttlSec);
@@ -809,13 +985,21 @@ export async function saveOauthState(
 export async function takeOauthState(
   db: RedisStore,
   state: string,
-): Promise<{ redirect?: string } | null> {
-  const v = await db.getJson<{ redirect?: string }>(K.oauthState(state));
-  if (v) await db.del(K.oauthState(state));
-  return v;
+): Promise<OauthStatePayload | null> {
+  const raw = await atomicGetDel(db, K.oauthState(state));
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as OauthStatePayload;
+  } catch {
+    return null;
+  }
 }
 
 // ── Bots ───────────────────────────────────────────────
+
+interface StoredBotCredentials extends BotCredentials {
+  botTokenEnc?: string;
+}
 
 export async function saveBotCredentials(
   db: RedisStore,
@@ -823,14 +1007,25 @@ export async function saveBotCredentials(
 ): Promise<void> {
   const token = (creds.botToken || "").trim();
   if (!token) throw new Error("botToken required");
-  const row: BotCredentials = {
-    botId: creds.botId,
-    botToken: token,
-    baseUrl: creds.baseUrl ?? null,
-    accountRef: creds.accountRef ?? null,
-    displayName: creds.displayName ?? null,
-    savedAt: creds.savedAt || nowIso(),
-  };
+  const secret = resolveBotTokenSecret();
+  const row: StoredBotCredentials = secret
+    ? {
+        botId: creds.botId,
+        botToken: "",
+        botTokenEnc: encryptSecret(token, secret, { aad: `bot:${creds.botId}` }),
+        baseUrl: creds.baseUrl ?? null,
+        accountRef: creds.accountRef ?? null,
+        displayName: creds.displayName ?? null,
+        savedAt: creds.savedAt || nowIso(),
+      }
+    : {
+        botId: creds.botId,
+        botToken: token,
+        baseUrl: creds.baseUrl ?? null,
+        accountRef: creds.accountRef ?? null,
+        displayName: creds.displayName ?? null,
+        savedAt: creds.savedAt || nowIso(),
+      };
   await db.setJson(K.botCreds(creds.botId), row);
 }
 
@@ -838,9 +1033,33 @@ export async function getBotCredentials(
   db: RedisStore,
   botId: string,
 ): Promise<BotCredentials | null> {
-  const row = await db.getJson<BotCredentials>(K.botCreds(botId));
-  if (!row?.botToken?.trim()) return null;
-  return row;
+  const row = await db.getJson<StoredBotCredentials>(K.botCreds(botId));
+  if (!row) return null;
+  let token = (row.botToken || "").trim();
+  if (row.botTokenEnc) {
+    const secret = resolveBotTokenSecret();
+    if (!secret) return null;
+    try {
+      token = decryptSecret(row.botTokenEnc, secret, {
+        aad: `bot:${botId}`,
+      }).trim();
+    } catch {
+      try {
+        token = decryptSecret(row.botTokenEnc, secret).trim();
+      } catch {
+        return null;
+      }
+    }
+  }
+  if (!token) return null;
+  return {
+    botId: row.botId,
+    botToken: token,
+    baseUrl: row.baseUrl ?? null,
+    accountRef: row.accountRef ?? null,
+    displayName: row.displayName ?? null,
+    savedAt: row.savedAt,
+  };
 }
 
 export async function hasBotCredentials(
@@ -872,6 +1091,18 @@ export async function deleteBotCredentials(
   await db.del(K.botCreds(botId));
 }
 
+async function hydrateBotCursors(
+  db: RedisStore,
+  bots: BotAccount[],
+): Promise<BotAccount[]> {
+  if (!bots.length) return bots;
+  const cursors = await db.mgetStrings(bots.map((b) => K.botCursor(b.id)));
+  return bots.map((b, i) => ({
+    ...b,
+    updates_cursor: cursors[i] ?? b.updates_cursor ?? "",
+  }));
+}
+
 export async function upsertBotAccount(
   db: RedisStore,
   row: {
@@ -886,9 +1117,10 @@ export async function upsertBotAccount(
 ): Promise<BotAccount> {
   const id = row.id ?? newId("bot");
   const existing = await db.getJson<BotAccount>(K.bot(id));
+  const nextOwner = row.ownerUserId || existing?.owner_user_id || "";
   const bot: BotAccount = {
     id,
-    owner_user_id: row.ownerUserId || existing?.owner_user_id || "",
+    owner_user_id: nextOwner,
     display_name: row.displayName,
     account_ref: row.accountRef ?? existing?.account_ref ?? null,
     base_url: row.baseUrl ?? existing?.base_url ?? null,
@@ -905,27 +1137,38 @@ export async function upsertBotAccount(
   };
   await db.setJson(K.bot(id), bot);
   await db.redis.sadd(K.botsAll, id);
+  if (
+    existing?.owner_user_id &&
+    existing.owner_user_id !== nextOwner
+  ) {
+    await db.redis.srem(K.botsByOwner(existing.owner_user_id), id);
+  }
   if (bot.owner_user_id) {
     await db.redis.sadd(K.botsByOwner(bot.owner_user_id), id);
   }
-  if (row.botToken != null && row.botToken.trim()) {
+  const hasNewToken = Boolean(row.botToken != null && row.botToken.trim());
+  if (hasNewToken) {
     await saveBotCredentials(db, {
       botId: id,
-      botToken: row.botToken,
+      botToken: row.botToken!,
       baseUrl: row.baseUrl ?? bot.base_url,
       accountRef: row.accountRef ?? bot.account_ref,
       displayName: row.displayName,
       savedAt: nowIso(),
     });
+    await db.del(K.botPaused(id));
   }
-  // Keep fleet pollable set in sync (active + has token)
+  // Keep fleet pollable set in sync (active + has token + not paused)
   if (bot.status === "active") {
-    const hasTok =
-      (row.botToken != null && row.botToken.trim().length > 0) ||
-      (await hasBotCredentials(db, id));
-    if (hasTok) await markBotPollable(db, id);
+    const hasTok = hasNewToken || (await hasBotCredentials(db, id));
+    if (hasTok) {
+      const paused =
+        !hasNewToken && (await db.redis.exists(K.botPaused(id))) === 1;
+      if (!paused) await markBotPollable(db, id);
+    }
   }
-  return bot;
+  const cur = await db.redis.get(K.botCursor(id));
+  return cur != null ? { ...bot, updates_cursor: cur } : bot;
 }
 
 export async function deleteBotAccount(
@@ -936,18 +1179,46 @@ export async function deleteBotAccount(
   if (!bot) return false;
   await unmarkBotPollable(db, botId);
   await forceReleaseBotLease(db, botId);
-  await db.del(K.bot(botId));
+  const peerKeys = (await db.redis.smembers(K.peersByBot(botId))) as string[];
+  const toDel: string[] = [
+    K.bot(botId),
+    K.botCursor(botId),
+    K.botPaused(botId),
+    K.peersByBot(botId),
+    K.proactivePeersByBot(botId),
+  ];
   await deleteBotCredentials(db, botId);
   await db.redis.srem(K.botsAll, botId);
   if (bot.owner_user_id) {
     await db.redis.srem(K.botsByOwner(bot.owner_user_id), botId);
   }
-  // clean peers/messages indexes lightly
-  const peerKeys = await db.redis.smembers(K.peersByBot(botId));
-  for (const pk of peerKeys) {
-    await db.del(K.peer(botId, pk), K.assignment(botId, pk), K.messages(botId, pk));
+  if (peerKeys.length) {
+    const memPersonaLists = await db.smembersMany(
+      peerKeys.map((pk) => K.memoryPersonas(botId, pk)),
+    );
+    const pipe = db.redis.pipeline();
+    peerKeys.forEach((pk, i) => {
+      pipe.srem(K.peersAll, `${botId}|${pk}`);
+      toDel.push(
+        K.peer(botId, pk),
+        K.assignment(botId, pk),
+        K.messages(botId, pk),
+        K.msgCountUser(botId, pk),
+        K.contextToken(botId, pk),
+        K.bindPeer(botId, pk),
+        K.p2pPeer(botId, pk),
+        K.connectFrom(botId, pk),
+        K.connectTo(botId, pk),
+        K.proactiveLock(botId, pk),
+        K.memoryPersonas(botId, pk),
+      );
+      for (const pid of memPersonaLists[i] ?? []) {
+        toDel.push(K.memories(botId, pk, pid));
+      }
+    });
+    await pipe.exec();
   }
-  await db.del(K.peersByBot(botId), K.proactivePeersByBot(botId));
+  await db.del(...toDel);
   return true;
 }
 
@@ -958,7 +1229,8 @@ export async function listBotAccounts(db: RedisStore): Promise<BotAccount[]> {
     ids.map((id: string) => K.bot(id)),
   );
   const out = rows.filter((b): b is BotAccount => Boolean(b));
-  return out.sort((a, b) => a.created_at.localeCompare(b.created_at));
+  const hydrated = await hydrateBotCursors(db, out);
+  return hydrated.sort((a, b) => a.created_at.localeCompare(b.created_at));
 }
 
 export async function listBotsByOwner(
@@ -970,7 +1242,8 @@ export async function listBotsByOwner(
   const rows = await db.mgetJson<BotAccount>(
     ids.map((id: string) => K.bot(id)),
   );
-  return rows.filter((b): b is BotAccount => Boolean(b));
+  const out = rows.filter((b): b is BotAccount => Boolean(b));
+  return hydrateBotCursors(db, out);
 }
 
 /**
@@ -1021,7 +1294,12 @@ export async function getBotAccount(
   db: RedisStore,
   id: string,
 ): Promise<BotAccount | undefined> {
-  return (await db.getJson<BotAccount>(K.bot(id))) ?? undefined;
+  const [bot, cursor] = await Promise.all([
+    db.getJson<BotAccount>(K.bot(id)),
+    db.redis.get(K.botCursor(id)),
+  ]);
+  if (!bot) return undefined;
+  return cursor != null ? { ...bot, updates_cursor: cursor } : bot;
 }
 
 /** Batch bot fetch — avoids N+1 on admin dashboard worker list (hundreds of bots). */
@@ -1032,12 +1310,28 @@ export async function getBotAccountsByIds(
   const uniq = [...new Set(botIds.filter(Boolean))];
   const map = new Map<string, BotAccount>();
   if (!uniq.length) return map;
-  const rows = await db.mgetJson<BotAccount>(uniq.map((id) => K.bot(id)));
+  const [rows, cursors] = await Promise.all([
+    db.mgetJson<BotAccount>(uniq.map((id) => K.bot(id))),
+    db.mgetStrings(uniq.map((id) => K.botCursor(id))),
+  ]);
   uniq.forEach((id, i) => {
     const b = rows[i];
-    if (b) map.set(id, b);
+    if (b) {
+      const cur = cursors[i];
+      map.set(id, cur != null ? { ...b, updates_cursor: cur } : b);
+    }
   });
   return map;
+}
+
+export async function getBotCursor(
+  db: RedisStore,
+  botId: string,
+): Promise<string> {
+  const cur = await db.redis.get(K.botCursor(botId));
+  if (cur != null) return cur;
+  const bot = await db.getJson<BotAccount>(K.bot(botId));
+  return bot?.updates_cursor ?? "";
 }
 
 export async function setBotCursor(
@@ -1045,11 +1339,8 @@ export async function setBotCursor(
   botId: string,
   cursor: string,
 ): Promise<void> {
-  const bot = await getBotAccount(db, botId);
-  if (!bot) return;
-  bot.updates_cursor = cursor;
-  bot.updated_at = nowIso();
-  await db.setJson(K.bot(botId), bot);
+  // Stored in its own key so frequent cursor checkpoints never overwrite BotAccount metadata.
+  await db.redis.set(K.botCursor(botId), cursor);
 }
 
 export async function setBotStatus(
@@ -1063,6 +1354,7 @@ export async function setBotStatus(
   bot.updated_at = nowIso();
   await db.setJson(K.bot(botId), bot);
   if (bot.status === "active" && (await hasBotCredentials(db, botId))) {
+    await db.del(K.botPaused(botId));
     await markBotPollable(db, botId);
   } else {
     await unmarkBotPollable(db, botId);
@@ -1217,6 +1509,11 @@ export async function createPersona(
 
   const personaId = newId("persona");
   const versionId = newId("pver");
+  // Claim slug atomically before writing metadata to prevent race collisions.
+  const slugClaim = await db.redis.set(K.personaSlug(slug), personaId, "NX");
+  if (slugClaim !== "OK") {
+    throw new Error("slug exists");
+  }
   if (input.isDefault) {
     await clearDefaultPersonaFlags(db);
   }
@@ -1259,15 +1556,15 @@ export async function createPersona(
     created_at: nowIso(),
     updated_at: nowIso(),
   };
-  // All writes in one round trip (was 6–9 sequential RTTs against remote Redis)
   const pipe = db.redis.pipeline();
   pipe.set(K.persona(personaId), JSON.stringify(persona));
   pipe.set(K.personaVersion(versionId), JSON.stringify(version));
+  pipe.set(K.personaVersionSeq(personaId), "1");
   pipe.sadd(K.personasAll, personaId);
-  pipe.set(K.personaSlug(slug), personaId);
   pipe.rpush(K.personaVersions(personaId), versionId);
   if (visibility === "public") {
     pipe.sadd(K.personasPublic, personaId);
+    if (owner === "system") pipe.sadd(K.personasSystem, personaId);
   }
   if (owner !== "system") {
     pipe.sadd(K.personasByOwner(owner), personaId);
@@ -1276,7 +1573,12 @@ export async function createPersona(
   if (persona.is_default) {
     pipe.set(K.personaDefault, personaId);
   }
-  await pipe.exec();
+  try {
+    await pipe.exec();
+  } catch (err) {
+    await atomicReleaseLock(db, K.personaSlug(slug), personaId).catch(() => {});
+    throw err;
+  }
   if (persona.is_default) defaultPersonaIdCache.set("id", personaId);
   promptCache.set(personaId, prompt);
   invalidatePublicPersonasSnapshot();
@@ -1309,6 +1611,9 @@ export async function getPersona(
     await db.setJson(K.persona(id), p);
     if (p.visibility === "public" && p.enabled) {
       await db.redis.sadd(K.personasPublic, id);
+      if (p.owner_user_id === "system") {
+        await db.redis.sadd(K.personasSystem, id);
+      }
       invalidatePublicPersonasSnapshot();
     }
   }
@@ -1427,7 +1732,16 @@ export async function publishPersonaVersion(
   }
   const p = await getPersona(db, personaId);
   if (!p) throw new Error("persona not found");
-  const len = await db.redis.llen(K.personaVersions(personaId));
+  const verKey = K.personaVersions(personaId);
+  const seqKey = K.personaVersionSeq(personaId);
+  let verNum = await db.redis.incr(seqKey);
+  if (verNum === 1) {
+    const legacyLen = await db.redis.llen(verKey);
+    if (legacyLen >= 1) {
+      verNum = legacyLen + 1;
+      await db.redis.set(seqKey, String(verNum));
+    }
+  }
   let graph_json: string | null | undefined = graphJson;
   if (graphJson === undefined) {
     // Preserve previous published graph when only prompt is updated
@@ -1447,16 +1761,27 @@ export async function publishPersonaVersion(
   const version: PersonaVersion = {
     id: newId("pver"),
     persona_id: personaId,
-    version: len + 1,
+    version: verNum,
     system_prompt: prompt,
     graph_json: graph_json ?? null,
     created_at: nowIso(),
   };
   p.published_version_id = version.id;
   p.updated_at = nowIso();
-  await db.setJson(K.personaVersion(version.id), version);
-  await db.setJson(K.persona(personaId), p);
-  await db.redis.rpush(K.personaVersions(personaId), version.id);
+  const MAX_VERSIONS = 50;
+  const evicted = await db.redis.lrange(verKey, 0, -(MAX_VERSIONS));
+  const pipe = db.redis.pipeline();
+  pipe.set(K.personaVersion(version.id), JSON.stringify(version));
+  pipe.set(K.persona(personaId), JSON.stringify(p));
+  pipe.rpush(verKey, version.id);
+  pipe.ltrim(verKey, -MAX_VERSIONS, -1);
+  await pipe.exec();
+  if (evicted.length) {
+    const drop = evicted
+      .filter((vid) => vid && vid !== version.id)
+      .map((vid) => K.personaVersion(vid));
+    if (drop.length) await db.del(...drop);
+  }
   invalidatePromptCache(personaId);
   promptCache.set(personaId, prompt);
   return version;
@@ -1523,8 +1848,14 @@ export async function updatePersonaMeta(
     p.visibility = patch.visibility;
     if (p.visibility === "public" && p.enabled) {
       await db.redis.sadd(K.personasPublic, personaId);
+      if (p.owner_user_id === "system") {
+        await db.redis.sadd(K.personasSystem, personaId);
+      }
     } else {
       await db.redis.srem(K.personasPublic, personaId);
+      if (p.owner_user_id === "system") {
+        await db.redis.srem(K.personasSystem, personaId);
+      }
     }
   }
   if (patch.mode != null) {
@@ -1573,6 +1904,9 @@ export async function softDeletePersona(
   const pipe = db.redis.pipeline();
   pipe.set(K.persona(personaId), JSON.stringify(p));
   pipe.srem(K.personasPublic, personaId);
+  if (p.owner_user_id === "system") {
+    pipe.srem(K.personasSystem, personaId);
+  }
   // Drop from owner library so /me lists don't keep a dead reference.
   // personasByOwner is kept so admin can restore / audit lineage.
   if (p.owner_user_id && p.owner_user_id !== "system") {
@@ -1594,6 +1928,9 @@ export async function restorePersona(
   pipe.set(K.persona(personaId), JSON.stringify(p));
   if (p.visibility === "public") {
     pipe.sadd(K.personasPublic, personaId);
+    if (p.owner_user_id === "system") {
+      pipe.sadd(K.personasSystem, personaId);
+    }
   }
   if (p.owner_user_id && p.owner_user_id !== "system") {
     pipe.sadd(K.personaLib(p.owner_user_id), personaId);
@@ -1660,9 +1997,13 @@ const publicPersonasSnapshot = new SnapshotCache<readonly Persona[]>(
   SQUARE_SNAPSHOT_MS,
 );
 
+registerCacheInvalidationHook((ev) => {
+  if (ev.kind === "square") publicPersonasSnapshot.invalidate();
+});
+
 /** Drop the square snapshot after any mutation that changes what it contains. */
 export function invalidatePublicPersonasSnapshot(): void {
-  publicPersonasSnapshot.invalidate();
+  broadcastCacheInvalidation({ kind: "square" });
 }
 
 /**
@@ -1782,42 +2123,42 @@ export async function listUserPersonaLibrary(
   db: RedisStore,
   userId: string,
 ): Promise<Persona[]> {
-  // Avoid full personasAll scan: cached public snapshot + library + owned.
-  // The three reads are independent — issue them together (1 RTT with
-  // autopipelining) instead of chaining SMEMBERS → MGET → SMEMBERS → MGET.
-  const [publicPersonas, libIds, owned] = await Promise.all([
-    listPublicPersonasCached(db),
+  const [sysIds, libIds, ownedIds] = await Promise.all([
+    db.redis.smembers(K.personasSystem) as Promise<string[]>,
     db.redis.smembers(K.personaLib(userId)) as Promise<string[]>,
-    listPersonasByOwner(db, userId),
+    db.redis.smembers(K.personasByOwner(userId)) as Promise<string[]>,
   ]);
+  // Legacy fallback: if personasSystem hasn't been populated yet, derive system items from public square snapshot once.
+  let systemRows: readonly Persona[] = [];
+  if (!sysIds.length) {
+    const pub = await listPublicPersonasCached(db);
+    systemRows = pub.filter((p) => p.owner_user_id === "system" && p.visibility === "public");
+    if (systemRows.length) {
+      const pipe = db.redis.pipeline();
+      for (const p of systemRows) pipe.sadd(K.personasSystem, p.id);
+      await pipe.exec().catch(() => {});
+    }
+  }
   const libSet = new Set(libIds);
-  // Library ids not already covered by the public snapshot (private / forked)
-  const publicIdSet = new Set(publicPersonas.map((p) => p.id));
-  const extraIds = libIds.filter((id) => !publicIdSet.has(id));
-  const extraRows = extraIds.length
-    ? await db.mgetJson<Persona>(extraIds.map((id) => K.persona(id)))
+  const allIds = [...new Set([...sysIds, ...libIds, ...ownedIds])];
+  const fetched = allIds.length
+    ? await db.mgetJson<Persona>(allIds.map((id) => K.persona(id)))
     : [];
   const candidates: (Persona | null)[] = [
-    ...publicPersonas,
-    ...extraRows.map((raw) => normalizePersona(raw ?? undefined) ?? null),
+    ...systemRows,
+    ...fetched.map((raw) => normalizePersona(raw ?? undefined) ?? null),
   ];
   const map = new Map<string, Persona>();
   for (const p of candidates) {
     if (!p || !p.enabled) continue;
-    // system public always available
     if (p.owner_user_id === "system" && p.visibility === "public") {
       map.set(p.id, p);
       continue;
     }
-    // private only if owner
     if (p.visibility === "private" && p.owner_user_id !== userId) continue;
-    // in library set or will be filled by owned below
     if (libSet.has(p.id) || p.owner_user_id === userId) {
       map.set(p.id, p);
     }
-  }
-  for (const p of owned) {
-    if (p.enabled) map.set(p.id, p);
   }
   return [...map.values()].sort((a, b) =>
     a.display_name.localeCompare(b.display_name, "zh"),
@@ -2098,28 +2439,42 @@ export async function getContextToken(
   return v && v.trim() ? v : null;
 }
 
+const proactiveLockTokens = new Map<string, string>();
+
 export async function tryAcquireProactiveLock(
   db: RedisStore,
   botAccountId: string,
   peerId: string,
   ttlSec: number,
+  token?: string,
 ): Promise<boolean> {
+  const key = K.proactiveLock(botAccountId, peerId);
+  const tok = token ?? newId("plock");
   const ok = await db.redis.set(
-    K.proactiveLock(botAccountId, peerId),
-    "1",
+    key,
+    tok,
     "EX",
     Math.max(30, ttlSec),
     "NX",
   );
-  return ok === "OK";
+  if (ok === "OK") {
+    proactiveLockTokens.set(key, tok);
+    return true;
+  }
+  return false;
 }
 
 export async function releaseProactiveLock(
   db: RedisStore,
   botAccountId: string,
   peerId: string,
+  token?: string,
 ): Promise<void> {
-  await db.del(K.proactiveLock(botAccountId, peerId));
+  const key = K.proactiveLock(botAccountId, peerId);
+  const tok = token ?? proactiveLockTokens.get(key);
+  if (!tok) return;
+  proactiveLockTokens.delete(key);
+  await atomicReleaseLock(db, key, tok);
 }
 
 export async function getProactiveDayCount(
@@ -2141,12 +2496,7 @@ export async function incrProactiveDayCount(
   day: string = dayKey(),
 ): Promise<number> {
   const key = K.proactiveDayCount(botAccountId, peerId, day);
-  const n = await db.redis.incr(key);
-  if (n === 1) {
-    // Expire ~2 days after the day key to cover timezone edge cases
-    await db.redis.expire(key, 60 * 60 * 48);
-  }
-  return n;
+  return atomicIncrWithTtl(db, key, 60 * 60 * 48);
 }
 
 /** Record a proactive send (or attempt) on the peer record. */
@@ -2183,14 +2533,11 @@ export async function listPeers(
   }
   const pairs = (await db.redis.smembers(K.peersAll)) as string[];
   if (!pairs.length) return [];
-  const keys: string[] = [];
-  for (const pair of pairs) {
-    const [botId, peerId] = pair.split("|");
-    if (!botId || !peerId) continue;
-    keys.push(K.peer(botId, peerId));
-  }
-  if (!keys.length) return [];
-  const rows = await db.mgetJson<Peer>(keys);
+  const parsed = parsePeerPairs(pairs);
+  if (!parsed.length) return [];
+  const rows = await db.mgetJson<Peer>(
+    parsed.map((p) => K.peer(p.botId, p.peerId)),
+  );
   return rows.filter((p): p is Peer => Boolean(p));
 }
 
@@ -2331,11 +2678,18 @@ export async function resolvePersonaForPeer(
   db: RedisStore,
   botAccountId: string,
   peerId: string,
+  ownerUserId?: string,
 ): Promise<Persona | undefined> {
   const assigned = await getAssignmentPersonaId(db, botAccountId, peerId);
   if (assigned) {
     const p = await getPersona(db, assigned);
-    if (p?.enabled) return p;
+    if (p?.enabled) {
+      if (p.owner_user_id === "system" && p.visibility === "public") return p;
+      if (p.visibility === "public") return p;
+      const owner =
+        ownerUserId ?? (await getBotAccount(db, botAccountId))?.owner_user_id;
+      if (owner && (await userCanUsePersona(db, owner, assigned))) return p;
+    }
   }
   return getDefaultPersona(db);
 }
@@ -2446,6 +2800,16 @@ export async function listMemories(
   return raw.map((r) => JSON.parse(r) as MemoryRow);
 }
 
+export async function listMemoryPersonaIds(
+  db: RedisStore,
+  botAccountId: string,
+  peerId: string,
+): Promise<string[]> {
+  return (await db.redis.smembers(
+    K.memoryPersonas(botAccountId, peerId),
+  )) as string[];
+}
+
 export async function replaceMemories(
   db: RedisStore,
   botAccountId: string,
@@ -2455,6 +2819,7 @@ export async function replaceMemories(
   opts?: { maxItems?: number },
 ): Promise<void> {
   const key = K.memories(botAccountId, peerId, personaId);
+  const idxKey = K.memoryPersonas(botAccountId, peerId);
   const maxItems = Math.max(1, opts?.maxItems ?? 100);
   const cleaned: string[] = [];
   const seen = new Set<string>();
@@ -2481,16 +2846,18 @@ export async function replaceMemories(
       updated_at: at,
     } satisfies MemoryRow),
   );
-  // DEL + all RPUSHes in one round trip. Was 1 + N sequential RTTs (N up to
-  // MEMORY_MAX_ITEMS), and left a window where the list was deleted but not
-  // yet refilled — a concurrent listMemories saw truncated memory.
   const pipe = db.redis.pipeline();
   pipe.del(key);
-  if (rows.length) pipe.rpush(key, ...rows);
+  if (rows.length) {
+    pipe.rpush(key, ...rows);
+    pipe.sadd(idxKey, personaId);
+  } else {
+    pipe.srem(idxKey, personaId);
+  }
   await pipe.exec();
 }
 
-/** Delete a single memory by id within a bot/peer/persona list. */
+/** Delete a single memory by id within a bot/peer/persona list atomically. */
 export async function deleteMemory(
   db: RedisStore,
   botAccountId: string,
@@ -2499,29 +2866,11 @@ export async function deleteMemory(
   memoryId: string,
 ): Promise<boolean> {
   const key = K.memories(botAccountId, peerId, personaId);
-  const raw = await db.redis.lrange(key, 0, -1);
-  if (!raw.length) return false;
-  const kept: string[] = [];
-  let found = false;
-  for (const r of raw) {
-    try {
-      const row = JSON.parse(r) as MemoryRow;
-      if (row.id === memoryId) {
-        found = true;
-        continue;
-      }
-      kept.push(r);
-    } catch {
-      kept.push(r);
-    }
+  const { found, remaining } = await atomicDeleteMemory(db, key, memoryId);
+  if (found && remaining === 0) {
+    await db.redis.srem(K.memoryPersonas(botAccountId, peerId), personaId);
   }
-  if (!found) return false;
-  // Atomic-ish rewrite in one round trip (no delete-then-refill window)
-  const pipe = db.redis.pipeline();
-  pipe.del(key);
-  if (kept.length) pipe.rpush(key, ...kept);
-  await pipe.exec();
-  return true;
+  return found;
 }
 
 export async function clearMemories(
@@ -2530,21 +2879,30 @@ export async function clearMemories(
   peerId: string,
   personaId?: string,
 ): Promise<void> {
+  const idxKey = K.memoryPersonas(botAccountId, peerId);
   if (personaId) {
     await db.del(K.memories(botAccountId, peerId, personaId));
+    await db.redis.srem(idxKey, personaId);
+    return;
+  }
+  const indexed = await listMemoryPersonaIds(db, botAccountId, peerId);
+  if (indexed.length) {
+    await db.del(
+      ...indexed.map((pid) => K.memories(botAccountId, peerId, pid)),
+      idxKey,
+    );
     return;
   }
   const personas = await listPersonas(db);
   if (!personas.length) return;
-  // One DEL for every persona-scoped list (was N+1 round trips)
   await db.del(
     ...personas.map((p) => K.memories(botAccountId, peerId, p.id)),
+    idxKey,
   );
 }
 
 /**
- * Memories for many personas in one wave (chunked pipeline of LRANGE).
- * Replaces `for (const p of personas) await listMemories(...)`.
+ * Memories for many personas in bounded waves (chunked pipeline of LRANGE).
  */
 export async function listMemoriesMany(
   db: RedisStore,
@@ -2555,21 +2913,12 @@ export async function listMemoriesMany(
   const out = new Map<string, MemoryRow[]>();
   if (!personaIds.length) return out;
   const CHUNK = 200;
-  const chunks: string[][] = [];
-  for (let off = 0; off < personaIds.length; off += CHUNK) {
-    chunks.push(personaIds.slice(off, off + CHUNK));
-  }
-  const results = await Promise.all(
-    chunks.map((ids) => {
-      const pipe = db.redis.pipeline();
-      for (const id of ids) {
-        pipe.lrange(K.memories(botAccountId, peerId, id), 0, -1);
-      }
-      return pipe.exec();
-    }),
-  );
-  chunks.forEach((ids, ci) => {
-    const res = results[ci];
+  await runChunksBounded(personaIds, CHUNK, async (ids) => {
+    const pipe = db.redis.pipeline();
+    for (const id of ids) {
+      pipe.lrange(K.memories(botAccountId, peerId, id), 0, -1);
+    }
+    const res = await pipe.exec();
     ids.forEach((id, i) => {
       const raw = res?.[i]?.[1];
       if (!Array.isArray(raw) || !raw.length) return;
@@ -2630,32 +2979,34 @@ export async function recordTokenUsage(
   },
 ): Promise<void> {
   const day = dayKey();
-  const total = input.promptTokens + input.completionTokens;
+  const pt = Number.isFinite(input.promptTokens) ? Math.max(0, Math.floor(input.promptTokens)) : 0;
+  const ct = Number.isFinite(input.completionTokens) ? Math.max(0, Math.floor(input.completionTokens)) : 0;
+  const total = pt + ct;
+  const TTL_90D = 90 * 24 * 3600;
   const pipe = db.redis.pipeline();
   const dayKeyH = K.usageDay(day);
-  pipe.hincrby(dayKeyH, "prompt_tokens", input.promptTokens);
-  pipe.hincrby(dayKeyH, "completion_tokens", input.completionTokens);
+  pipe.hincrby(dayKeyH, "prompt_tokens", pt);
+  pipe.hincrby(dayKeyH, "completion_tokens", ct);
   pipe.hincrby(dayKeyH, "total_tokens", total);
   pipe.hincrby(dayKeyH, "requests", 1);
-  pipe.expire(dayKeyH, 90 * 24 * 3600);
+  pipe.expire(dayKeyH, TTL_90D, "NX");
   if (input.userId) {
     const uk = K.usageDayUser(day, input.userId);
     pipe.hincrby(uk, "total_tokens", total);
     pipe.hincrby(uk, "requests", 1);
     if (input.username) pipe.hset(uk, "username", input.username);
-    pipe.expire(uk, 90 * 24 * 3600);
+    pipe.expire(uk, TTL_90D, "NX");
     pipe.sadd(K.usageDayUsers(day), input.userId);
-    // The index sets had no TTL while the hashes they point at expire at 90d
-    pipe.expire(K.usageDayUsers(day), 90 * 24 * 3600);
+    pipe.expire(K.usageDayUsers(day), TTL_90D, "NX");
   }
   if (input.botId) {
     const bk = K.usageDayBot(day, input.botId);
     pipe.hincrby(bk, "total_tokens", total);
     pipe.hincrby(bk, "requests", 1);
     if (input.botName) pipe.hset(bk, "display_name", input.botName);
-    pipe.expire(bk, 90 * 24 * 3600);
+    pipe.expire(bk, TTL_90D, "NX");
     pipe.sadd(K.usageDayBots(day), input.botId);
-    pipe.expire(K.usageDayBots(day), 90 * 24 * 3600);
+    pipe.expire(K.usageDayBots(day), TTL_90D, "NX");
   }
   await pipe.exec();
 }
@@ -2677,7 +3028,6 @@ export async function getUsageDayStats(
   const by_user: UsageDayStats["by_user"] = {};
   const by_bot: UsageDayStats["by_bot"] = {};
 
-  // Chunk pipelines — large by_user/by_bot days stall Upstash if unbounded
   const CHUNK = 150;
   const allKeys: { kind: "user" | "bot"; id: string; key: string }[] = [
     ...userIds.map((uid) => ({
@@ -2691,21 +3041,10 @@ export async function getUsageDayStats(
       key: K.usageDayBot(day, bid),
     })),
   ];
-  // Chunked so a big day doesn't build one enormous pipeline, but the chunks
-  // run together — serializing them made this ~N/150 round trips.
-  const slices: (typeof allKeys)[] = [];
-  for (let off = 0; off < allKeys.length; off += CHUNK) {
-    slices.push(allKeys.slice(off, off + CHUNK));
-  }
-  const execs = await Promise.all(
-    slices.map((slice) => {
-      const pipe = db.redis.pipeline();
-      for (const row of slice) pipe.hgetall(row.key);
-      return pipe.exec();
-    }),
-  );
-  slices.forEach((slice, si) => {
-    const res = execs[si];
+  await runChunksBounded(allKeys, CHUNK, async (slice) => {
+    const pipe = db.redis.pipeline();
+    for (const row of slice) pipe.hgetall(row.key);
+    const res = await pipe.exec();
     slice.forEach((row, j) => {
       const hrow = (res?.[j]?.[1] ?? {}) as Record<string, string>;
       if (row.kind === "user") {
@@ -2778,7 +3117,15 @@ const doctorSnapshotCache = new SnapshotCache<DoctorSnapshot>(
 export async function doctorSnapshot(
   db: RedisStore,
 ): Promise<DoctorSnapshot> {
-  return doctorSnapshotCache.get(() => computeDoctorSnapshot(db));
+  return doctorSnapshotCache.get(async () => {
+    const shared = await db
+      .getJson<DoctorSnapshot>(K.doctorCache)
+      .catch(() => null);
+    if (shared && typeof shared.bots === "number") return shared;
+    const snap = await computeDoctorSnapshot(db);
+    await db.setJson(K.doctorCache, snap, 30).catch(() => {});
+    return snap;
+  });
 }
 
 async function computeDoctorSnapshot(
@@ -2878,31 +3225,23 @@ async function computeDeepStats(
   };
 }
 
-/** Total length across many Redis lists — chunked pipeline, like listMemoriesMany. */
+/** Total length across many Redis lists — bounded chunked pipelines. */
 async function sumListLengths(
   db: RedisStore,
   keys: string[],
 ): Promise<number> {
   if (!keys.length) return 0;
   const CHUNK = 200;
-  const chunks: string[][] = [];
-  for (let off = 0; off < keys.length; off += CHUNK) {
-    chunks.push(keys.slice(off, off + CHUNK));
-  }
-  const results = await Promise.all(
-    chunks.map((slice) => {
-      const pipe = db.redis.pipeline();
-      for (const key of slice) pipe.llen(key);
-      return pipe.exec();
-    }),
-  );
   let total = 0;
-  for (const res of results) {
+  await runChunksBounded(keys, CHUNK, async (slice) => {
+    const pipe = db.redis.pipeline();
+    for (const key of slice) pipe.llen(key);
+    const res = await pipe.exec();
     for (const entry of res ?? []) {
       const n = Number(entry?.[1] ?? 0);
       if (Number.isFinite(n) && n > 0) total += n;
     }
-  }
+  });
   return total;
 }
 
@@ -2965,7 +3304,7 @@ function normalizeSticker(raw: Sticker | null | undefined): Sticker | undefined 
   };
 }
 
-/** Sync public / pending index sets from current meta. */
+/** Sync public / pending / system index sets from current meta. */
 async function syncStickerIndexes(
   db: RedisStore,
   s: Sticker,
@@ -2975,11 +3314,13 @@ async function syncStickerIndexes(
     s.visibility === "public" &&
     s.review_status === "approved";
   const pending = s.enabled === 1 && s.review_status === "pending";
+  const onSystem = onSquare && s.owner_user_id === "system";
 
-  // Both index writes in one round trip
   const pipe = db.redis.pipeline();
   if (onSquare) pipe.sadd(K.stickersPublic, s.id);
   else pipe.srem(K.stickersPublic, s.id);
+  if (onSystem) pipe.sadd(K.stickersSystem, s.id);
+  else pipe.srem(K.stickersSystem, s.id);
   if (pending) pipe.sadd(K.stickersPending, s.id);
   else pipe.srem(K.stickersPending, s.id);
   await pipe.exec();
@@ -3037,7 +3378,10 @@ export async function createSticker(
   let slug = (input.slug || "").trim().toLowerCase();
   if (!slug) slug = generateStickerSlug(owner, input.displayName);
   if (!isValidStickerSlug(slug)) throw new Error("invalid slug");
-  if (await getStickerBySlug(db, slug)) throw new Error("slug exists");
+
+  const id = newId("sticker");
+  const slugClaim = await db.redis.set(K.stickerSlug(slug), id, "NX");
+  if (slugClaim !== "OK") throw new Error("slug exists");
 
   const autoApprove =
     input.autoApprove === true ||
@@ -3052,7 +3396,6 @@ export async function createSticker(
     review_status = "pending";
   }
 
-  const id = newId("sticker");
   const ext = (input.mime.split("/")[1] || "bin").replace("jpeg", "jpg");
   const fileName = input.fileName?.trim() || `${id}.${ext}`;
   const now = nowIso();
@@ -3080,18 +3423,20 @@ export async function createSticker(
     created_at: now,
     updated_at: now,
   };
-  if (!input.data?.length) throw new Error("empty blob");
-  // Blob + meta + every index in one round trip (was 5–7 sequential RTTs)
   const pipe = db.redis.pipeline();
   pipe.set(K.stickerBlob(id), input.data);
   pipe.set(K.sticker(id), JSON.stringify(row));
   pipe.sadd(K.stickersAll, id);
-  pipe.set(K.stickerSlug(slug), id);
   if (owner !== "system") {
     pipe.sadd(K.stickersByOwner(owner), id);
     pipe.sadd(K.stickerLib(owner), id);
   }
-  await pipe.exec();
+  try {
+    await pipe.exec();
+  } catch (err) {
+    await atomicReleaseLock(db, K.stickerSlug(slug), id).catch(() => {});
+    throw err;
+  }
   await syncStickerIndexes(db, row);
   return row;
 }
@@ -3166,8 +3511,12 @@ const publicStickersSnapshot = new SnapshotCache<readonly Sticker[]>(
   SQUARE_SNAPSHOT_MS,
 );
 
+registerCacheInvalidationHook((ev) => {
+  if (ev.kind === "sticker_square") publicStickersSnapshot.invalidate();
+});
+
 export function invalidatePublicStickersSnapshot(): void {
-  publicStickersSnapshot.invalidate();
+  broadcastCacheInvalidation({ kind: "sticker_square" });
 }
 
 /** Square-visible stickers (2 RTTs on miss, 0 on hit). Shared + frozen — see personas. */
@@ -3277,43 +3626,41 @@ export async function listUserStickerLibrary(
   db: RedisStore,
   userId: string,
 ): Promise<Sticker[]> {
-  const map = new Map<string, Sticker>();
-  // Public snapshot, library set and owned set are independent — fetch together
-  // instead of 3 chained SMEMBERS→MGET pairs (6 sequential RTTs).
-  const [publicStickers, libIds, owned] = await Promise.all([
-    listPublicStickersCached(db),
+  const [sysIds, libIds, ownedIds] = await Promise.all([
+    db.redis.smembers(K.stickersSystem) as Promise<string[]>,
     db.redis.smembers(K.stickerLib(userId)) as Promise<string[]>,
-    listStickersByOwner(db, userId),
+    db.redis.smembers(K.stickersByOwner(userId)) as Promise<string[]>,
   ]);
-  // system public approved
-  for (const s of publicStickers) {
-    if (s.owner_user_id === "system" && stickerUsableByUser(s, userId)) {
+  let systemRows: readonly Sticker[] = [];
+  if (!sysIds.length) {
+    const pub = await listPublicStickersCached(db);
+    systemRows = pub.filter(
+      (s) => s.owner_user_id === "system" && stickerUsableByUser(s, userId),
+    );
+    if (systemRows.length) {
+      const pipe = db.redis.pipeline();
+      for (const s of systemRows) pipe.sadd(K.stickersSystem, s.id);
+      await pipe.exec().catch(() => {});
+    }
+  }
+  const allIds = [...new Set([...sysIds, ...libIds, ...ownedIds])];
+  const fetched = allIds.length
+    ? await db.mgetJson<Sticker>(allIds.map((id) => K.sticker(id)))
+    : [];
+  const map = new Map<string, Sticker>();
+  for (const s of systemRows) {
+    if (stickerUsableByUser(s, userId)) map.set(s.id, s);
+  }
+  for (const raw of fetched) {
+    const s = normalizeSticker(raw ?? undefined);
+    if (!s || !s.enabled) continue;
+    if (s.owner_user_id === userId) {
+      if (s.review_status !== "rejected") map.set(s.id, s);
+      continue;
+    }
+    if (s.visibility === "public" && s.review_status === "approved") {
       map.set(s.id, s);
     }
-  }
-  if (libIds.length) {
-    const publicById = new Map(publicStickers.map((s) => [s.id, s]));
-    const missing = libIds.filter((id) => !publicById.has(id));
-    const extra = missing.length
-      ? await db.mgetJson<Sticker>(missing.map((id) => K.sticker(id)))
-      : [];
-    const libStickers: (Sticker | undefined)[] = [
-      ...libIds.map((id) => publicById.get(id)).filter(Boolean),
-      ...extra.map((raw) => normalizeSticker(raw ?? undefined)),
-    ];
-    for (const s of libStickers) {
-      if (!s || !s.enabled) continue;
-      if (s.owner_user_id === userId) {
-        if (s.review_status !== "rejected") map.set(s.id, s);
-        continue;
-      }
-      if (s.visibility === "public" && s.review_status === "approved") {
-        map.set(s.id, s);
-      }
-    }
-  }
-  for (const s of owned) {
-    if (s.enabled && s.review_status !== "rejected") map.set(s.id, s);
   }
   return [...map.values()].sort((a, b) =>
     a.display_name.localeCompare(b.display_name, "zh"),
@@ -3462,7 +3809,31 @@ export async function createTryChatSession(
     msgCount: 0,
   };
   await db.setJson(K.trySession(sessionId), session, ttlSec);
+  const nowMs = Date.now();
+  const zKey = K.trySessionsByUser(input.userId);
+  const pipe = db.redis.pipeline();
+  pipe.zremrangebyscore(zKey, 0, nowMs);
+  pipe.zadd(zKey, nowMs + ttlSec * 1000, sessionId);
+  pipe.expire(zKey, ttlSec + 3600);
+  await pipe.exec().catch(() => {});
   return { sessionId, session, ttlSec };
+}
+
+export async function countActiveTryChatSessions(
+  db: RedisStore,
+  userId: string,
+): Promise<number> {
+  const zKey = K.trySessionsByUser(userId);
+  await db.redis.zremrangebyscore(zKey, 0, Date.now()).catch(() => {});
+  return Number((await db.redis.zcard(zKey).catch(() => 0)) || 0);
+}
+
+export async function incrTryChatSessionMsgCount(
+  db: RedisStore,
+  sessionId: string,
+  ttlSec = 3600,
+): Promise<number> {
+  return atomicIncrWithTtl(db, K.trySessionCount(sessionId), Math.max(60, ttlSec));
 }
 
 export async function getTryChatSession(
@@ -3485,9 +3856,21 @@ export async function saveTryChatSession(
 export async function deleteTryChatSession(
   db: RedisStore,
   sessionId: string,
+  userId?: string,
 ): Promise<void> {
-  await db.del(K.trySession(sessionId));
-  await db.del(K.trySessionMsgs(sessionId));
+  let uid = userId;
+  if (!uid) {
+    const s = await getTryChatSession(db, sessionId).catch(() => null);
+    uid = s?.userId;
+  }
+  await db.del(
+    K.trySession(sessionId),
+    K.trySessionMsgs(sessionId),
+    K.trySessionCount(sessionId),
+  );
+  if (uid) {
+    await db.redis.zrem(K.trySessionsByUser(uid), sessionId).catch(() => {});
+  }
 }
 
 export async function listTryChatMessages(
@@ -3534,12 +3917,7 @@ export async function incrTryChatDayCount(
   day?: string,
 ): Promise<number> {
   const d = day || dayKey();
-  const key = K.tryDayCount(userId, d);
-  const n = await db.redis.incr(key);
-  if (n === 1) {
-    await db.redis.expire(key, 2 * 24 * 3600);
-  }
-  return n;
+  return atomicIncrWithTtl(db, K.tryDayCount(userId, d), 2 * 24 * 3600);
 }
 
 export async function getTryChatDayCount(
@@ -3655,10 +4033,13 @@ export async function updateStickerMeta(
     const nextSlug = patch.slug.trim().toLowerCase();
     if (!isValidStickerSlug(nextSlug)) throw new Error("invalid slug");
     if (nextSlug !== cur.slug) {
-      const existing = await getStickerBySlug(db, nextSlug);
-      if (existing && existing.id !== id) throw new Error("slug exists");
-      await db.redis.del(K.stickerSlug(cur.slug));
-      await db.redis.set(K.stickerSlug(nextSlug), id);
+      // Atomically claim the target slug before releasing the old one.
+      const claimed = await db.redis.set(K.stickerSlug(nextSlug), id, "NX");
+      if (claimed !== "OK") {
+        const ownerId = await db.redis.get(K.stickerSlug(nextSlug));
+        if (ownerId !== id) throw new Error("slug exists");
+      }
+      await atomicReleaseLock(db, K.stickerSlug(cur.slug), id);
       cur.slug = nextSlug;
     }
   }
@@ -3723,9 +4104,11 @@ export async function deleteSticker(
   pipe.del(K.sticker(id), K.stickerBlob(id), K.stickerSlug(cur.slug));
   pipe.srem(K.stickersAll, id);
   pipe.srem(K.stickersPublic, id);
+  pipe.srem(K.stickersSystem, id);
   pipe.srem(K.stickersPending, id);
   if (cur.owner_user_id && cur.owner_user_id !== "system") {
     pipe.srem(K.stickersByOwner(cur.owner_user_id), id);
+    pipe.srem(K.stickerLib(cur.owner_user_id), id);
   }
   await pipe.exec();
   invalidatePublicStickersSnapshot();

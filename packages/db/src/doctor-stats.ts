@@ -76,7 +76,7 @@ export function memoryKeys(
  * lists). Past the cap the snapshot reports `deepStats: false` so the UI can say
  * "not measured" instead of showing a zero that reads like "none".
  */
-export const DEFAULT_DEEP_STATS_MAX_PEERS = 5000;
+export const DEFAULT_DEEP_STATS_MAX_PEERS = 1000;
 
 export function deepStatsMaxPeers(
   env: NodeJS.ProcessEnv = process.env,

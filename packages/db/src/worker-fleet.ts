@@ -713,17 +713,19 @@ export async function getBotLeaseOwner(
   return (await db.redis.get(K.botLease(botId))) as string | null;
 }
 
-/** Map botId → workerId for all currently leased bots. */
+/** Map botId → workerId for all currently leased bots owned by live workers. */
 export async function listLeasedBots(
   db: RedisStore,
 ): Promise<Record<string, string>> {
   const workerIds = (await db.redis.smembers(K.workersReg)) as string[];
   if (!workerIds.length) return {};
-  const lists = await db.smembersMany(
-    workerIds.map((id) => K.workerBots(id)),
-  );
+  const [liveFlags, lists] = await Promise.all([
+    db.existsMany(workerIds.map((id) => K.workerMeta(id))),
+    db.smembersMany(workerIds.map((id) => K.workerBots(id))),
+  ]);
   const out: Record<string, string> = {};
   workerIds.forEach((wid, i) => {
+    if (!liveFlags[i]) return;
     for (const botId of lists[i] ?? []) {
       out[botId] = wid;
     }
@@ -744,10 +746,12 @@ export async function listWorkerMetas(db: RedisStore): Promise<WorkerMeta[]> {
   return rows.filter((m): m is WorkerMeta => Boolean(m));
 }
 
+const WORKER_BOTS_SET_TTL_SEC = 7 * 24 * 3600;
+
 /**
- * Try to claim up to `slots` pollable bots for this worker (SET NX + EX).
- * Uses pipelines so hundreds of bots are a few RTTs (critical on Upstash).
- * Returns newly claimed bot ids (not ones already owned).
+ * Claim up to `slots` unleased pollable bots.
+ * Pre-filters via MGET so steady-state ticks with spare capacity emit ZERO
+ * wasted SET NX commands against already-leased bots.
  */
 export async function claimBotLeases(
   db: RedisStore,
@@ -759,22 +763,28 @@ export async function claimBotLeases(
   const pollable = (await db.redis.smembers(K.botsPollable)) as string[];
   if (!pollable.length) return [];
 
-  // Mild shuffle so multiple workers don't always race the same prefix
-  for (let i = pollable.length - 1; i > 0; i--) {
+  // Pre-filter to only bots that currently have no lease key (1 chunked MGET).
+  const owners = await db.mgetStrings(pollable.map((id) => K.botLease(id)));
+  const candidates: string[] = [];
+  for (let i = 0; i < pollable.length; i++) {
+    if (!owners[i]) candidates.push(pollable[i]!);
+  }
+  if (!candidates.length) return [];
+
+  // Mild shuffle so multiple workers don't always race the same prefix.
+  for (let i = candidates.length - 1; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1));
-    const t = pollable[i]!;
-    pollable[i] = pollable[j]!;
-    pollable[j] = t;
+    const t = candidates[i]!;
+    candidates[i] = candidates[j]!;
+    candidates[j] = t;
   }
 
   const claimed: string[] = [];
-  const batchSize = 80;
+  const { atomicReleaseLeasesBatch } = await import("./lua.js");
   let offset = 0;
-  while (claimed.length < slots && offset < pollable.length) {
+  while (claimed.length < slots && offset < candidates.length) {
     const need = slots - claimed.length;
-    // Over-fetch a bit: some SET NX will miss (already leased)
-    const take = Math.min(batchSize, Math.max(need, Math.min(need * 2, batchSize)));
-    const batch = pollable.slice(offset, offset + take);
+    const batch = candidates.slice(offset, offset + Math.min(need, 80));
     offset += batch.length;
     if (!batch.length) break;
 
@@ -786,30 +796,31 @@ export async function claimBotLeases(
     const got: string[] = [];
     batch.forEach((botId, i) => {
       const row = res?.[i];
-      // ioredis: [err, result]; SET NX → "OK" | null
       if (row && !row[0] && row[1] === "OK") got.push(botId);
     });
     if (got.length) {
       const keep = got.slice(0, slots - claimed.length);
       if (keep.length) {
-        await db.redis.sadd(K.workerBots(workerId), ...keep);
+        const idxPipe = db.redis.pipeline();
+        idxPipe.sadd(K.workerBots(workerId), ...keep);
+        idxPipe.expire(K.workerBots(workerId), WORKER_BOTS_SET_TTL_SEC);
+        await idxPipe.exec();
         claimed.push(...keep);
       }
-      // Released extras we won but don't need (capacity)
       const extra = got.slice(keep.length);
       if (extra.length) {
-        const drop = db.redis.pipeline();
-        for (const botId of extra) {
-          drop.del(K.botLease(botId));
-        }
-        await drop.exec();
+        await atomicReleaseLeasesBatch(
+          db,
+          extra.map((id) => K.botLease(id)),
+          workerId,
+        );
       }
     }
   }
   return claimed;
 }
 
-/** Renew leases we still own; drop local ownership if stolen/expired. */
+/** Atomically renew leases we still own via Lua (eliminates GET→SET split-brain). */
 export async function renewOwnedLeases(
   db: RedisStore,
   workerId: string,
@@ -820,37 +831,32 @@ export async function renewOwnedLeases(
   const lost: string[] = [];
   if (!botIds.length) return { renewed, lost };
 
-  // Batch GET (one RTT)
-  const getPipe = db.redis.pipeline();
-  for (const botId of botIds) getPipe.get(K.botLease(botId));
-  const gets = await getPipe.exec();
-
-  const setPipe = db.redis.pipeline();
-  const lostIds: string[] = [];
-  botIds.forEach((botId, i) => {
-    const row = gets?.[i];
-    const owner = row && !row[0] ? (row[1] as string | null) : null;
-    if (owner === workerId) {
-      setPipe.set(K.botLease(botId), workerId, "EX", ttlSec);
-      renewed.push(botId);
-    } else {
-      lostIds.push(botId);
-      lost.push(botId);
-    }
-  });
-  if (renewed.length) await setPipe.exec();
-  if (lostIds.length) {
-    const rem = db.redis.pipeline();
-    for (const botId of lostIds) rem.srem(K.workerBots(workerId), botId);
-    await rem.exec();
+  const { atomicRenewLeasesBatch } = await import("./lua.js");
+  const chunk = 100;
+  for (let i = 0; i < botIds.length; i += chunk) {
+    const slice = botIds.slice(i, i + chunk);
+    const flags = await atomicRenewLeasesBatch(
+      db,
+      slice.map((id) => K.botLease(id)),
+      workerId,
+      ttlSec,
+    );
+    slice.forEach((id, j) => {
+      if (flags[j]) renewed.push(id);
+      else lost.push(id);
+    });
+  }
+  if (renewed.length) {
+    await db.redis
+      .expire(K.workerBots(workerId), WORKER_BOTS_SET_TTL_SEC)
+      .catch(() => 0);
+  }
+  if (lost.length) {
+    await db.redis.srem(K.workerBots(workerId), ...lost).catch(() => 0);
   }
   return { renewed, lost };
 }
 
-/**
- * Rebuild `wa:bots:pollable` for active bots that have credentials and are not paused.
- * Few RTTs even for hundreds of bots (MGET/pipeline EXISTS + SADD).
- */
 export async function rebuildPollableSet(
   db: RedisStore,
   bots: Array<{ id: string; status: string }>,
@@ -865,7 +871,6 @@ export async function rebuildPollableSet(
     toMark.push(b.id);
   });
   if (!toMark.length) return 0;
-  // SADD accepts multiple members; chunk for very large fleets
   const chunk = 500;
   for (let i = 0; i < toMark.length; i += chunk) {
     const part = toMark.slice(i, i + chunk);
@@ -879,17 +884,13 @@ export async function releaseBotLease(
   workerId: string,
   botId: string,
 ): Promise<void> {
-  const owner = await db.redis.get(K.botLease(botId));
-  if (owner === workerId) {
-    await db.redis.del(K.botLease(botId));
-  }
+  const { atomicReleaseLock } = await import("./lua.js");
+  await atomicReleaseLock(db, K.botLease(botId), workerId);
   await db.redis.srem(K.workerBots(workerId), botId);
 }
 
 /**
- * Batch-release leases we still own (rebalance shed).
- * Only deletes lease keys when current owner == workerId.
- * Returns bot ids successfully released.
+ * Atomically batch-release leases we still own via Lua.
  */
 export async function releaseOwnedLeasesBatch(
   db: RedisStore,
@@ -897,22 +898,23 @@ export async function releaseOwnedLeasesBatch(
   botIds: string[],
 ): Promise<string[]> {
   if (!botIds.length) return [];
-  const getPipe = db.redis.pipeline();
-  for (const botId of botIds) getPipe.get(K.botLease(botId));
-  const gets = await getPipe.exec();
-
+  const { atomicReleaseLeasesBatch } = await import("./lua.js");
   const released: string[] = [];
-  const delPipe = db.redis.pipeline();
-  botIds.forEach((botId, i) => {
-    const row = gets?.[i];
-    const owner = row && !row[0] ? (row[1] as string | null) : null;
-    if (owner === workerId) {
-      delPipe.del(K.botLease(botId));
-      delPipe.srem(K.workerBots(workerId), botId);
-      released.push(botId);
-    }
-  });
-  if (released.length) await delPipe.exec();
+  const chunk = 100;
+  for (let i = 0; i < botIds.length; i += chunk) {
+    const slice = botIds.slice(i, i + chunk);
+    const flags = await atomicReleaseLeasesBatch(
+      db,
+      slice.map((id) => K.botLease(id)),
+      workerId,
+    );
+    slice.forEach((id, j) => {
+      if (flags[j]) released.push(id);
+    });
+  }
+  if (released.length) {
+    await db.redis.srem(K.workerBots(workerId), ...released).catch(() => 0);
+  }
   return released;
 }
 
@@ -1165,10 +1167,9 @@ export async function clearWorkerFence(
   db: RedisStore,
   workerId: string,
 ): Promise<boolean> {
-  const existed = (await db.redis.exists(K.workerFence(workerId))) === 1;
-  await db.del(K.workerFence(workerId));
+  const deleted = Number(await db.redis.del(K.workerFence(workerId)));
   await db.redis.srem(K.workersFenced, workerId);
-  return existed;
+  return deleted > 0;
 }
 
 export async function listFencedWorkerIds(db: RedisStore): Promise<string[]> {
@@ -1184,14 +1185,15 @@ export async function listWorkerFences(
     ids.map((id) => K.workerFence(id)),
   );
   const out: WorkerFence[] = [];
+  const orphans: string[] = [];
   ids.forEach((id, i) => {
     const row = rows[i];
     if (row) out.push(row);
-    else {
-      // index orphan
-      void db.redis.srem(K.workersFenced, id);
-    }
+    else orphans.push(id);
   });
+  if (orphans.length) {
+    await db.redis.srem(K.workersFenced, ...orphans).catch(() => 0);
+  }
   return out;
 }
 
