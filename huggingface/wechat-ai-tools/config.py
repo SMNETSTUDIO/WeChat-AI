@@ -39,6 +39,7 @@ class Settings(BaseSettings):
     search_provider: str = Field(default="ddg", alias="SEARCH_PROVIDER")
     searxng_url: str = Field(default="", alias="SEARXNG_URL")
     tavily_api_key: str = Field(default="", alias="TAVILY_API_KEY")
+    parallel_api_key: str = Field(default="", alias="PARALLEL_API_KEY")
     search_timeout_ms: int = Field(default=15_000, alias="SEARCH_TIMEOUT_MS")
     search_max_results: int = Field(default=8, alias="SEARCH_MAX_RESULTS")
 
