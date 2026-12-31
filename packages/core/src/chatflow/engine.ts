@@ -6,13 +6,14 @@ import {
 import { createDefaultChatflowGraph } from "./default-graph.js";
 import {
   ChatflowError,
+  type ChatflowEdge,
   type ChatflowGraph,
   type ChatflowNodeBase,
   type ChatflowRunInput,
   type ChatflowRunResult,
 } from "./types.js";
 import {
-  evalCondition,
+  evalConditionAst,
   renderTemplate,
   validateChatflowGraph,
 } from "./validate.js";
@@ -22,35 +23,113 @@ import {
   blockedHostReason,
   blockedResolvedReason,
   normalizeHost,
+  pinnedFetchText,
 } from "./http-guard.js";
 
-/** Wall clock for one http node. Tools gateway calls are the only sanctioned target. */
-const HTTP_NODE_TIMEOUT_MS = Number(
-  process.env.CHATFLOW_HTTP_TIMEOUT_MS ?? "15000",
-);
+const _rawHttpTimeout = Number(process.env.CHATFLOW_HTTP_TIMEOUT_MS ?? "15000");
+const HTTP_NODE_TIMEOUT_MS =
+  Number.isFinite(_rawHttpTimeout) && _rawHttpTimeout > 0
+    ? Math.max(1000, Math.floor(_rawHttpTimeout))
+    : 15_000;
 
-/** Redirect hops an http node may take. Every hop is re-checked by the guard. */
 const HTTP_NODE_MAX_REDIRECTS = 3;
+const HTTP_NODE_MAX_BYTES = 512 * 1024;
+const DEFAULT_MAX_LLM_CALLS = 4;
+const DEFAULT_MAX_HTTP_CALLS = 5;
+const DEFAULT_MAX_SEARCH_CALLS = 3;
+const DEFAULT_MAX_RUN_MS = 90_000;
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const ALLOWED_PUBLIC_PORTS = new Set(["", "80", "443", "8080", "8443"]);
+const FORBIDDEN_REQUEST_HEADERS = new Set([
+  "host",
+  "content-length",
+  "transfer-encoding",
+  "connection",
+  "keep-alive",
+  "upgrade",
+]);
+const SENSITIVE_REDIRECT_HEADERS = new Set([
+  "authorization",
+  "cookie",
+  "x-api-key",
+  "proxy-authorization",
+]);
+
+function headerValue(
+  headers: Record<string, string | string[] | undefined>,
+  name: string,
+): string | undefined {
+  const low = name.toLowerCase();
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() !== low) continue;
+    return Array.isArray(v) ? v[0] : v;
+  }
+  return undefined;
+}
+
+function deleteHeadersCaseInsensitive(
+  headers: Record<string, string>,
+  names: Set<string>,
+): void {
+  for (const k of Object.keys(headers)) {
+    if (names.has(k.toLowerCase())) delete headers[k];
+  }
+}
+
+async function readFetchTextBounded(resp: Response, maxBytes: number): Promise<string> {
+  const declared = Number(resp.headers.get("content-length") ?? "");
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await resp.body?.cancel().catch(() => {});
+    throw new Error(`response too large: ${declared} > ${maxBytes} bytes`);
+  }
+  if (!resp.body) {
+    const t = await resp.text();
+    if (Buffer.byteLength(t, "utf8") > maxBytes) {
+      throw new Error(`response too large: exceeded ${maxBytes} bytes`);
+    }
+    return t;
+  }
+  const reader = resp.body.getReader();
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!value) continue;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => {});
+      throw new Error(`response too large: exceeded ${maxBytes} bytes`);
+    }
+    chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+  }
+  return Buffer.concat(chunks, total).toString("utf8");
+}
+
+function clampMaxResults(raw: unknown, fallback = 5): number {
+  const n = Math.floor(Number(raw));
+  if (!Number.isFinite(n)) return Math.max(1, Math.min(10, fallback));
+  return Math.max(1, Math.min(10, n));
+}
 
 export interface ChatflowEngineOptions {
-  /** Platform LLM client (admin path; also used when no upstream). */
   platformLlm: LlmClient;
   toolsBaseUrl?: string;
   toolsApiKey?: string;
   webSearchEnabled?: boolean;
   webSearchMaxResults?: number;
-  /** Wall clock for one tools-gateway search call */
   toolsTimeoutMs?: number;
   maxSteps?: number;
   maxNodes?: number;
-  /**
-   * Hostnames allowed for http nodes (default: host of toolsBaseUrl only).
-   * Prevents bypass of AI gateway via arbitrary HTTP.
-   */
+  maxLlmCalls?: number;
+  maxHttpCalls?: number;
+  maxSearchCalls?: number;
+  maxRunMs?: number;
   httpAllowHosts?: string[];
   timeZone?: string;
+  /** Optional fetch override for tests (default uses DNS-pinned node:http/https). */
+  fetchImpl?: typeof fetch;
 }
 
 export class ChatflowEngine {
@@ -65,6 +144,10 @@ export class ChatflowEngine {
     >
   > &
     ChatflowEngineOptions;
+  private cachedSearchClient: {
+    key: string;
+    client: WebSearchClient;
+  } | null = null;
 
   constructor(opts: ChatflowEngineOptions) {
     this.opts = {
@@ -72,36 +155,59 @@ export class ChatflowEngine {
       maxSteps: opts.maxSteps ?? 32,
       maxNodes: opts.maxNodes ?? 40,
       webSearchEnabled: opts.webSearchEnabled === true,
-      webSearchMaxResults: opts.webSearchMaxResults ?? 5,
+      webSearchMaxResults: clampMaxResults(opts.webSearchMaxResults ?? 5, 5),
       timeZone: opts.timeZone || "Asia/Shanghai",
     };
   }
 
-  /**
-   * Merge admin-editable options in place (runtime settings reload).
-   * `platformLlm` is intentionally not settable here — swap it via the
-   * owning service so every holder is updated together.
-   */
   applyOptions(patch: Partial<Omit<ChatflowEngineOptions, "platformLlm">>): void {
-    if (patch.toolsBaseUrl !== undefined) this.opts.toolsBaseUrl = patch.toolsBaseUrl;
-    if (patch.toolsApiKey !== undefined) this.opts.toolsApiKey = patch.toolsApiKey;
+    if (patch.toolsBaseUrl !== undefined) {
+      this.opts.toolsBaseUrl = patch.toolsBaseUrl;
+      this.cachedSearchClient = null;
+    }
+    if (patch.toolsApiKey !== undefined) {
+      this.opts.toolsApiKey = patch.toolsApiKey;
+      this.cachedSearchClient = null;
+    }
     if (patch.toolsTimeoutMs !== undefined) {
       this.opts.toolsTimeoutMs = patch.toolsTimeoutMs;
+      this.cachedSearchClient = null;
     }
     if (patch.webSearchEnabled !== undefined) {
       this.opts.webSearchEnabled = patch.webSearchEnabled === true;
     }
     if (patch.webSearchMaxResults !== undefined) {
-      this.opts.webSearchMaxResults = patch.webSearchMaxResults;
+      this.opts.webSearchMaxResults = clampMaxResults(patch.webSearchMaxResults, 5);
     }
     if (patch.maxSteps !== undefined) this.opts.maxSteps = patch.maxSteps;
     if (patch.maxNodes !== undefined) this.opts.maxNodes = patch.maxNodes;
+    if (patch.maxLlmCalls !== undefined) this.opts.maxLlmCalls = patch.maxLlmCalls;
+    if (patch.maxHttpCalls !== undefined) this.opts.maxHttpCalls = patch.maxHttpCalls;
+    if (patch.maxSearchCalls !== undefined) this.opts.maxSearchCalls = patch.maxSearchCalls;
+    if (patch.maxRunMs !== undefined) this.opts.maxRunMs = patch.maxRunMs;
     if (patch.httpAllowHosts !== undefined) {
       this.opts.httpAllowHosts = patch.httpAllowHosts;
     }
     if (patch.timeZone !== undefined) {
       this.opts.timeZone = patch.timeZone || "Asia/Shanghai";
     }
+  }
+
+  private getSearchClient(): WebSearchClient {
+    const base = this.opts.toolsBaseUrl || "";
+    const apiKey = this.opts.toolsApiKey || "";
+    const timeoutMs = this.opts.toolsTimeoutMs ?? 15_000;
+    const key = `${base}\0${apiKey}\0${timeoutMs}`;
+    if (this.cachedSearchClient?.key === key) {
+      return this.cachedSearchClient.client;
+    }
+    const client = new WebSearchClient({
+      toolsBaseUrl: base,
+      toolsApiKey: apiKey,
+      timeoutMs,
+    });
+    this.cachedSearchClient = { key, client };
+    return client;
   }
 
   async run(
@@ -118,21 +224,39 @@ export class ChatflowEngine {
     const { graph: g, startId } = validated;
     const byId = new Map(g.nodes.map((n) => [n.id, n]));
 
+    // Precompute outgoing adjacency list once per run (O(E) instead of O(S*E)).
+    const adj = new Map<string, ChatflowEdge[]>();
+    for (const e of g.edges) {
+      let list = adj.get(e.source);
+      if (!list) {
+        list = [];
+        adj.set(e.source, list);
+      }
+      list.push(e);
+    }
+
     const historyText = (input.history || [])
       .map((m) => `${m.role}: ${m.content}`)
       .join("\n")
       .slice(0, 12_000);
     const memoriesText = (input.memories || []).join("\n") || "(无)";
 
-    const vars: Record<string, unknown> = {
-      query: input.userText,
-      user_input: input.userText,
-      bot_name: input.botName,
-      system_prompt: input.systemPrompt,
-      history: historyText,
-      memories: memoriesText,
-    };
+    const vars: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+    vars.query = input.userText;
+    vars.user_input = input.userText;
+    vars.bot_name = input.botName;
+    vars.system_prompt = input.systemPrompt;
+    vars.history = historyText;
+    vars.memories = memoriesText;
 
+    const maxLlmCalls = Math.max(1, this.opts.maxLlmCalls ?? DEFAULT_MAX_LLM_CALLS);
+    const maxHttpCalls = Math.max(0, this.opts.maxHttpCalls ?? DEFAULT_MAX_HTTP_CALLS);
+    const maxSearchCalls = Math.max(0, this.opts.maxSearchCalls ?? DEFAULT_MAX_SEARCH_CALLS);
+    const maxRunMs = Math.max(1000, this.opts.maxRunMs ?? DEFAULT_MAX_RUN_MS);
+
+    let llmCalls = 0;
+    let httpCalls = 0;
+    let searchCalls = 0;
     let promptTokens = 0;
     let completionTokens = 0;
     const trace: string[] = [];
@@ -140,12 +264,34 @@ export class ChatflowEngine {
     let current: string | null = startId;
     let finalAnswer: string | null = null;
 
-    const outgoing = (nodeId: string, handle?: string | null) => {
-      const edges = g.edges.filter((e) => e.source === nodeId);
-      if (handle) {
-        const hit = edges.find(
-          (e) => (e.sourceHandle || "true") === handle,
+    const runCtrl = new AbortController();
+    const runTimer = setTimeout(() => runCtrl.abort(), maxRunMs);
+
+    const fail = (
+      code: ChatflowError["code"],
+      message: string,
+    ): never => {
+      throw new ChatflowError(code, message, { promptTokens, completionTokens });
+    };
+
+    const outgoing = (nodeId: string, handle?: string | null): string | null => {
+      const edges = adj.get(nodeId) ?? [];
+      if (!edges.length) return null;
+      if (handle === "true" || handle === "false") {
+        const hit = edges.find((e) => e.sourceHandle === handle);
+        if (hit) return hit.target;
+        const hasAnyLabeledBranch = edges.some(
+          (e) => e.sourceHandle === "true" || e.sourceHandle === "false",
         );
+        if (hasAnyLabeledBranch) {
+          // Never fall back to the opposite labeled branch when the taken branch is missing.
+          const def = edges.find((e) => !e.sourceHandle || e.sourceHandle === "default");
+          return def?.target ?? null;
+        }
+        return edges[0]?.target ?? null;
+      }
+      if (handle) {
+        const hit = edges.find((e) => e.sourceHandle === handle);
         if (hit) return hit.target;
       }
       const def = edges.find((e) => !e.sourceHandle || e.sourceHandle === "default");
@@ -153,242 +299,241 @@ export class ChatflowEngine {
       return edges[0]?.target ?? null;
     };
 
-    while (current) {
-      steps += 1;
-      if (steps > this.opts.maxSteps) {
-        throw new ChatflowError(
-          "max_steps",
-          `chatflow exceeded max steps (${this.opts.maxSteps})`,
-        );
-      }
-      const node = byId.get(current);
-      if (!node) {
-        throw new ChatflowError("node", `missing node ${current}`);
-      }
-      trace.push(`enter:${node.type}:${node.id}`);
+    try {
+      while (current) {
+        if (runCtrl.signal.aborted) {
+          fail("timeout", `chatflow exceeded run deadline (${maxRunMs}ms)`);
+        }
+        steps += 1;
+        if (steps > this.opts.maxSteps) {
+          fail("max_steps", `chatflow exceeded max steps (${this.opts.maxSteps})`);
+        }
+        const node = byId.get(current);
+        if (!node) {
+          fail("node", `missing node ${current}`);
+        }
+        trace.push(`enter:${node!.type}:${node!.id}`);
 
-      if (node.type === "start") {
-        current = outgoing(node.id);
-        continue;
-      }
-
-      if (node.type === "memory") {
-        // Re-expose memories (already selected by caller); optional kind filter later
-        vars[node.id] = { text: memoriesText, items: input.memories };
-        vars.memories = memoriesText;
-        current = outgoing(node.id);
-        continue;
-      }
-
-      if (node.type === "if-else") {
-        const cond = String(
-          (node.data?.condition as string) ||
-            (node.data?.expr as string) ||
-            "",
-        );
-        const ok = evalCondition(renderTemplate(cond, vars), vars);
-        vars[node.id] = { result: ok };
-        current = outgoing(node.id, ok ? "true" : "false");
-        if (!current) {
-          current = outgoing(node.id, ok ? "false" : "true");
-        }
-        continue;
-      }
-
-      if (node.type === "search") {
-        const q = renderTemplate(
-          String((node.data?.query as string) || "{{query}}"),
-          vars,
-        );
-        if (!this.opts.webSearchEnabled || !input.webSearchEnabled) {
-          throw new ChatflowError(
-            "search_disabled",
-            "web search disabled (persona or WEB_SEARCH_ENABLED)",
-          );
-        }
-        if (!this.opts.toolsBaseUrl) {
-          throw new ChatflowError(
-            "search_disabled",
-            "TOOLS_BASE_URL required for search node",
-          );
-        }
-        const client = new WebSearchClient({
-          toolsBaseUrl: this.opts.toolsBaseUrl,
-          toolsApiKey: this.opts.toolsApiKey || "",
-          timeoutMs: this.opts.toolsTimeoutMs,
-        });
-        const maxR = Number(
-          node.data?.max_results ?? this.opts.webSearchMaxResults,
-        );
-        const hits = await client.search(q, maxR);
-        const text = hits
-          .map(
-            (h, i) =>
-              `${i + 1}. ${h.title}\n${h.url}\n${h.snippet}`,
-          )
-          .join("\n\n");
-        vars[node.id] = { text, hits, query: q };
-        vars.search = text;
-        current = outgoing(node.id);
-        continue;
-      }
-
-      if (node.type === "http") {
-        const urlTpl = String((node.data?.url as string) || "");
-        const url = renderTemplate(urlTpl, vars).trim();
-        await this.assertHttpAllowed(url);
-        const method = String(
-          (node.data?.method as string) || "POST",
-        ).toUpperCase();
-        const headersRaw = (node.data?.headers as Record<string, string>) || {};
-        const headers: Record<string, string> = {
-          "Content-Type": "application/json",
-          "User-Agent": "WeChat-AI-Chatflow/1.0",
-        };
-        for (const [k, v] of Object.entries(headersRaw)) {
-          headers[k] = renderTemplate(String(v), vars);
-        }
-        if (this.opts.toolsApiKey && !headers.Authorization) {
-          // Only inject when targeting the tools gateway itself — host AND
-          // port, so a different service on the same machine never sees the key.
-          try {
-            const host = new URL(url).host.toLowerCase();
-            const toolsHostPort = this.toolsHostPort();
-            if (toolsHostPort && host === toolsHostPort) {
-              headers.Authorization = `Bearer ${this.opts.toolsApiKey}`;
-            }
-          } catch {
-            /* ignore */
-          }
-        }
-        let body: string | undefined;
-        if (method !== "GET" && method !== "HEAD") {
-          const bodyTpl =
-            (node.data?.body as string) ||
-            JSON.stringify({ query: "{{query}}" });
-          body = renderTemplate(bodyTpl, vars);
-        }
-        // Bounded: an unresponsive endpoint here would otherwise hold the
-        // reply-consumer slot and the bot:peer chain open indefinitely.
-        const ctrl = new AbortController();
-        const timer = setTimeout(() => ctrl.abort(), HTTP_NODE_TIMEOUT_MS);
-        let resp: Response;
-        let respText: string;
-        try {
-          resp = await this.fetchHttpNode(
-            url,
-            { method, headers, body },
-            ctrl.signal,
-          );
-          respText = await resp.text();
-        } catch (err: unknown) {
-          // A guard rejection — a redirect into internal space, say — is a hard
-          // stop. Letting it fall through to http_error would turn a blocked
-          // SSRF attempt into a branch the flow can quietly carry on from.
-          if (err instanceof ChatflowError) throw err;
-          const message = ctrl.signal.aborted
-            ? `timeout after ${HTTP_NODE_TIMEOUT_MS}ms`
-            : err instanceof Error
-              ? err.message
-              : String(err);
-          vars[node.id] = { status: 0, text: `http_error: ${message}`, json: null };
-          trace.push(`http_error:${message}`);
-          current = outgoing(node.id);
+        if (node!.type === "start") {
+          current = outgoing(node!.id);
           continue;
-        } finally {
-          clearTimeout(timer);
         }
-        let json: unknown = null;
-        try {
-          json = JSON.parse(respText);
-        } catch {
-          json = null;
+
+        if (node!.type === "memory") {
+          vars[node!.id] = { text: memoriesText, items: input.memories };
+          vars.memories = memoriesText;
+          current = outgoing(node!.id);
+          continue;
         }
-        vars[node.id] = {
-          status: resp.status,
-          text: respText.slice(0, 50_000),
-          json,
-        };
-        if (!resp.ok) {
-          trace.push(`http_error:${resp.status}`);
+
+        if (node!.type === "if-else") {
+          const cond = String(
+            (node!.data?.condition as string) ||
+              (node!.data?.expr as string) ||
+              "",
+          );
+          const ok = evalConditionAst(cond, vars);
+          vars[node!.id] = { result: ok };
+          current = outgoing(node!.id, ok ? "true" : "false");
+          continue;
         }
-        current = outgoing(node.id);
-        continue;
+
+        if (node!.type === "search") {
+          searchCalls += 1;
+          if (searchCalls > maxSearchCalls) {
+            fail("max_steps", `chatflow exceeded max search calls (${maxSearchCalls})`);
+          }
+          const q = renderTemplate(
+            String((node!.data?.query as string) || "{{query}}"),
+            vars,
+          );
+          if (!this.opts.webSearchEnabled || !input.webSearchEnabled) {
+            fail("search_disabled", "web search disabled (persona or WEB_SEARCH_ENABLED)");
+          }
+          if (!this.opts.toolsBaseUrl) {
+            fail("search_disabled", "TOOLS_BASE_URL required for search node");
+          }
+          const client = this.getSearchClient();
+          const maxR = clampMaxResults(
+            node!.data?.max_results ?? this.opts.webSearchMaxResults,
+            this.opts.webSearchMaxResults,
+          );
+          const hits = await client.search(q, maxR, runCtrl.signal);
+          const text = hits
+            .map((h, i) => `${i + 1}. ${h.title}\n${h.url}\n${h.snippet}`)
+            .join("\n\n");
+          vars[node!.id] = { text, hits, query: q };
+          vars.search = text;
+          current = outgoing(node!.id);
+          continue;
+        }
+
+        if (node!.type === "http") {
+          httpCalls += 1;
+          if (httpCalls > maxHttpCalls) {
+            fail("max_steps", `chatflow exceeded max http calls (${maxHttpCalls})`);
+          }
+          const urlTpl = String((node!.data?.url as string) || "");
+          const url = renderTemplate(urlTpl, vars).trim();
+          const method = String((node!.data?.method as string) || "POST").toUpperCase();
+          const headersRaw = (node!.data?.headers as Record<string, string>) || {};
+          const headers: Record<string, string> = {
+            "Content-Type": "application/json",
+            "User-Agent": "WeChat-AI-Chatflow/1.0",
+          };
+          for (const [k, v] of Object.entries(headersRaw)) {
+            if (FORBIDDEN_REQUEST_HEADERS.has(k.trim().toLowerCase())) continue;
+            headers[k] = renderTemplate(String(v), vars);
+          }
+          const hasAuth = Object.keys(headers).some(
+            (k) => k.toLowerCase() === "authorization",
+          );
+          if (this.opts.toolsApiKey && !hasAuth) {
+            try {
+              const host = new URL(url).host.toLowerCase();
+              const toolsHostPort = this.toolsHostPort();
+              if (toolsHostPort && host === toolsHostPort) {
+                headers.Authorization = `Bearer ${this.opts.toolsApiKey}`;
+              }
+            } catch {
+              /* handled by assertHttpAllowed in fetchHttpNode */
+            }
+          }
+          let body: string | undefined;
+          if (method !== "GET" && method !== "HEAD") {
+            const bodyTpl =
+              (node!.data?.body as string) ||
+              JSON.stringify({ query: "{{query}}" });
+            body = renderTemplate(bodyTpl, vars);
+          }
+          const nodeCtrl = new AbortController();
+          const nodeTimer = setTimeout(() => nodeCtrl.abort(), HTTP_NODE_TIMEOUT_MS);
+          const onRunAbort = () => nodeCtrl.abort();
+          runCtrl.signal.addEventListener("abort", onRunAbort, { once: true });
+          let status = 0;
+          let respText = "";
+          try {
+            const resp = await this.fetchHttpNode(
+              url,
+              { method, headers, body },
+              nodeCtrl.signal,
+              Boolean(input.webSearchEnabled),
+            );
+            status = resp.status;
+            respText = resp.text;
+          } catch (err: unknown) {
+            if (err instanceof ChatflowError) {
+              fail(err.code, err.message);
+            }
+            const message = nodeCtrl.signal.aborted
+              ? `timeout after ${HTTP_NODE_TIMEOUT_MS}ms`
+              : err instanceof Error
+                ? err.message
+                : String(err);
+            vars[node!.id] = { status: 0, text: `http_error: ${message}`, json: null };
+            trace.push(`http_error:${message}`);
+            current = outgoing(node!.id);
+            continue;
+          } finally {
+            clearTimeout(nodeTimer);
+            runCtrl.signal.removeEventListener("abort", onRunAbort);
+          }
+          let json: unknown = null;
+          try {
+            json = JSON.parse(respText);
+          } catch {
+            json = null;
+          }
+          vars[node!.id] = {
+            status,
+            text: respText.slice(0, 50_000),
+            json,
+          };
+          if (status < 200 || status >= 300) {
+            trace.push(`http_error:${status}`);
+          }
+          current = outgoing(node!.id);
+          continue;
+        }
+
+        if (node!.type === "llm") {
+          llmCalls += 1;
+          if (llmCalls > maxLlmCalls) {
+            fail("max_steps", `chatflow exceeded max llm calls (${maxLlmCalls})`);
+          }
+          const system = renderTemplate(
+            String(
+              (node!.data?.system as string) ||
+                (node!.data?.system_prompt as string) ||
+                "{{system_prompt}}",
+            ),
+            vars,
+          );
+          const prompt = renderTemplate(
+            String(
+              (node!.data?.prompt as string) ||
+                (node!.data?.user as string) ||
+                "{{query}}",
+            ),
+            vars,
+          );
+          const rawTemp = Number(node!.data?.temperature);
+          const temperature = Number.isFinite(rawTemp)
+            ? Math.max(0, Math.min(2, rawTemp))
+            : undefined;
+          const client = this.resolveLlmClient(input.upstream ?? null);
+          const messages = [
+            { role: "system" as const, content: system },
+            { role: "user" as const, content: prompt },
+          ];
+          const usage = await client.chatWithUsage(messages, {
+            tools: [],
+            timeZone: this.opts.timeZone,
+            temperature,
+            signal: runCtrl.signal,
+          });
+          promptTokens += usage.promptTokens;
+          completionTokens += usage.completionTokens;
+          const text = usage.text.trim();
+          vars[node!.id] = { text, model: usage.model };
+          vars.llm_text = text;
+          current = outgoing(node!.id);
+          continue;
+        }
+
+        if (node!.type === "answer") {
+          const ans = renderTemplate(
+            String(
+              (node!.data?.answer as string) ||
+                (node!.data?.text as string) ||
+                "{{llm_text}}",
+            ),
+            vars,
+          ).trim();
+          finalAnswer = ans || finalAnswer;
+          vars[node!.id] = { text: ans };
+          if (ans) break;
+          current = outgoing(node!.id);
+          continue;
+        }
+
+        fail("node", `unsupported node type ${node!.type}`);
       }
 
-      if (node.type === "llm") {
-        const system = renderTemplate(
-          String(
-            (node.data?.system as string) ||
-              (node.data?.system_prompt as string) ||
-              "{{system_prompt}}",
-          ),
-          vars,
-        );
-        const prompt = renderTemplate(
-          String(
-            (node.data?.prompt as string) ||
-              (node.data?.user as string) ||
-              "{{query}}",
-          ),
-          vars,
-        );
-        const temperature =
-          typeof node.data?.temperature === "number"
-            ? node.data.temperature
-            : 0.8;
-        const client = this.resolveLlmClient(input.upstream ?? null);
-        const messages = [
-          { role: "system" as const, content: system },
-          { role: "user" as const, content: prompt },
-        ];
-        const usage = await client.chatWithUsage(messages, {
-          tools: [],
-          timeZone: this.opts.timeZone,
-          // force temperature via... LlmClient uses constructor temp; ok for MVP
-        });
-        // Note: LlmClient temperature is fixed at construct; forUserUpstream uses defaults.
-        void temperature;
-        promptTokens += usage.promptTokens;
-        completionTokens += usage.completionTokens;
-        const text = usage.text.trim();
-        vars[node.id] = { text, model: usage.model };
-        vars.llm_text = text;
-        current = outgoing(node.id);
-        continue;
+      if (!finalAnswer?.trim()) {
+        fail("no_answer", "chatflow produced no answer");
       }
 
-      if (node.type === "answer") {
-        const ans = renderTemplate(
-          String(
-            (node.data?.answer as string) ||
-              (node.data?.text as string) ||
-              "{{llm_text}}",
-          ),
-          vars,
-        ).trim();
-        finalAnswer = ans || finalAnswer;
-        vars[node.id] = { text: ans };
-        // Prefer first non-empty answer; stop graph
-        if (ans) break;
-        current = outgoing(node.id);
-        continue;
-      }
-
-      throw new ChatflowError("node", `unsupported node type ${node.type}`);
+      return {
+        text: finalAnswer!.trim(),
+        trace,
+        steps,
+        promptTokens,
+        completionTokens,
+      };
+    } finally {
+      clearTimeout(runTimer);
     }
-
-    if (!finalAnswer?.trim()) {
-      throw new ChatflowError("no_answer", "chatflow produced no answer");
-    }
-
-    return {
-      text: finalAnswer.trim(),
-      trace,
-      steps,
-      promptTokens,
-      completionTokens,
-    };
   }
 
   private resolveLlmClient(upstream: LlmUpstream | null): LlmClient {
@@ -418,16 +563,6 @@ export class ChatflowEngine {
     }
   }
 
-  /**
-   * Tools gateway host *including port*, for the checks where the port is the
-   * whole point.
-   *
-   * The internal-space exemption and the Authorization injection must both
-   * match on host+port, not hostname. A local tools container is normally
-   * TOOLS_BASE_URL=http://127.0.0.1:7860; matching on hostname alone would
-   * exempt every other port on loopback too — this service's own API among
-   * them — and would hand the tools key to whatever is listening there.
-   */
   private toolsHostPort(): string | null {
     const base = (this.opts.toolsBaseUrl || "").trim();
     if (!base) return null;
@@ -438,7 +573,10 @@ export class ChatflowEngine {
     }
   }
 
-  private async assertHttpAllowed(url: string): Promise<void> {
+  private async assertHttpAllowed(
+    url: string,
+    personaWebSearchEnabled: boolean,
+  ): Promise<{ parsed: URL; isToolsTarget: boolean }> {
     let parsed: URL;
     try {
       parsed = new URL(url);
@@ -448,8 +586,9 @@ export class ChatflowEngine {
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
       throw new ChatflowError("http_blocked", "http node only allows http(s)");
     }
-    // parsed.hostname already drops userinfo and normalises IP encodings, so
-    // http://allowed@169.254.169.254/ is judged on the address, not the label.
+    if (parsed.username || parsed.password) {
+      throw new ChatflowError("http_blocked", "http node forbids URL credentials");
+    }
     const host = normalizeHost(parsed.hostname);
     const entries = (this.opts.httpAllowHosts || [])
       .map((h) => h.trim().toLowerCase())
@@ -461,7 +600,6 @@ export class ChatflowEngine {
     const toolsHost = this.toolsHost();
     if (toolsHost) allow.add(toolsHost);
     if (!anyHost) {
-      // Always allow loopback tools during local dev if tools points there
       if (!allow.size) {
         throw new ChatflowError(
           "http_blocked",
@@ -475,13 +613,29 @@ export class ChatflowEngine {
         );
       }
     }
-    // The tools container is a deliberate config, loopback or not — but only
-    // that exact host:port, not every port on the same machine.
     const toolsHostPort = this.toolsHostPort();
-    if (toolsHostPort && parsed.host.toLowerCase() === toolsHostPort) return;
-    // Internal space stays blocked on both paths. With `*` this is the only
-    // barrier left, so it is a range check rather than a list of spellings,
-    // followed by a look at what the name actually resolves to.
+    const isToolsTarget = Boolean(
+      toolsHostPort && parsed.host.toLowerCase() === toolsHostPort,
+    );
+    if (isToolsTarget) {
+      const p = parsed.pathname.toLowerCase();
+      if (p.startsWith("/v1/chat/completions")) {
+        throw new ChatflowError(
+          "http_blocked",
+          "http node cannot call tools /v1/chat/completions directly (use llm node)",
+        );
+      }
+      if (
+        p.startsWith("/v1/web-search") &&
+        !(this.opts.webSearchEnabled && personaWebSearchEnabled)
+      ) {
+        throw new ChatflowError(
+          "http_blocked",
+          "http node web-search call disabled (persona or WEB_SEARCH_ENABLED)",
+        );
+      }
+      return { parsed, isToolsTarget: true };
+    }
     const reason =
       blockedHostReason(host) ?? (await blockedResolvedReason(host));
     if (reason) {
@@ -490,39 +644,81 @@ export class ChatflowEngine {
         `http node private host blocked: ${host} (${reason})`,
       );
     }
+    if (!ALLOWED_PUBLIC_PORTS.has(parsed.port)) {
+      throw new ChatflowError(
+        "http_blocked",
+        `http node port not allowed: ${parsed.port}`,
+      );
+    }
+    return { parsed, isToolsTarget: false };
   }
 
-  /**
-   * Fetch an http node's URL, re-checking every redirect hop.
-   *
-   * `fetch` defaults to redirect: "follow", which would let an allowlisted
-   * host bounce the request to 169.254.169.254 — the guard only ever sees the
-   * first URL. So hops are taken manually and each one goes back through
-   * assertHttpAllowed.
-   */
   private async fetchHttpNode(
     startUrl: string,
     init: { method: string; headers: Record<string, string>; body?: string },
     signal: AbortSignal,
-  ): Promise<Response> {
+    personaWebSearchEnabled: boolean,
+  ): Promise<{ status: number; text: string }> {
     let url = startUrl;
     let method = init.method;
     let body = init.body;
     let headers = { ...init.headers };
 
     for (let hop = 0; ; hop++) {
-      await this.assertHttpAllowed(url);
-      const resp = await fetch(url, {
-        method,
-        headers,
-        body,
-        signal,
-        redirect: "manual",
-      });
-      if (!REDIRECT_STATUSES.has(resp.status)) return resp;
+      const { parsed, isToolsTarget } = await this.assertHttpAllowed(
+        url,
+        personaWebSearchEnabled,
+      );
 
-      const location = resp.headers.get("location");
-      if (!location) return resp;
+      let status = 0;
+      let location: string | undefined;
+      let text = "";
+
+      if (this.opts.fetchImpl) {
+        const resp = await this.opts.fetchImpl(parsed.toString(), {
+          method,
+          headers,
+          body,
+          signal,
+          redirect: "manual",
+        });
+        status = resp.status;
+        location = resp.headers.get("location") ?? undefined;
+        if (!REDIRECT_STATUSES.has(status) || !location) {
+          text = await readFetchTextBounded(resp, HTTP_NODE_MAX_BYTES);
+          return { status, text };
+        }
+        await resp.body?.cancel().catch(() => {});
+      } else {
+        try {
+          const res = await pinnedFetchText(parsed, {
+            method,
+            headers,
+            body,
+            timeoutMs: HTTP_NODE_TIMEOUT_MS,
+            maxBytes: HTTP_NODE_MAX_BYTES,
+            allowInternal: isToolsTarget,
+            signal,
+          });
+          status = res.status;
+          location = headerValue(res.headers, "location");
+          if (!REDIRECT_STATUSES.has(status) || !location) {
+            return { status, text: res.text };
+          }
+        } catch (err) {
+          if (
+            err instanceof Error &&
+            (err as { code?: string }).code === "ERR_HTTP_BLOCKED"
+          ) {
+            throw new ChatflowError(
+              "http_blocked",
+              `http node private host blocked: ${err.message.replace(/^http_blocked:/, "")}`,
+            );
+          }
+          throw err;
+        }
+      }
+
       if (hop >= HTTP_NODE_MAX_REDIRECTS) {
         throw new ChatflowError(
           "http_blocked",
@@ -532,23 +728,24 @@ export class ChatflowEngine {
 
       let next: URL;
       try {
-        next = new URL(location, url);
+        next = new URL(location, parsed);
       } catch {
         throw new ChatflowError(
           "http_blocked",
           `http node redirect to invalid URL: ${location}`,
         );
       }
-      // Never carry credentials across an origin change — the Authorization
-      // header is only ever injected for the tools host.
-      if (next.host !== new URL(url).host) delete headers.Authorization;
-      // Mirror fetch's own method rewriting: 303 always downgrades to GET,
-      // and 301/302 do so for anything that had a body.
-      if (resp.status === 303 || (body !== undefined && resp.status !== 307 && resp.status !== 308)) {
+      // Strip sensitive headers case-insensitively on ANY origin change (incl. https→http downgrade).
+      if (next.origin !== parsed.origin) {
+        deleteHeadersCaseInsensitive(headers, SENSITIVE_REDIRECT_HEADERS);
+      }
+      if (
+        status === 303 ||
+        (body !== undefined && status !== 307 && status !== 308)
+      ) {
         method = "GET";
         body = undefined;
-        const { "Content-Type": _ct, ...rest } = headers;
-        headers = rest;
+        deleteHeadersCaseInsensitive(headers, new Set(["content-type"]));
       }
       url = next.toString();
     }

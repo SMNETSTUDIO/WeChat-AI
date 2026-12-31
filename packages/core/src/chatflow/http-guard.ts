@@ -1,4 +1,8 @@
+import { lookup as dnsLookupCallback } from "node:dns";
 import { lookup as dnsLookup } from "node:dns/promises";
+import http from "node:http";
+import https from "node:https";
+import zlib from "node:zlib";
 
 /**
  * Egress guard for chatflow `http` nodes.
@@ -9,27 +13,10 @@ import { lookup as dnsLookup } from "node:dns/promises";
  * apps/api/src/routes.ts), and the http node's response body is fed back into
  * the flow's vars, so an unguarded fetch is a *readable* SSRF primitive, not a
  * blind one. Worth unit-testing on its own.
- *
- * The old guard compared the hostname against a handful of literal strings
- * ("localhost", "127.0.0.1", "0.0.0.0", "*.local"). That is sound only while an
- * exact-match allowlist does the real work. Once CHATFLOW_HTTP_ALLOWLIST is
- * opened up with `*`, this file becomes the barrier, so it checks address
- * ranges instead of spellings — 169.254.169.254 and 100.100.100.200 are the
- * addresses that actually matter and neither is a string the old list caught.
  */
 
-/**
- * Allowlist entry meaning "any public host". Cannot collide with a real
- * hostname: `*` is not a legal DNS label, and WHATWG URL parsing rejects it in
- * an authority, so no reachable host can ever equal this sentinel.
- */
 export const ALLOW_ANY_HOST = "*";
 
-/**
- * Suffixes that never resolve to anything public. `.internal` covers GCP's
- * metadata.google.internal; `.local` is mDNS; the rest are conventional
- * intranet suffixes that are not delegated TLDs.
- */
 const INTERNAL_SUFFIXES = [
   ".local",
   ".localhost",
@@ -39,16 +26,9 @@ const INTERNAL_SUFFIXES = [
   ".intranet",
   ".corp",
   ".private",
-  // Kubernetes service DNS (kubernetes.default.svc, svc.cluster.local).
   ".svc",
 ];
 
-/**
- * Metadata endpoints that answer on a *public-looking* name, so neither the IP
- * ranges nor the internal suffixes catch them. Tencent's is the one that
- * matters here — this deployment is China-facing, and metadata.tencentyun.com
- * hands out CVM role credentials with no token step.
- */
 const METADATA_HOSTS = new Set([
   "metadata.tencentyun.com",
   "metadata.google.internal",
@@ -56,13 +36,6 @@ const METADATA_HOSTS = new Set([
   "instance-data",
 ]);
 
-/**
- * Lowercase, unbracket, and drop the trailing dot.
- *
- * All three matter: WHATWG returns IPv6 hosts wrapped in brackets
- * (`new URL("http://[::1]/").hostname === "[::1]"`), and "evil.local." is the
- * same name to DNS but not to endsWith(".local").
- */
 export function normalizeHost(raw: string): string {
   let h = (raw ?? "").trim().toLowerCase();
   if (h.startsWith("[") && h.endsWith("]")) h = h.slice(1, -1);
@@ -70,15 +43,6 @@ export function normalizeHost(raw: string): string {
   return h;
 }
 
-/**
- * Re-run a bare hostname through WHATWG URL parsing.
- *
- * This is what collapses the classic alternate IPv4 encodings — 2130706433,
- * 0x7f.0.0.1, 0177.1 all normalise to dotted-quad 127.x — so the range checks
- * below only ever have to understand one form. Reusing the platform parser
- * beats hand-rolling inet_aton. Returns null when the host is unparseable,
- * which callers must treat as "block".
- */
 function canonicalizeHost(host: string): string | null {
   if (!host) return null;
   try {
@@ -89,7 +53,6 @@ function canonicalizeHost(host: string): string | null {
   }
 }
 
-/** Dotted-quad only — the sole IPv4 form WHATWG URL emits. */
 function parseIpv4(host: string): number[] | null {
   const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
   if (!m) return null;
@@ -97,10 +60,8 @@ function parseIpv4(host: string): number[] | null {
   return parts.some((n) => n > 255) ? null : parts;
 }
 
-/** Returns 16 bytes, expanding `::` and any embedded IPv4 tail. */
 function parseIpv6(host: string): number[] | null {
   if (!host.includes(":")) return null;
-  // A zone id has no business in a URL; refuse rather than guess.
   if (host.includes("%")) return null;
 
   const halves = host.split("::");
@@ -142,23 +103,20 @@ function parseIpv6(host: string): number[] | null {
   return bytes;
 }
 
-/**
- * Non-public IPv4 space. Ordered roughly by how likely each is to be the thing
- * an attacker actually wants.
- */
 function ipv4Reason(b: number[]): string | null {
-  const [a, c] = [b[0]!, b[1]!];
+  const [a, c, d] = [b[0]!, b[1]!, b[2]!];
   if (a === 127) return "loopback";
   if (a === 10) return "private range 10/8";
   if (a === 172 && c >= 16 && c <= 31) return "private range 172.16/12";
   if (a === 192 && c === 168) return "private range 192.168/16";
-  // 169.254.169.254 (AWS/Azure IMDS, GCP by IP) lives here.
   if (a === 169 && c === 254) return "link-local / cloud metadata";
-  // 100.64/10 is CGNAT and also holds Alibaba Cloud's 100.100.100.200.
   if (a === 100 && c >= 64 && c <= 127) return "carrier-grade NAT / cloud metadata";
   if (a === 0) return "unspecified range 0/8";
   if (a === 192 && c === 0) return "IETF reserved 192.0/16";
+  if (a === 192 && c === 88 && d === 99) return "6to4 relay anycast 192.88.99/24";
   if (a === 198 && (c === 18 || c === 19)) return "benchmarking range";
+  if (a === 198 && c === 51 && d === 100) return "documentation range 198.51.100/24";
+  if (a === 203 && c === 0 && d === 113) return "documentation range 203.0.113/24";
   if (a >= 224) return "multicast / reserved";
   return null;
 }
@@ -166,16 +124,35 @@ function ipv4Reason(b: number[]): string | null {
 function ipv6Reason(b: number[]): string | null {
   const zeros = (upTo: number) => b.slice(0, upTo).every((x) => x === 0);
 
-  // ::ffff:a.b.c.d — judge the embedded IPv4, or ::ffff:7f00:1 slips through.
+  // ::ffff:a.b.c.d
   if (zeros(10) && b[10] === 0xff && b[11] === 0xff) {
     return ipv4Reason(b.slice(12)) ?? null;
   }
-  // NAT64 well-known prefix 64:ff9b::/96 also embeds IPv4.
+  // NAT64 well-known prefix 64:ff9b::/96 and local-use 64:ff9b:1::/48
+  if (b[0] === 0x00 && b[1] === 0x64 && b[2] === 0xff && b[3] === 0x9b) {
+    if (b.slice(4, 12).every((x) => x === 0)) {
+      return ipv4Reason(b.slice(12)) ?? null;
+    }
+    if (b[4] === 0x00 && b[5] === 0x01) {
+      return "NAT64 local-use 64:ff9b:1::/48";
+    }
+  }
+  // 6to4 2002::/16
+  if (b[0] === 0x20 && b[1] === 0x02) return "6to4 transition prefix 2002::/16";
+  // Teredo 2001::/32
+  if (b[0] === 0x20 && b[1] === 0x01 && b[2] === 0x00 && b[3] === 0x00) {
+    return "Teredo transition prefix 2001::/32";
+  }
+  // Benchmarking 2001:2::/48
   if (
-    b[0] === 0x00 && b[1] === 0x64 && b[2] === 0xff && b[3] === 0x9b &&
-    b.slice(4, 12).every((x) => x === 0)
+    b[0] === 0x20 && b[1] === 0x01 && b[2] === 0x00 && b[3] === 0x02 &&
+    b[4] === 0x00 && b[5] === 0x00
   ) {
-    return ipv4Reason(b.slice(12)) ?? null;
+    return "IPv6 benchmarking prefix 2001:2::/48";
+  }
+  // Documentation 2001:db8::/32
+  if (b[0] === 0x20 && b[1] === 0x01 && b[2] === 0x0d && b[3] === 0xb8) {
+    return "documentation prefix 2001:db8::/32";
   }
   if (zeros(12)) {
     const last = b.slice(12);
@@ -183,30 +160,18 @@ function ipv6Reason(b: number[]): string | null {
     if (last[0] === 0 && last[1] === 0 && last[2] === 0 && last[3] === 1) {
       return "loopback";
     }
-    // IPv4-compatible ::a.b.c.d
     return ipv4Reason(last) ?? null;
   }
   if ((b[0]! & 0xfe) === 0xfc) return "unique-local fc00::/7";
-  // All of fe00::/8, not just fe80::/10: the old `(b[1] & 0xc0) === 0x80` mask
-  // matched fe80-febf only, letting site-local fec0::/10 and the unassigned
-  // fe00-fe7f block straight through. None of fe00::/8 is globally routable.
   if (b[0] === 0xfe) return "link-local / site-local fe00::/8";
   if (b[0] === 0xff) return "multicast ff00::/8";
-  // Default-deny anything outside global unicast 2000::/3. Every publicly
-  // routable IPv6 address lives there, so this closes the whole long tail of
-  // reserved and special-purpose prefixes without enumerating them.
   if ((b[0]! & 0xe0) !== 0x20) return "outside global unicast 2000::/3";
   return null;
 }
 
-/**
- * Range verdict for one already-literal address, v4 or v6.
- *
- * Shared by the lexical check and the post-resolution check so both judge
- * addresses by exactly the same rules.
- */
 export function ipReason(addr: string): string | null {
   const host = normalizeHost(addr);
+  if (host.includes("%")) return "IPv6 zone index is not allowed";
   const v4 = parseIpv4(host);
   if (v4) return ipv4Reason(v4);
   const v6 = parseIpv6(host);
@@ -303,4 +268,182 @@ const defaultResolver: HostResolver = async (host) => {
 /** True when the allowlist entries opt into "any public host". */
 export function allowsAnyHost(entries: readonly string[] | undefined): boolean {
   return (entries ?? []).some((e) => e.trim() === ALLOW_ANY_HOST);
+}
+
+export interface PinnedFetchResult {
+  status: number;
+  headers: Record<string, string | string[] | undefined>;
+  text: string;
+}
+
+/**
+ * Perform an HTTP(S) request pinned to a validated DNS answer so an attacker
+ * cannot rebind a hostname to an internal IP between check and connect.
+ * Also enforces `maxBytes` across both raw wire bytes and decompressed text.
+ */
+export async function pinnedFetchText(
+  url: URL,
+  opts: {
+    method: string;
+    headers: Record<string, string>;
+    body?: string;
+    timeoutMs: number;
+    maxBytes: number;
+    allowInternal?: boolean;
+    signal?: AbortSignal;
+  },
+): Promise<PinnedFetchResult> {
+  const isHttps = url.protocol === "https:";
+  const mod = isHttps ? https : http;
+  const maxBytes = Math.max(1024, opts.maxBytes);
+  const timeoutMs =
+    Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+      ? Math.max(1000, Math.floor(opts.timeoutMs))
+      : 15_000;
+
+  const customLookup: NonNullable<http.RequestOptions["lookup"]> = (
+    hostname,
+    options,
+    callback,
+  ) => {
+    const cb = callback as unknown as (
+      err: NodeJS.ErrnoException | null,
+      address: string | Array<{ address: string; family: number }>,
+      family?: number,
+    ) => void;
+    const wantAll =
+      typeof options === "object" &&
+      options !== null &&
+      Boolean((options as { all?: boolean }).all);
+    dnsLookupCallback(hostname, { all: true, verbatim: true }, (err, addresses) => {
+      if (err) {
+        cb(err, wantAll ? [] : "", 4);
+        return;
+      }
+      if (!addresses.length) {
+        const notFound = Object.assign(new Error(`ENOTFOUND ${hostname}`), {
+          code: "ENOTFOUND",
+        }) as NodeJS.ErrnoException;
+        cb(notFound, wantAll ? [] : "", 4);
+        return;
+      }
+      if (!opts.allowInternal) {
+        for (const entry of addresses) {
+          const reason = ipReason(entry.address);
+          if (reason) {
+            const blocked = Object.assign(
+              new Error(
+                `http_blocked:${hostname} resolves to ${entry.address} (${reason})`,
+              ),
+              { code: "ERR_HTTP_BLOCKED" },
+            ) as NodeJS.ErrnoException;
+            cb(blocked, wantAll ? [] : "", 4);
+            return;
+          }
+        }
+      }
+      if (wantAll) {
+        cb(null, addresses);
+      } else {
+        const chosen = addresses[0]!;
+        cb(null, chosen.address, chosen.family);
+      }
+    });
+  };
+
+  return new Promise<PinnedFetchResult>((resolve, reject) => {
+    let settled = false;
+    const finish = (err?: unknown, res?: PinnedFetchResult) => {
+      if (settled) return;
+      settled = true;
+      opts.signal?.removeEventListener("abort", onAbort);
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolve(res!);
+    };
+
+    const reqHeaders: Record<string, string> = { ...opts.headers };
+    if (opts.body !== undefined) {
+      reqHeaders["Content-Length"] = String(Buffer.byteLength(opts.body, "utf8"));
+    }
+
+    const req = mod.request(
+      url,
+      {
+        method: opts.method,
+        headers: reqHeaders,
+        lookup: customLookup,
+        timeout: timeoutMs,
+      },
+      (res) => {
+        const enc = String(res.headers["content-encoding"] || "").toLowerCase().trim();
+        let stream: NodeJS.ReadableStream = res;
+        let wireBytes = 0;
+        res.on("data", (chunk: Buffer) => {
+          wireBytes += chunk.length;
+          if (wireBytes > maxBytes) {
+            res.destroy(new Error(`response too large: exceeded ${maxBytes} bytes`));
+          }
+        });
+        if (enc === "gzip" || enc === "x-gzip") {
+          stream = res.pipe(zlib.createGunzip());
+        } else if (enc === "deflate") {
+          stream = res.pipe(zlib.createInflate());
+        } else if (enc === "br") {
+          stream = res.pipe(zlib.createBrotliDecompress());
+        }
+
+        const chunks: Buffer[] = [];
+        let decodedBytes = 0;
+        stream.on("data", (chunk: Buffer) => {
+          decodedBytes += chunk.length;
+          if (decodedBytes > maxBytes) {
+            req.destroy();
+            res.destroy();
+            if ("destroy" in stream && typeof (stream as { destroy?: () => void }).destroy === "function") {
+              (stream as { destroy: () => void }).destroy();
+            }
+            finish(new Error(`response too large: exceeded ${maxBytes} bytes`));
+            return;
+          }
+          chunks.push(chunk);
+        });
+        stream.on("error", (err) => finish(err));
+        res.on("error", (err) => finish(err));
+        stream.on("end", () => {
+          finish(undefined, {
+            status: res.statusCode ?? 0,
+            headers: res.headers,
+            text: Buffer.concat(chunks, decodedBytes).toString("utf8"),
+          });
+        });
+      },
+    );
+
+    const onAbort = () => {
+      req.destroy(new Error("aborted"));
+      finish(new Error("aborted"));
+    };
+    const timer = setTimeout(() => {
+      req.destroy(new Error(`timeout after ${timeoutMs}ms`));
+      finish(new Error(`timeout after ${timeoutMs}ms`));
+    }, timeoutMs);
+
+    if (opts.signal) {
+      if (opts.signal.aborted) {
+        onAbort();
+        return;
+      }
+      opts.signal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    req.on("error", (err) => finish(err));
+    req.on("timeout", () => {
+      req.destroy(new Error(`timeout after ${timeoutMs}ms`));
+    });
+    if (opts.body !== undefined) {
+      req.write(opts.body);
+    }
+    req.end();
+  });
 }

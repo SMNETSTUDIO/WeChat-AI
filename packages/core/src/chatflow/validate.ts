@@ -11,6 +11,9 @@ const NODE_TYPES = new Set([
   "search",
 ]);
 
+const DANGEROUS_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const MAX_RENDERED_CHARS = 65_536;
+
 export interface ValidateGraphOptions {
   maxNodes?: number;
 }
@@ -31,6 +34,7 @@ export function validateChatflowGraph(
   opts: ValidateGraphOptions = {},
 ): ValidateGraphResult {
   const maxNodes = Math.max(3, Math.min(200, opts.maxNodes ?? 40));
+  const maxEdges = maxNodes * 4;
   if (!raw || typeof raw !== "object") {
     throw new ChatflowError("invalid_graph", "graph must be an object");
   }
@@ -47,6 +51,12 @@ export function validateChatflowGraph(
       `too many nodes (max ${maxNodes})`,
     );
   }
+  if (g.edges.length > maxEdges) {
+    throw new ChatflowError(
+      "invalid_graph",
+      `too many edges (max ${maxEdges})`,
+    );
+  }
   if (!g.nodes.length) {
     throw new ChatflowError("invalid_graph", "graph has no nodes");
   }
@@ -59,6 +69,9 @@ export function validateChatflowGraph(
     const id = String((n as ChatflowNodeBase).id || "").trim();
     const type = (n as ChatflowNodeBase).type;
     if (!id) throw new ChatflowError("invalid_graph", "node id required");
+    if (DANGEROUS_KEYS.has(id) || id.length > 64) {
+      throw new ChatflowError("invalid_graph", `invalid node id: ${id}`);
+    }
     if (ids.has(id)) {
       throw new ChatflowError("invalid_graph", `duplicate node id: ${id}`);
     }
@@ -112,91 +125,195 @@ export function validateChatflowGraph(
   };
 }
 
-/** Simple mustache-like {{path}} with dotted keys against a flat+nested vars bag. */
+/** Linear O(n) mustache-like {{path}} renderer capped at MAX_RENDERED_CHARS. */
 export function renderTemplate(
   template: string,
   vars: Record<string, unknown>,
 ): string {
   if (!template) return "";
-  return template.replace(/\{\{\s*([^}]+?)\s*\}\}/g, (_, rawKey: string) => {
-    const key = String(rawKey).trim();
-    if (!key) return "";
-    const val = lookupVar(vars, key);
-    if (val === undefined || val === null) return "";
-    if (typeof val === "string") return val;
-    if (typeof val === "number" || typeof val === "boolean") return String(val);
-    try {
-      return JSON.stringify(val);
-    } catch {
-      return String(val);
+  const s = String(template);
+  const parts: string[] = [];
+  let total = 0;
+  let i = 0;
+
+  const pushChunk = (chunk: string): boolean => {
+    if (!chunk) return true;
+    const remain = MAX_RENDERED_CHARS - total;
+    if (remain <= 0) return false;
+    if (chunk.length > remain) {
+      parts.push(chunk.slice(0, remain));
+      total = MAX_RENDERED_CHARS;
+      return false;
     }
-  });
+    parts.push(chunk);
+    total += chunk.length;
+    return true;
+  };
+
+  while (i < s.length) {
+    const open = s.indexOf("{{", i);
+    if (open === -1) {
+      pushChunk(s.slice(i));
+      break;
+    }
+    if (!pushChunk(s.slice(i, open))) break;
+    const close = s.indexOf("}}", open + 2);
+    if (close === -1) {
+      pushChunk(s.slice(open));
+      break;
+    }
+    const key = s.slice(open + 2, close).trim();
+    if (key) {
+      const val = lookupVar(vars, key);
+      let rendered = "";
+      if (val === undefined || val === null) rendered = "";
+      else if (typeof val === "string") rendered = val;
+      else if (typeof val === "number" || typeof val === "boolean") rendered = String(val);
+      else {
+        try {
+          rendered = JSON.stringify(val);
+        } catch {
+          rendered = String(val);
+        }
+      }
+      if (!pushChunk(rendered)) break;
+    }
+    i = close + 2;
+  }
+  return parts.join("");
 }
 
 function lookupVar(vars: Record<string, unknown>, path: string): unknown {
-  if (Object.prototype.hasOwnProperty.call(vars, path)) {
+  if (!path || DANGEROUS_KEYS.has(path)) return undefined;
+  if (Object.hasOwn(vars, path)) {
     return vars[path];
   }
   const parts = path.split(".");
   let cur: unknown = vars;
   for (const p of parts) {
+    if (!p || DANGEROUS_KEYS.has(p)) return undefined;
     if (cur == null || typeof cur !== "object") return undefined;
-    cur = (cur as Record<string, unknown>)[p];
+    const obj = cur as Record<string, unknown>;
+    if (!Object.hasOwn(obj, p)) return undefined;
+    cur = obj[p];
   }
   return cur;
 }
 
+function resolveAstOperand(token: string, vars: Record<string, unknown>): unknown {
+  const t = token.trim();
+  if (
+    (t.startsWith('"') && t.endsWith('"') && t.length >= 2) ||
+    (t.startsWith("'") && t.endsWith("'") && t.length >= 2)
+  ) {
+    return t.slice(1, -1);
+  }
+  if (t.startsWith("{{") && t.endsWith("}}")) {
+    return lookupVar(vars, t.slice(2, -2).trim());
+  }
+  const v = lookupVar(vars, t);
+  return v !== undefined ? v : t;
+}
+
+function resolveStrictVarOperand(
+  token: string,
+  vars: Record<string, unknown>,
+): unknown {
+  const t = token.trim();
+  if (
+    (t.startsWith('"') && t.endsWith('"') && t.length >= 2) ||
+    (t.startsWith("'") && t.endsWith("'") && t.length >= 2)
+  ) {
+    return t.slice(1, -1);
+  }
+  if (t.startsWith("{{") && t.endsWith("}}")) {
+    return lookupVar(vars, t.slice(2, -2).trim());
+  }
+  return lookupVar(vars, t);
+}
+
 /**
- * Evaluate a simple condition expression against vars.
- * Supports: var, var == "x", var != "x", var contains "x", empty var, not empty var
+ * Evaluate a raw condition expression safely by parsing the operator BEFORE
+ * substituting variable values (prevents user input containing `==` or
+ * `contains` from injecting operators).
  */
-export function evalCondition(
-  expr: string,
+export function evalConditionAst(
+  rawExpr: string,
   vars: Record<string, unknown>,
 ): boolean {
-  const s = (expr || "").trim();
+  const s = (rawExpr || "").trim();
   if (!s) return false;
-  const emptyM = /^empty\s+(.+)$/i.exec(s);
-  if (emptyM) {
-    const v = lookupVar(vars, emptyM[1]!.trim());
+  const low = s.toLowerCase();
+
+  if (low.startsWith("empty ")) {
+    const v = resolveStrictVarOperand(s.slice(6), vars);
     return v === undefined || v === null || v === "";
   }
-  const notEmptyM = /^(?:not\s+empty|!empty)\s+(.+)$/i.exec(s);
-  if (notEmptyM) {
-    const v = lookupVar(vars, notEmptyM[1]!.trim());
+  if (low.startsWith("not empty ")) {
+    const v = resolveStrictVarOperand(s.slice(10), vars);
     return !(v === undefined || v === null || v === "");
   }
-  const containsM = /^(.+?)\s+contains\s+(.+)$/i.exec(s);
-  if (containsM) {
-    const left = String(lookupVar(vars, containsM[1]!.trim()) ?? "");
-    const right = unquote(containsM[2]!.trim(), vars);
-    return left.includes(right);
+  if (low.startsWith("!empty ")) {
+    const v = resolveStrictVarOperand(s.slice(7), vars);
+    return !(v === undefined || v === null || v === "");
   }
-  const eqM = /^(.+?)\s*(==|!=)\s*(.+)$/.exec(s);
-  if (eqM) {
-    const left = String(lookupVar(vars, eqM[1]!.trim()) ?? "");
-    const right = unquote(eqM[3]!.trim(), vars);
-    return eqM[2] === "==" ? left === right : left !== right;
+
+  // Find operators outside quotes and {{...}}.
+  let quote: string | null = null;
+  let braceDepth = 0;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i]!;
+    if (quote) {
+      if (ch === quote && s[i - 1] !== "\\") quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "{" && s[i + 1] === "{") {
+      braceDepth++;
+      i++;
+      continue;
+    }
+    if (ch === "}" && s[i + 1] === "}" && braceDepth > 0) {
+      braceDepth--;
+      i++;
+      continue;
+    }
+    if (braceDepth > 0) continue;
+
+    if ((ch === "=" || ch === "!") && s[i + 1] === "=") {
+      const op = ch === "=" ? "==" : "!=";
+      const left = String(resolveAstOperand(s.slice(0, i), vars) ?? "");
+      const right = String(resolveAstOperand(s.slice(i + 2), vars) ?? "");
+      return op === "==" ? left === right : left !== right;
+    }
+    if (
+      (ch === " " || ch === "\t") &&
+      low.slice(i + 1).startsWith("contains") &&
+      (s[i + 9] === " " || s[i + 9] === "\t")
+    ) {
+      const left = String(resolveAstOperand(s.slice(0, i), vars) ?? "");
+      const right = String(resolveAstOperand(s.slice(i + 10), vars) ?? "");
+      return left.includes(right);
+    }
   }
-  // bare truthiness
-  const v = lookupVar(vars, s);
+
+  const v = resolveAstOperand(s, vars);
   if (typeof v === "boolean") return v;
   if (typeof v === "number") return v !== 0;
   if (typeof v === "string") return v.length > 0;
   return Boolean(v);
 }
 
-function unquote(token: string, vars: Record<string, unknown>): string {
-  if (
-    (token.startsWith('"') && token.endsWith('"')) ||
-    (token.startsWith("'") && token.endsWith("'"))
-  ) {
-    return token.slice(1, -1);
-  }
-  if (token.startsWith("{{") && token.endsWith("}}")) {
-    return String(lookupVar(vars, token.slice(2, -2).trim()) ?? "");
-  }
-  const v = lookupVar(vars, token);
-  if (v !== undefined) return String(v ?? "");
-  return token;
+/**
+ * Evaluate a simple condition expression against vars (non-backtracking).
+ * Supports: var, var == "x", var != "x", var contains "x", empty var, not empty var
+ */
+export function evalCondition(
+  expr: string,
+  vars: Record<string, unknown>,
+): boolean {
+  return evalConditionAst(expr, vars);
 }

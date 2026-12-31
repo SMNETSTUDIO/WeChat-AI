@@ -49,12 +49,19 @@ export function encodeAesKeyField(aesKey: Buffer): string {
  * - base64(hex ASCII 32 chars)
  * - raw hex string (32 chars)
  */
+const STRICT_BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
 export function parseAesKey(aesKeyField: string): Buffer {
   const raw = aesKeyField.trim();
+  if (!raw) throw new Error("aes_key is empty");
   if (/^[0-9a-fA-F]{32}$/.test(raw)) {
     return Buffer.from(raw, "hex");
   }
-  const decoded = Buffer.from(raw, "base64");
+  const normalized = raw.replace(/\s+/g, "");
+  if (!STRICT_BASE64_RE.test(normalized)) {
+    throw new Error("aes_key is not valid hex or base64");
+  }
+  const decoded = Buffer.from(normalized, "base64");
   if (decoded.length === 16) return decoded;
   if (decoded.length === 32) {
     const asAscii = decoded.toString("ascii");

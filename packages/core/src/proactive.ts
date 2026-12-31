@@ -99,20 +99,35 @@ export function parseQuietHours(
   return { start, end };
 }
 
+const hourFmtCache = new Map<string, Intl.DateTimeFormat>();
+const HOUR_FMT_CACHE_MAX = 32;
+
+function getHourFormatter(timeZone: string): Intl.DateTimeFormat {
+  const tz = timeZone?.trim() || "Asia/Shanghai";
+  const hit = hourFmtCache.get(tz);
+  if (hit) return hit;
+  const fmt = new Intl.DateTimeFormat("en-US", {
+    timeZone: tz,
+    hour: "numeric",
+    hour12: false,
+  });
+  if (hourFmtCache.size >= HOUR_FMT_CACHE_MAX) {
+    const oldest = hourFmtCache.keys().next().value;
+    if (oldest) hourFmtCache.delete(oldest);
+  }
+  hourFmtCache.set(tz, fmt);
+  return fmt;
+}
+
 /** Hour-of-day 0–23 in the given IANA timezone. */
 export function hourInTimeZone(
   date: Date,
   timeZone = "Asia/Shanghai",
 ): number {
   try {
-    const parts = new Intl.DateTimeFormat("en-US", {
-      timeZone,
-      hour: "numeric",
-      hour12: false,
-    }).formatToParts(date);
+    const parts = getHourFormatter(timeZone).formatToParts(date);
     const h = parts.find((p) => p.type === "hour")?.value;
     const n = h != null ? Number(h) : date.getHours();
-    // Some engines emit "24" for midnight
     if (n === 24) return 0;
     return Number.isFinite(n) ? n : date.getHours();
   } catch {
@@ -129,7 +144,6 @@ export function isInQuietHours(
   if (start < end) {
     return hour >= start && hour < end;
   }
-  // overnight e.g. 22-6 → 22,23,0,1,2,3,4,5
   return hour >= start || hour < end;
 }
 
@@ -176,7 +190,6 @@ export function isProactiveEligible(
     }
   }
 
-  // maxPerDay <= 0 means unlimited
   const maxPerDay = Number(input.maxPerDay);
   if (Number.isFinite(maxPerDay) && maxPerDay > 0 && input.dayCount >= maxPerDay) {
     return { ok: false, reason: "day_cap" };
@@ -190,14 +203,18 @@ export function isProactiveEligible(
     return { ok: false, reason: "not_idle" };
   }
 
+  const rawIdle = Number(input.idleHours);
+  const idleTarget = Number.isFinite(rawIdle) && rawIdle > 0 ? rawIdle : 0;
   const idleMs = nowMs - activityMs;
   const idleHoursActual = idleMs / (3600 * 1000);
-  if (idleHoursActual < input.idleHours) {
+  if (idleHoursActual < idleTarget) {
     return { ok: false, reason: "not_idle", idleHoursActual };
   }
 
   const lastProactiveMs = parseIsoMs(input.lastProactiveAt);
-  const minInterval = Math.max(0, Number(input.minIntervalHours) || 0);
+  const rawMinInterval = Number(input.minIntervalHours);
+  const minInterval =
+    Number.isFinite(rawMinInterval) && rawMinInterval > 0 ? rawMinInterval : 0;
   if (lastProactiveMs != null && minInterval > 0) {
     const sinceProactiveH = (nowMs - lastProactiveMs) / (3600 * 1000);
     if (sinceProactiveH < minInterval) {
@@ -205,13 +222,14 @@ export function isProactiveEligible(
     }
   }
 
-  const attemptCooldown =
-    input.attemptCooldownHours != null && input.attemptCooldownHours > 0
-      ? input.attemptCooldownHours
-      : Math.min(1, input.minIntervalHours);
+  const rawAttemptCooldown = Number(input.attemptCooldownHours);
+  const baseAttemptCooldown =
+    input.attemptCooldownHours != null && Number.isFinite(rawAttemptCooldown) && rawAttemptCooldown > 0
+      ? rawAttemptCooldown
+      : Math.min(1, minInterval);
+  // Floor failed/skipped attempt cooldown to 15 min so loops cannot hammer the LLM.
+  const attemptCooldown = Math.max(0.25, baseAttemptCooldown);
   const lastAttemptMs = parseIsoMs(input.lastProactiveAttemptAt);
-  // Only apply attempt cooldown when last attempt was not a successful send
-  // (if last_proactive_at equals last_proactive_attempt_at, min_interval already covers it)
   if (
     lastAttemptMs != null &&
     (lastProactiveMs == null || lastAttemptMs > lastProactiveMs)

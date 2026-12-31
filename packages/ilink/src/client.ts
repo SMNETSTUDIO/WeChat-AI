@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { buildILinkHeaders } from "./headers.js";
 import {
   aesEcbPaddedSize,
@@ -11,7 +12,7 @@ import {
   randomAesKey,
   randomFileKey,
 } from "./crypto.js";
-import { isAllowedMediaUrl, sniffMediaMime } from "./media.js";
+import { isAllowedMediaUrl, isVisionMime, sniffMediaMime } from "./media.js";
 import type {
   DownloadedMedia,
   GetConfigResponse,
@@ -36,6 +37,7 @@ const DEFAULT_CDN = "https://novac2c.cdn.weixin.qq.com/c2c";
 const DEFAULT_TYPING_TICKET_TTL_MS = 20 * 60 * 60 * 1000;
 const DEFAULT_TYPING_TICKET_MAX_ENTRIES = 5000;
 const DEFAULT_MEDIA_MAX_BYTES = 12 * 1024 * 1024;
+const MAX_JSON_RESPONSE_BYTES = 8 * 1024 * 1024;
 
 interface TypingTicketEntry {
   ticket: string;
@@ -124,17 +126,23 @@ export class ILinkClient {
    * Poll QR scan status. Server may long-hold this request — use a long timeout
    * and treat AbortError as "still waiting" by retrying at call site.
    */
-  async getQrcodeStatus(qrcode: string): Promise<QrcodeStatusResponse> {
+  async getQrcodeStatus(
+    qrcode: string,
+    signal?: AbortSignal,
+  ): Promise<QrcodeStatusResponse> {
     const url = `${this.baseUrl}/ilink/bot/get_qrcode_status?qrcode=${encodeURIComponent(qrcode)}`;
     // Status endpoint often holds ~35–60s; 30s default was causing AbortError
-    return this.getJson<QrcodeStatusResponse>(url, false, 90_000);
+    return this.getJson<QrcodeStatusResponse>(url, false, 90_000, signal);
   }
 
   /**
    * Long-poll inbound messages.
    * Pass previous get_updates_buf (empty string on first call).
    */
-  async getUpdates(getUpdatesBuf: string): Promise<GetUpdatesResponse> {
+  async getUpdates(
+    getUpdatesBuf: string,
+    signal?: AbortSignal,
+  ): Promise<GetUpdatesResponse> {
     this.requireToken();
     return this.postJson<GetUpdatesResponse>(
       "/ilink/bot/getupdates",
@@ -143,6 +151,7 @@ export class ILinkClient {
         base_info: { channel_version: this.channelVersion },
       },
       this.longPollTimeoutMs,
+      signal,
     );
   }
 
@@ -154,9 +163,7 @@ export class ILinkClient {
     clientId?: string;
   }): Promise<SendMessageResponse> {
     this.requireToken();
-    const clientId =
-      params.clientId ??
-      `wechat-ai-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    const clientId = params.clientId ?? `wechat-ai-${randomUUID()}`;
 
     return this.postJson<SendMessageResponse>("/ilink/bot/sendmessage", {
       msg: {
@@ -294,7 +301,7 @@ export class ILinkClient {
     } catch (err) {
       // A cached ticket can be revoked or expire early server-side. One forced
       // refresh and retry, then rethrow — callers treat typing as best effort.
-      if (!fromCache) throw err;
+      if (!fromCache || status === 2) throw err;
       this.invalidateTypingTicket(params.toUserId);
       const fresh = await this.getTypingTicket({
         toUserId: params.toUserId,
@@ -423,28 +430,63 @@ export class ILinkClient {
         "CDN upload URL missing (need upload_full_url or upload_param)",
       );
     }
+    if (
+      !isAllowedMediaUrl(url, {
+        cdnBaseUrl: this.cdnBaseUrl,
+        extraHosts: this.mediaHostAllowlist,
+      })
+    ) {
+      throw new ILinkError(
+        `CDN upload host not allowed: ${ILinkClient.hostOf(url)}`,
+      );
+    }
 
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), this.timeoutMs);
     try {
-      const res = await fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/octet-stream" },
-        body: new Uint8Array(ciphertext),
-        signal: ctrl.signal,
-      });
-      if (!res.ok) {
-        const msg =
-          res.headers.get("x-error-message") ||
-          (await res.text().catch(() => "")) ||
-          `HTTP ${res.status}`;
-        throw new ILinkError(`CDN upload failed: ${msg}`, undefined, res.status);
+      let currentUrl = url;
+      for (let hop = 0; hop <= 2; hop++) {
+        const res = await fetch(currentUrl, {
+          method: "POST",
+          headers: { "Content-Type": "application/octet-stream" },
+          body: new Uint8Array(ciphertext),
+          redirect: "manual",
+          signal: ctrl.signal,
+        });
+        if (res.status >= 300 && res.status < 400) {
+          await res.body?.cancel().catch(() => undefined);
+          const loc = res.headers.get("location");
+          if (!loc || hop === 2) {
+            throw new ILinkError(`CDN upload redirect rejected (HTTP ${res.status})`);
+          }
+          const next = new URL(loc, currentUrl).toString();
+          if (
+            !isAllowedMediaUrl(next, {
+              cdnBaseUrl: this.cdnBaseUrl,
+              extraHosts: this.mediaHostAllowlist,
+            })
+          ) {
+            throw new ILinkError(
+              `CDN upload redirect host not allowed: ${ILinkClient.hostOf(next)}`,
+            );
+          }
+          currentUrl = next;
+          continue;
+        }
+        if (!res.ok) {
+          const msg =
+            res.headers.get("x-error-message") ||
+            (await res.text().catch(() => "")) ||
+            `HTTP ${res.status}`;
+          throw new ILinkError(`CDN upload failed: ${msg.slice(0, 300)}`, undefined, res.status);
+        }
+        const dl = res.headers.get("x-encrypted-param");
+        if (!dl) {
+          throw new ILinkError("CDN upload response missing x-encrypted-param");
+        }
+        return dl;
       }
-      const dl = res.headers.get("x-encrypted-param");
-      if (!dl) {
-        throw new ILinkError("CDN upload response missing x-encrypted-param");
-      }
-      return dl;
+      throw new ILinkError("CDN upload exceeded redirect limit");
     } catch (err) {
       if (err instanceof ILinkError) throw err;
       if (err instanceof Error && err.name === "AbortError") {
@@ -516,6 +558,11 @@ export class ILinkClient {
     if (!params.image?.length) {
       throw new ILinkError("image buffer is empty");
     }
+    if (params.image.length > this.mediaMaxBytes) {
+      throw new ILinkError(
+        `media too large: ${params.image.length} > ${this.mediaMaxBytes} bytes`,
+      );
+    }
 
     const uploaded = await this.uploadMedia({
       toUserId: params.toUserId,
@@ -523,9 +570,7 @@ export class ILinkClient {
       mediaType: 1,
     });
 
-    const clientId =
-      params.clientId ??
-      `wechat-ai-img-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    const clientId = params.clientId ?? `wechat-ai-img-${randomUUID()}`;
 
     return this.postJson<SendMessageResponse>("/ilink/bot/sendmessage", {
       msg: {
@@ -555,24 +600,14 @@ export class ILinkClient {
 
   /**
    * Upload bytes and send them as a non-image media message.
-   *
-   * `sendImage` is the verified reference shape for this envelope. Only `image`
-   * (item type 2) has been exercised against the live server; `voice` (item
-   * type 3) is confirmed on the *inbound* path only, and video/file item types
-   * are inferred — hence `itemType` / `itemField` are explicit parameters so ops
-   * can correct them without a code change once real captures exist.
    */
   async sendMedia(params: {
     toUserId: string;
     contextToken: string;
     data: Buffer;
-    /** getuploadurl media_type — see UPLOAD_MEDIA_TYPE */
     mediaType: UploadMediaType;
-    /** item_list entry type number — see ITEM_TYPE */
     itemType: WeixinItemType;
-    /** item_list entry field name, e.g. "voice_item" */
     itemField: string;
-    /** Extra fields merged into the item object (duration, file_name, …) */
     itemExtra?: Record<string, unknown>;
     clientId?: string;
   }): Promise<SendMessageResponse> {
@@ -593,10 +628,7 @@ export class ILinkClient {
     });
 
     const clientId =
-      params.clientId ??
-      `wechat-ai-${params.itemField}-${Date.now()}-${Math.random()
-        .toString(36)
-        .slice(2, 10)}`;
+      params.clientId ?? `wechat-ai-${params.itemField}-${randomUUID()}`;
 
     return this.postJson<SendMessageResponse>("/ilink/bot/sendmessage", {
       msg: {
@@ -706,9 +738,6 @@ export class ILinkClient {
 
   /**
    * Download and decrypt one inbound attachment from the WeChat CDN.
-   *
-   * The body is read with a running byte cap rather than `arrayBuffer()`, since
-   * Content-Length is advisory and buffering first would defeat the limit.
    */
   async downloadMedia(
     ref: InboundMediaRef,
@@ -721,9 +750,6 @@ export class ILinkClient {
       );
     }
 
-    // `full_url` comes off an inbound message, so it is only honoured when it
-    // points at the CDN. Otherwise rebuild from our own base — see
-    // isAllowedMediaUrl for why an unchecked fetch here would be an SSRF.
     const fullUrlOk =
       Boolean(ref.fullUrl) &&
       isAllowedMediaUrl(ref.fullUrl!, {
@@ -753,9 +779,9 @@ export class ILinkClient {
       try {
         data = decryptAes128Ecb(raw, parseAesKey(ref.aesKey));
       } catch (err) {
-        // Some payloads carry a vestigial aes_key over plaintext bytes. Accept
-        // the undecrypted body only when it actually sniffs as media.
-        if (!sniffMediaMime(raw)) {
+        // Accept undecrypted fallback only when magic bytes sniff as a safe vision image.
+        const sniffed = sniffMediaMime(raw);
+        if (!isVisionMime(sniffed)) {
           throw new ILinkError(
             `media decrypt failed: ${(err as Error).message}`,
           );
@@ -776,8 +802,43 @@ export class ILinkClient {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), this.timeoutMs);
     try {
-      const res = await fetch(url, { method: "GET", signal: ctrl.signal });
+      let currentUrl = url;
+      let res: Response | null = null;
+      for (let hop = 0; hop <= 2; hop++) {
+        res = await fetch(currentUrl, {
+          method: "GET",
+          headers: { "Accept-Encoding": "identity" },
+          redirect: "manual",
+          signal: ctrl.signal,
+        });
+        if (res.status >= 300 && res.status < 400) {
+          await res.body?.cancel().catch(() => undefined);
+          const loc = res.headers.get("location");
+          if (!loc || hop === 2) {
+            throw new ILinkError(`CDN download redirect rejected (HTTP ${res.status})`);
+          }
+          const next = new URL(loc, currentUrl).toString();
+          if (
+            !isAllowedMediaUrl(next, {
+              cdnBaseUrl: this.cdnBaseUrl,
+              extraHosts: this.mediaHostAllowlist,
+            })
+          ) {
+            throw new ILinkError(
+              `CDN download redirect host not allowed: ${ILinkClient.hostOf(next)}`,
+            );
+          }
+          currentUrl = next;
+          res = null;
+          continue;
+        }
+        break;
+      }
+      if (!res) {
+        throw new ILinkError("CDN download exceeded redirect limit");
+      }
       if (!res.ok) {
+        await res.body?.cancel().catch(() => undefined);
         throw new ILinkError(
           `CDN download failed: HTTP ${res.status}`,
           undefined,
@@ -786,6 +847,7 @@ export class ILinkClient {
       }
       const declared = Number(res.headers.get("content-length") ?? "");
       if (Number.isFinite(declared) && declared > maxBytes) {
+        await res.body?.cancel().catch(() => undefined);
         throw new ILinkError(
           `media too large: ${declared} > ${maxBytes} bytes`,
         );
@@ -814,9 +876,9 @@ export class ILinkClient {
           await reader.cancel().catch(() => undefined);
           throw new ILinkError(`media too large: exceeded ${maxBytes} bytes`);
         }
-        chunks.push(Buffer.from(value));
+        chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
       }
-      return Buffer.concat(chunks);
+      return Buffer.concat(chunks, total);
     } catch (err) {
       if (err instanceof ILinkError) throw err;
       if (err instanceof Error && err.name === "AbortError") {
@@ -848,37 +910,103 @@ export class ILinkClient {
     }
   }
 
+  private async readBoundedText(res: Response, maxBytes = MAX_JSON_RESPONSE_BYTES): Promise<string> {
+    const declared = Number(res.headers.get("content-length") ?? "");
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      await res.body?.cancel().catch(() => undefined);
+      throw new ILinkError(`response too large: ${declared} > ${maxBytes} bytes`);
+    }
+    if (!res.body) {
+      const t = await res.text();
+      if (Buffer.byteLength(t, "utf8") > maxBytes) {
+        throw new ILinkError(`response too large: exceeded ${maxBytes} bytes`);
+      }
+      return t;
+    }
+    const reader = res.body.getReader();
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        throw new ILinkError(`response too large: exceeded ${maxBytes} bytes`);
+      }
+      chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+    }
+    return Buffer.concat(chunks, total).toString("utf8");
+  }
+
+  private parseJsonResponse<T>(
+    status: number,
+    ok: boolean,
+    rawText: string,
+    checkRet: boolean,
+  ): T {
+    let body: (T & { ret?: number; errcode?: number; errmsg?: string }) | null = null;
+    try {
+      body = rawText ? (JSON.parse(rawText) as T & { ret?: number; errcode?: number; errmsg?: string }) : null;
+    } catch {
+      if (!ok) {
+        throw new ILinkError(`HTTP ${status}: ${rawText.slice(0, 200)}`, undefined, undefined);
+      }
+      throw new ILinkError(`Invalid JSON response (HTTP ${status})`);
+    }
+    if (!ok) {
+      throw new ILinkError(
+        `HTTP ${status}`,
+        body?.ret,
+        body?.errcode,
+        body ?? undefined,
+      );
+    }
+    if (!body) {
+      throw new ILinkError(`Empty JSON response (HTTP ${status})`);
+    }
+    if (checkRet && body.ret !== undefined && body.ret !== 0) {
+      throw new ILinkError(
+        body.errmsg ?? `iLink ret=${body.ret}`,
+        body.ret,
+        body.errcode,
+        body,
+      );
+    }
+    return body;
+  }
+
   private async getJson<T>(
     url: string,
     auth: boolean,
     timeoutMs = this.timeoutMs,
+    externalSignal?: AbortSignal,
   ): Promise<T> {
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      ctrl.abort();
+    }, timeoutMs);
+    const onAbort = () => ctrl.abort();
+    if (externalSignal) {
+      if (externalSignal.aborted) ctrl.abort();
+      else externalSignal.addEventListener("abort", onAbort, { once: true });
+    }
     try {
       const res = await fetch(url, {
         method: "GET",
-        headers: buildILinkHeaders(auth ? this.botToken : undefined),
+        headers: buildILinkHeaders(auth ? this.botToken : undefined, false),
         signal: ctrl.signal,
       });
-      const body = (await res.json()) as T & {
-        ret?: number;
-        errcode?: number;
-        errmsg?: string;
-      };
-      if (!res.ok) {
-        throw new ILinkError(
-          `HTTP ${res.status}`,
-          body.ret,
-          body.errcode,
-          body,
-        );
-      }
-      return body;
+      const text = await this.readBoundedText(res);
+      return this.parseJsonResponse<T>(res.status, res.ok, text, false);
     } catch (err) {
+      if (err instanceof ILinkError) throw err;
       if (err instanceof Error && err.name === "AbortError") {
         throw new ILinkError(
-          `request timed out after ${timeoutMs}ms`,
+          timedOut ? `request timed out after ${timeoutMs}ms` : "request aborted",
           undefined,
           undefined,
           { aborted: true },
@@ -887,6 +1015,7 @@ export class ILinkClient {
       throw err;
     } finally {
       clearTimeout(timer);
+      externalSignal?.removeEventListener("abort", onAbort);
     }
   }
 
@@ -894,41 +1023,42 @@ export class ILinkClient {
     path: string,
     body: unknown,
     timeoutMs = this.timeoutMs,
+    externalSignal?: AbortSignal,
   ): Promise<T> {
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      ctrl.abort();
+    }, timeoutMs);
+    const onAbort = () => ctrl.abort();
+    if (externalSignal) {
+      if (externalSignal.aborted) ctrl.abort();
+      else externalSignal.addEventListener("abort", onAbort, { once: true });
+    }
     try {
       const res = await fetch(`${this.baseUrl}${path}`, {
         method: "POST",
-        headers: buildILinkHeaders(this.botToken),
+        headers: buildILinkHeaders(this.botToken, true),
         body: JSON.stringify(body),
         signal: ctrl.signal,
       });
-      const data = (await res.json()) as T & {
-        ret?: number;
-        errcode?: number;
-        errmsg?: string;
-      };
-      if (!res.ok) {
+      const text = await this.readBoundedText(res);
+      return this.parseJsonResponse<T>(res.status, res.ok, text, true);
+    } catch (err) {
+      if (err instanceof ILinkError) throw err;
+      if (err instanceof Error && err.name === "AbortError") {
         throw new ILinkError(
-          `HTTP ${res.status}`,
-          data.ret,
-          data.errcode,
-          data,
+          timedOut ? `request timed out after ${timeoutMs}ms` : "request aborted",
+          undefined,
+          undefined,
+          { aborted: true },
         );
       }
-      // Session expired often surfaces as ret/errcode -14
-      if (data.ret !== undefined && data.ret !== 0) {
-        throw new ILinkError(
-          data.errmsg ?? `iLink ret=${data.ret}`,
-          data.ret,
-          data.errcode,
-          data,
-        );
-      }
-      return data;
+      throw err;
     } finally {
       clearTimeout(timer);
+      externalSignal?.removeEventListener("abort", onAbort);
     }
   }
 }

@@ -87,8 +87,9 @@ export function selectMemoriesForPrompt(
   if (!memories.length) return [];
   if (memories.length <= fullInjectMax) return memories;
 
-  const queryNorm = normalizeForScore(queryText);
-  const queryTerms = new Set(extractTerms(queryText));
+  const cappedQuery = (queryText ?? "").slice(0, 1500);
+  const queryNorm = normalizeForScore(cappedQuery);
+  const queryTerms = new Set(extractTerms(queryNorm));
 
   // If query empty, keep most recent-looking tail (list is typically chronological push)
   if (!queryTerms.size) {

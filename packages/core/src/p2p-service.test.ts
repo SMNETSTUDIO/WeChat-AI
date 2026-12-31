@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  approvePeer,
   createBindCode,
   openDatabase,
   saveBotCredentials,
@@ -83,6 +84,7 @@ describe("P2PService (Redis)", () => {
         botToken: "tok-secret",
         savedAt: nowIso(),
       });
+      await approvePeer(db, botId, peerId);
 
       const codeRec = await createBindCode(db, userId, `alice_${suffix}`, 600);
       const svc = new P2PService(db);
@@ -156,6 +158,8 @@ describe("P2PService (Redis)", () => {
         });
       }
 
+      await approvePeer(db, botA, peerA);
+      await approvePeer(db, botB, peerB);
       await setPrimaryBind(db, {
         userId: aliceId,
         username: `Alice_${suffix}`,
@@ -278,6 +282,8 @@ describe("P2PService (Redis)", () => {
         botToken: "tokB",
         savedAt: nowIso(),
       });
+      await approvePeer(db, botA, peerA);
+      await approvePeer(db, botB, peerB);
       await setPrimaryBind(db, {
         userId: aliceId,
         username: `aa_${suffix}`,
@@ -308,7 +314,7 @@ describe("P2PService (Redis)", () => {
         peerId: peerA,
         text: `@bb_${suffix}`,
       });
-      assert.match(unreach.localReplies[0]!, /不可达/);
+      assert.match(unreach.localReplies[0]!, /暂时无法/);
     });
   });
 });

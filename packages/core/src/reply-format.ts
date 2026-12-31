@@ -213,36 +213,46 @@ export function sanitizePartsStripStickerJson(
  * Full-width brackets/colon and the `[sticker:x]` spelling are accepted too —
  * the model is copying by eye, not by grammar.
  */
+const STICKER_SLUG_VALID_RE = /^[a-z0-9][a-z0-9_-]{1,63}$/;
 const STICKER_TOKEN_SOURCE =
   "[\\[［]\\s*(?:表情包|表情|sticker|emoji|emoticon)\\s*[:：]\\s*([a-zA-Z0-9_-]{2,64})\\s*[\\]］]";
-
-/**
- * Looser shape, for scrubbing and detection only.
- *
- * The parse form above is deliberately strict because its capture is looked up
- * as a real slug. Anything merely token-shaped — a truncated or over-long slug,
- * a model that spelled it wrong — can never become a sticker, and so must be
- * deleted rather than handed to WeChat as text.
- */
 const STICKER_TOKEN_LOOSE_SOURCE =
   "[\\[［]\\s*(?:表情包|表情|sticker|emoji|emoticon)\\s*[:：][^\\]］\\n]{0,120}[\\]］]";
+const STICKER_TOKEN_LOOSE_TEST_RE = new RegExp(STICKER_TOKEN_LOOSE_SOURCE, "i");
+const STICKER_TOKEN_LOOSE_GLOBAL_RE = new RegExp(STICKER_TOKEN_LOOSE_SOURCE, "gi");
+const STICKER_TOKEN_GLOBAL_RE = new RegExp(STICKER_TOKEN_SOURCE, "gi");
+const Q = `["'“”]`;
+const EMBED_TYPE_SLUG_RE = new RegExp(
+  `\\{\\s*${Q}type${Q}\\s*:\\s*${Q}(?:sticker|emoji|image|emoticon)${Q}\\s*,\\s*${Q}slug${Q}\\s*:\\s*${Q}([a-zA-Z0-9_-]+)${Q}\\s*\\}`,
+  "gi",
+);
+const EMBED_ALT_RE = new RegExp(
+  `\\{\\s*${Q}sticker${Q}\\s*:\\s*${Q}([a-zA-Z0-9_-]+)${Q}\\s*\\}`,
+  "gi",
+);
+const EMBED_SLUG_FIRST_RE = new RegExp(
+  `\\{\\s*${Q}slug${Q}\\s*:\\s*${Q}([a-zA-Z0-9_-]+)${Q}\\s*,\\s*${Q}type${Q}\\s*:\\s*${Q}(?:sticker|emoji|image|emoticon)${Q}\\s*\\}`,
+  "gi",
+);
+const EMBED_LOOSE_RE =
+  /\{\s*[^}]{0,40}type[^}]{0,20}sticker[^}]{0,40}slug[^}]{0,10}["'“”]?([a-zA-Z0-9_-]{2,64})["'“”]?[^}]*\}/gi;
+const STRIP_TYPE_FRAG_RE =
+  /\{\s*["'“”]?type["'“”]?\s*:\s*["'“”]?sticker["'“”]?[^}]{0,80}\}/gi;
+
+function isValidStickerSlugFormat(slug: string): boolean {
+  return STICKER_SLUG_VALID_RE.test(slug);
+}
 
 /** Stateless probe: does this text still carry a sticker token of any shape? */
 export function hasStickerTextToken(text: string): boolean {
-  return new RegExp(STICKER_TOKEN_LOOSE_SOURCE, "i").test(text ?? "");
+  return STICKER_TOKEN_LOOSE_TEST_RE.test(text ?? "");
 }
 
-/**
- * Rewrite stored `[表情:slug]` tokens into the sticker JSON the output format
- * actually mandates, so replayed history never teaches the model a notation it
- * is forbidden to emit. Sticker JSON inlined in a text string is a shape the
- * parser already recovers from (extractEmbeddedStickersFromText); the bracket
- * token was not.
- */
 export function renderAssistantHistoryForModel(content: string): string {
   if (!content) return content;
+  STICKER_TOKEN_GLOBAL_RE.lastIndex = 0;
   return content.replace(
-    new RegExp(STICKER_TOKEN_SOURCE, "gi"),
+    STICKER_TOKEN_GLOBAL_RE,
     (_full, slug: string) => `{"type":"sticker","slug":"${slug.toLowerCase()}"}`,
   );
 }
@@ -251,28 +261,16 @@ export function renderAssistantHistoryForModel(content: string): string {
 export function stripAllStickerJson(text: string): string {
   if (!text) return "";
   let s = text;
-  // Full object forms
-  s = s.replace(
-    /\{\s*["'“”]type["'“”]\s*:\s*["'“”](?:sticker|emoji|image|emoticon)["'“”]\s*,\s*["'“”]slug["'“”]\s*:\s*["'“”][a-zA-Z0-9_-]+["'“”]\s*\}/gi,
-    " ",
-  );
-  s = s.replace(
-    /\{\s*["'“”]slug["'“”]\s*:\s*["'“”][a-zA-Z0-9_-]+["'“”]\s*,\s*["'“”]type["'“”]\s*:\s*["'“”](?:sticker|emoji|image|emoticon)["'“”]\s*\}/gi,
-    " ",
-  );
-  s = s.replace(
-    /\{\s*["'“”]sticker["'“”]\s*:\s*["'“”][a-zA-Z0-9_-]+["'“”]\s*\}/gi,
-    " ",
-  );
-  // Truncated / broken fragments models sometimes emit mid-sentence
-  s = s.replace(
-    /\{\s*["'“”]?type["'“”]?\s*:\s*["'“”]?sticker["'“”]?[^}]{0,80}\}/gi,
-    " ",
-  );
-  // Bracket token, last resort only: extractEmbeddedStickersFromText claims
-  // well-formed ones as real stickers first, so whatever is still here is
-  // malformed or unusable and must not reach WeChat as text.
-  s = s.replace(new RegExp(STICKER_TOKEN_LOOSE_SOURCE, "gi"), " ");
+  EMBED_TYPE_SLUG_RE.lastIndex = 0;
+  s = s.replace(EMBED_TYPE_SLUG_RE, " ");
+  EMBED_SLUG_FIRST_RE.lastIndex = 0;
+  s = s.replace(EMBED_SLUG_FIRST_RE, " ");
+  EMBED_ALT_RE.lastIndex = 0;
+  s = s.replace(EMBED_ALT_RE, " ");
+  STRIP_TYPE_FRAG_RE.lastIndex = 0;
+  s = s.replace(STRIP_TYPE_FRAG_RE, " ");
+  STICKER_TOKEN_LOOSE_GLOBAL_RE.lastIndex = 0;
+  s = s.replace(STICKER_TOKEN_LOOSE_GLOBAL_RE, " ");
   s = s.replace(/\s{2,}/g, " ").trim();
   return s;
 }
@@ -442,15 +440,30 @@ function expandLongTextParts(
   return out;
 }
 
+function stripFirstMarkdownFence(text: string): string {
+  const open = text.indexOf("```");
+  if (open < 0) return text;
+  let contentStart = open + 3;
+  // Skip optional language tag on the opening line (e.g. ```json)
+  const nl = text.indexOf("\n", contentStart);
+  if (nl >= 0) {
+    const tag = text.slice(contentStart, nl).trim().toLowerCase();
+    if (!tag || tag === "json") contentStart = nl + 1;
+  } else if (text.slice(contentStart).toLowerCase().startsWith("json")) {
+    contentStart += 4;
+  }
+  const close = text.indexOf("```", contentStart);
+  if (close < 0) return text;
+  return text.slice(contentStart, close).trim();
+}
+
 function tryParseJsonParts(
   text: string,
   maxBubbles: number,
   maxStickers: number,
 ): ReplyPart[] | null {
   // strip optional ```json ... ```
-  let body = text;
-  const fence = body.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  if (fence?.[1]) body = fence[1].trim();
+  let body = stripFirstMarkdownFence(text);
 
   // Some models wrap with leading chatter — keep from first { or [
   const objStart = body.indexOf("{");
@@ -567,37 +580,24 @@ function extractEmbeddedStickersFromText(
   const raw = text ?? "";
   if (!raw.trim()) return [];
 
-  // Flexible quotes: " ' “ ”
-  const Q = `["'“”]`;
-  const re =
-    new RegExp(
-      `\\{\\s*${Q}type${Q}\\s*:\\s*${Q}(?:sticker|emoji|image|emoticon)${Q}\\s*,\\s*${Q}slug${Q}\\s*:\\s*${Q}([a-zA-Z0-9_-]+)${Q}\\s*\\}`,
-      "gi",
-    );
-  const reAlt = new RegExp(
-    `\\{\\s*${Q}sticker${Q}\\s*:\\s*${Q}([a-zA-Z0-9_-]+)${Q}\\s*\\}`,
-    "gi",
-  );
-  const reSlugFirst = new RegExp(
-    `\\{\\s*${Q}slug${Q}\\s*:\\s*${Q}([a-zA-Z0-9_-]+)${Q}\\s*,\\s*${Q}type${Q}\\s*:\\s*${Q}(?:sticker|emoji|image|emoticon)${Q}\\s*\\}`,
-    "gi",
-  );
-  // Loose: type/sticker anywhere then slug nearby inside braces
-  const reLoose =
-    /\{\s*[^}]{0,40}type[^}]{0,20}sticker[^}]{0,40}slug[^}]{0,10}["'“”]?([a-zA-Z0-9_-]{2,64})["'“”]?[^}]*\}/gi;
-  // Bracket token the history renderer emits — see STICKER_TOKEN_SOURCE
-  const reToken = new RegExp(STICKER_TOKEN_SOURCE, "gi");
-
   type Hit = { start: number; end: number; slug: string };
   const hits: Hit[] = [];
-  for (const pattern of [re, reAlt, reSlugFirst, reLoose, reToken]) {
+  for (const pattern of [
+    EMBED_TYPE_SLUG_RE,
+    EMBED_ALT_RE,
+    EMBED_SLUG_FIRST_RE,
+    EMBED_LOOSE_RE,
+    STICKER_TOKEN_GLOBAL_RE,
+  ]) {
     pattern.lastIndex = 0;
     let m: RegExpExecArray | null;
     while ((m = pattern.exec(raw)) !== null) {
+      const slug = m[1]!.toLowerCase();
+      if (!isValidStickerSlugFormat(slug)) continue;
       hits.push({
         start: m.index,
         end: m.index + m[0].length,
-        slug: m[1]!.toLowerCase(),
+        slug,
       });
     }
   }
@@ -606,11 +606,13 @@ function extractEmbeddedStickersFromText(
     const cleaned = stripAllStickerJson(raw);
     return cleaned ? [{ kind: "text", text: cleaned }] : [];
   }
-  hits.sort((a, b) => a.start - b.start);
+  hits.sort((a, b) => a.start - b.start || b.end - a.end);
   const uniq: Hit[] = [];
+  let lastEnd = -1;
   for (const h of hits) {
-    if (uniq.some((u) => !(h.end <= u.start || h.start >= u.end))) continue;
+    if (h.start < lastEnd) continue;
     uniq.push(h);
+    lastEnd = h.end;
   }
 
   const parts: ReplyPart[] = [];
@@ -643,15 +645,18 @@ function extractStickerSlug(o: Record<string, unknown>): string | null {
     type === "emoticon"
   ) {
     const slug = o.slug ?? o.id ?? o.name;
-    if (typeof slug === "string" && slug.trim()) {
-      return slug.trim().toLowerCase();
+    if (typeof slug === "string") {
+      const norm = slug.trim().toLowerCase();
+      if (isValidStickerSlugFormat(norm)) return norm;
     }
   }
-  if (typeof o.sticker === "string" && o.sticker.trim()) {
-    return o.sticker.trim().toLowerCase();
+  if (typeof o.sticker === "string") {
+    const norm = o.sticker.trim().toLowerCase();
+    if (isValidStickerSlugFormat(norm)) return norm;
   }
-  if (typeof o.emoji === "string" && o.emoji.trim()) {
-    return o.emoji.trim().toLowerCase();
+  if (typeof o.emoji === "string") {
+    const norm = o.emoji.trim().toLowerCase();
+    if (isValidStickerSlugFormat(norm)) return norm;
   }
   return null;
 }

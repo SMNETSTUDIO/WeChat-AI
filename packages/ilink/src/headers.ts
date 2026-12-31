@@ -6,12 +6,17 @@ export function randomWechatUinHeader(): string {
   return Buffer.from(String(n), "utf8").toString("base64");
 }
 
-export function buildILinkHeaders(botToken?: string): Record<string, string> {
+export function buildILinkHeaders(
+  botToken?: string,
+  includeContentType = true,
+): Record<string, string> {
   const headers: Record<string, string> = {
-    "Content-Type": "application/json",
     AuthorizationType: "ilink_bot_token",
     "X-WECHAT-UIN": randomWechatUinHeader(),
   };
+  if (includeContentType) {
+    headers["Content-Type"] = "application/json";
+  }
   if (botToken) {
     headers.Authorization = `Bearer ${botToken}`;
   }

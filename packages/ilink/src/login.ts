@@ -1,4 +1,5 @@
 import { ILinkClient, ILinkError } from "./client.js";
+import { isAllowedMediaUrl } from "./media.js";
 import type { QrcodeResponse, QrcodeStatusResponse } from "./types.js";
 
 export interface LoginResult {
@@ -22,13 +23,18 @@ export interface LoginOptions {
   signal?: AbortSignal;
 }
 
-/** Normalize scan link for user / web UI. */
+/** Normalize scan link for user / web UI (strictly https/http parsed URL). */
 export function resolveQrOpenUrl(qr: QrcodeResponse): string | undefined {
-  if (qr.qrcode_img_content?.startsWith("http")) {
-    return qr.qrcode_img_content;
-  }
-  if (qr.qrcode_url?.startsWith("http")) {
-    return qr.qrcode_url;
+  for (const candidate of [qr.qrcode_img_content, qr.qrcode_url]) {
+    if (!candidate) continue;
+    try {
+      const u = new URL(candidate);
+      if (u.protocol === "https:" || u.protocol === "http:") {
+        if (!u.username && !u.password) return u.toString();
+      }
+    } catch {
+      /* ignore malformed */
+    }
   }
   if (qr.qrcode) {
     return `https://liteapp.weixin.qq.com/q/7GiQu1?qrcode=${encodeURIComponent(qr.qrcode)}&bot_type=3`;
@@ -61,7 +67,7 @@ export async function loginWithQrcode(
   opts.onQrcode?.({
     qrcode: qr.qrcode,
     qrcodeImgContent: qr.qrcode_img_content,
-    qrcodeUrl: resolveQrOpenUrl(qr) ?? qr.qrcode_url,
+    qrcodeUrl: resolveQrOpenUrl(qr),
   });
 
   while (true) {
@@ -74,8 +80,11 @@ export async function loginWithQrcode(
 
     let status: QrcodeStatusResponse;
     try {
-      status = await client.getQrcodeStatus(qr.qrcode);
+      status = await client.getQrcodeStatus(qr.qrcode, opts.signal);
     } catch (err) {
+      if (opts.signal?.aborted) {
+        throw new ILinkError("login aborted");
+      }
       // Long-poll timeout / transient network — keep waiting
       if (err instanceof ILinkError && (err.body as { aborted?: boolean })?.aborted) {
         opts.onStatus?.("waiting", { status: "waiting" });
@@ -90,7 +99,10 @@ export async function loginWithQrcode(
     }
 
     const st = (status.status ?? "").toLowerCase();
-    opts.onStatus?.(st || "unknown", status);
+    const redactedStatus: QrcodeStatusResponse = status.bot_token
+      ? { ...status, bot_token: "[redacted]" }
+      : status;
+    opts.onStatus?.(st || "unknown", redactedStatus);
 
     if (
       st === "confirmed" ||
@@ -103,23 +115,39 @@ export async function loginWithQrcode(
           "QR confirmed but bot_token missing",
           status.ret,
           undefined,
-          status,
+          redactedStatus,
         );
       }
+      let safeBaseUrl: string | undefined;
       if (status.baseurl) {
-        client.setBaseUrl(status.baseurl);
+        if (isAllowedMediaUrl(status.baseurl, { cdnBaseUrl: status.baseurl }) &&
+            /^https:\/\//i.test(status.baseurl) &&
+            status.baseurl.toLowerCase().includes(".weixin.qq.com")) {
+          safeBaseUrl = status.baseurl;
+          client.setBaseUrl(status.baseurl);
+        } else {
+          try {
+            const h = new URL(status.baseurl).hostname.toLowerCase();
+            if (h.endsWith(".weixin.qq.com") && status.baseurl.startsWith("https://")) {
+              safeBaseUrl = status.baseurl;
+              client.setBaseUrl(status.baseurl);
+            }
+          } catch {
+            /* ignore untrusted baseurl */
+          }
+        }
       }
       client.setBotToken(status.bot_token);
       return {
         botToken: status.bot_token,
-        baseUrl: status.baseurl,
+        baseUrl: safeBaseUrl,
         accountId: status.account_id ?? status.ilink_bot_id,
-        raw: status,
+        raw: redactedStatus,
       };
     }
 
     if (st === "expired" || st === "cancel" || st === "cancelled") {
-      throw new ILinkError(`QR login ${st}`, status.ret, undefined, status);
+      throw new ILinkError(`QR login ${st}`, status.ret, undefined, redactedStatus);
     }
 
     // wait_scan / scanned / etc. — brief pause before next long-poll

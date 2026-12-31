@@ -204,14 +204,23 @@ describe("isAllowedMediaUrl", () => {
     );
   });
 
-  it("allows other WeChat / QQ CDN subdomains", () => {
+  it("allows other WeChat CDN subdomains over HTTPS", () => {
     for (const u of [
       "https://mmbiz.qpic.weixin.qq.com/a.jpg",
-      "https://wx.qq.com/x",
+      "https://mmbiz.qpic.cn/mmbiz_png/x",
+      "https://res.wx.gtimg.cn/a.png",
       "https://other.cdn.weixin.qq.com/y",
     ]) {
       assert.equal(isAllowedMediaUrl(u, { cdnBaseUrl: CDN }), true, u);
     }
+    assert.equal(
+      isAllowedMediaUrl("https://wx.qq.com/x", { cdnBaseUrl: CDN }),
+      false,
+    );
+    assert.equal(
+      isAllowedMediaUrl("http://other.cdn.weixin.qq.com/y", { cdnBaseUrl: CDN }),
+      false,
+    );
   });
 
   it("rejects an arbitrary external host", () => {

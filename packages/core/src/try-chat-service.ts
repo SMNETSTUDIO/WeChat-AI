@@ -11,12 +11,13 @@ import {
   getTryChatDayCount,
   getTryChatSession,
   incrTryChatDayCount,
+  incrTryChatSessionMsgCount,
   listTryChatMessages,
   recordTokenUsage,
   saveTryChatSession,
   userCanUsePersona,
 } from "@wechat-ai/db";
-import type { LlmClient } from "@wechat-ai/llm";
+import { scrubSecrets, type LlmClient } from "@wechat-ai/llm";
 import { buildChatMessages } from "./prompt.js";
 import { ChatflowEngine } from "./chatflow/engine.js";
 import {
@@ -245,15 +246,17 @@ export class TryChatService {
       );
     }
 
-    const usedToday = await getTryChatDayCount(this.db, input.userId);
+    const [usedToday, persona, prior] = await Promise.all([
+      getTryChatDayCount(this.db, input.userId),
+      getPersona(this.db, session.personaId),
+      listTryChatMessages(this.db, input.sessionId, this.opts.maxHistory),
+    ]);
     if (usedToday >= this.opts.maxUserMsgsPerDay) {
       throw new TryChatError(
         "quota_day",
         `今日试聊次数已用完（${this.opts.maxUserMsgsPerDay} 条）`,
       );
     }
-
-    const persona = await getPersona(this.db, session.personaId);
     if (!persona || !persona.enabled) {
       throw new TryChatError("not_found", "人设不存在或已下架");
     }
@@ -278,20 +281,27 @@ export class TryChatService {
       throw new TryChatError("no_prompt", "人设尚未发布可用提示词");
     }
 
-    // Reserve daily quota before LLM call
-    const dayCount = await incrTryChatDayCount(this.db, input.userId);
+    // Reserve daily and per-session quotas atomically before calling the LLM
+    const [dayCount, sessionCount] = await Promise.all([
+      incrTryChatDayCount(this.db, input.userId),
+      incrTryChatSessionMsgCount(
+        this.db,
+        input.sessionId,
+        this.opts.sessionTtlSec,
+      ),
+    ]);
     if (dayCount > this.opts.maxUserMsgsPerDay) {
       throw new TryChatError(
         "quota_day",
         `今日试聊次数已用完（${this.opts.maxUserMsgsPerDay} 条）`,
       );
     }
-
-    const prior = await listTryChatMessages(
-      this.db,
-      input.sessionId,
-      this.opts.maxHistory,
-    );
+    if (sessionCount > this.opts.maxUserMsgsPerSession) {
+      throw new TryChatError(
+        "quota_session",
+        `本会话已达上限（${this.opts.maxUserMsgsPerSession} 条），请新开试聊`,
+      );
+    }
     const history: MessageRow[] = prior.map((m, i) => ({
       id: `try_${i}`,
       bot_account_id: "try-chat",
@@ -331,8 +341,10 @@ export class TryChatService {
           completionTokens: cf.completionTokens,
         };
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        throw new TryChatError("llm", `Chatflow 执行失败：${msg}`);
+        const msg = scrubSecrets(
+          err instanceof Error ? err.message : String(err),
+        ).slice(0, 160);
+        throw new TryChatError("llm", `Chatflow 执行失败：${msg || "内部错误"}`);
       }
     } else {
       const messages = buildChatMessages({
@@ -353,8 +365,10 @@ export class TryChatService {
           timeZone: this.opts.timeToolTimeZone || "Asia/Shanghai",
         });
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        throw new TryChatError("llm", `模型调用失败：${msg}`);
+        const msg = scrubSecrets(
+          err instanceof Error ? err.message : String(err),
+        ).slice(0, 160);
+        throw new TryChatError("llm", `模型调用失败：${msg || "上游服务暂不可用"}`);
       }
     }
 
@@ -380,7 +394,13 @@ export class TryChatService {
                 ? ({ kind: "text" as const, text: `[表情:${p.slug}]` })
                 : p,
             )
-          : [{ kind: "text" as const, text: usage.text.trim() || "……" }];
+          : [
+              {
+                kind: "text" as const,
+                text:
+                  (filtered.fromFilterJson ? "" : usage.text.trim()) || "……",
+              },
+            ];
       displayText =
         filtered.displayText ||
         parts
@@ -417,48 +437,38 @@ export class TryChatService {
           .join("\n");
     }
 
-    await appendTryChatMessages(
-      this.db,
-      input.sessionId,
-      [
-        { role: "user", content: text },
-        { role: "assistant", content: displayText },
-      ],
-      {
-        maxHistory: this.opts.maxHistory,
-        ttlSec: this.opts.sessionTtlSec,
-      },
-    );
+    const totalPrompt = usage.promptTokens + filterPromptTokens;
+    const totalCompletion = usage.completionTokens + filterCompletionTokens;
+    session.msgCount = Math.max(Number(session.msgCount || 0), sessionCount);
 
-    session.msgCount = Number(session.msgCount || 0) + 1;
-    await saveTryChatSession(
-      this.db,
-      input.sessionId,
-      session,
-      this.opts.sessionTtlSec,
-    );
-
-    await recordTokenUsage(this.db, {
-      userId: input.userId,
-      botId: "try-chat",
-      botName: "网页试聊",
-      username: input.username,
-      promptTokens: usage.promptTokens,
-      completionTokens: usage.completionTokens,
-    });
-    if (filterPromptTokens > 0 || filterCompletionTokens > 0) {
-      await recordTokenUsage(this.db, {
+    await Promise.all([
+      appendTryChatMessages(
+        this.db,
+        input.sessionId,
+        [
+          { role: "user", content: text },
+          { role: "assistant", content: displayText },
+        ],
+        {
+          maxHistory: this.opts.maxHistory,
+          ttlSec: this.opts.sessionTtlSec,
+        },
+      ),
+      saveTryChatSession(
+        this.db,
+        input.sessionId,
+        session,
+        this.opts.sessionTtlSec,
+      ),
+      recordTokenUsage(this.db, {
         userId: input.userId,
         botId: "try-chat",
         botName: "网页试聊",
         username: input.username,
-        promptTokens: filterPromptTokens,
-        completionTokens: filterCompletionTokens,
-      });
-    }
-
-    const totalPrompt = usage.promptTokens + filterPromptTokens;
-    const totalCompletion = usage.completionTokens + filterCompletionTokens;
+        promptTokens: totalPrompt,
+        completionTokens: totalCompletion,
+      }),
+    ]);
 
     return {
       parts,

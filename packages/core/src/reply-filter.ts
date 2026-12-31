@@ -181,7 +181,7 @@ function parseToResult(
   let parts =
     parsed.parts.length > 0
       ? parsed.parts
-      : raw.trim()
+      : !parsed.fromJson && raw.trim()
         ? [{ kind: "text" as const, text: raw.trim() }]
         : [];
 
@@ -195,7 +195,7 @@ function parseToResult(
     parts = dropDisallowedStickers(parts, opts.allowed);
   }
 
-  if (!parts.length && raw.trim()) {
+  if (!parts.length && !parsed.fromJson && raw.trim()) {
     const fallback = parseMultiBubbleReply(raw, {
       maxBubbles: opts.maxBubbles,
       maxChunkChars: opts.maxChunkChars,
@@ -205,7 +205,9 @@ function parseToResult(
     });
     parts = fallback.parts.length
       ? fallback.parts
-      : [{ kind: "text", text: raw.trim() }];
+      : !fallback.fromJson
+        ? [{ kind: "text", text: raw.trim() }]
+        : [];
   }
 
   const bubbles = parts.map((p) =>

@@ -5,6 +5,7 @@ export {
   formatCurrentTime,
   flattenChatContent,
   probeToolsHealth,
+  scrubSecrets,
   type ChatContentPart,
   type ChatImagePart,
   type ChatMessage,

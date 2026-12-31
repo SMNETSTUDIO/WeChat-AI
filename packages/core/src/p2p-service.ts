@@ -7,6 +7,7 @@ import {
   createConnectRequest,
   deleteConnectRequest,
   deleteP2PSession,
+  ensurePeer,
   getBindByPeer,
   getBindByUser,
   getInboundRequest,
@@ -160,6 +161,11 @@ export class P2PService {
     req: P2PInboundRequest,
     code: string,
   ): Promise<P2PHandleResult> {
+    const peer = await ensurePeer(this.db, req.botId, req.peerId);
+    if (!peer.approved) {
+      return localOnly("当前微信尚未开通对话权限，请先在后台批准后再绑定。");
+    }
+
     const rec = await consumeBindCode(this.db, code);
     if (!rec) {
       return localOnly("绑定码无效或已过期。请到用户中心重新生成绑定码后再试。");
@@ -204,13 +210,11 @@ export class P2PService {
         "当前微信尚未绑定。请到用户中心生成绑定码，然后发送 /绑定 验证码。",
       );
     }
-    const session = await getP2PSessionForPeer(
-      this.db,
-      req.botId,
-      req.peerId,
-    );
-    const out = await getOutboundRequest(this.db, req.botId, req.peerId);
-    const inn = await getInboundRequest(this.db, req.botId, req.peerId);
+    const [session, out, inn] = await Promise.all([
+      getP2PSessionForPeer(this.db, req.botId, req.peerId),
+      getOutboundRequest(this.db, req.botId, req.peerId),
+      getInboundRequest(this.db, req.botId, req.peerId),
+    ]);
     let state = "空闲";
     if (session) {
       const other = otherParty(session, req.botId, req.peerId);
@@ -293,6 +297,11 @@ export class P2PService {
     req: P2PInboundRequest,
     rawUsername: string,
   ): Promise<P2PHandleResult> {
+    const peer = await ensurePeer(this.db, req.botId, req.peerId);
+    if (!peer.approved) {
+      return localOnly("当前微信尚未开通对话权限，请先在后台批准后再使用 @。");
+    }
+
     const selfBind = await getBindByPeer(this.db, req.botId, req.peerId);
     if (!selfBind) {
       return localOnly(
@@ -300,58 +309,45 @@ export class P2PService {
       );
     }
 
-    // Busy checks
-    const existingSess = await getP2PSessionForPeer(
-      this.db,
-      req.botId,
-      req.peerId,
-    );
+    // Busy checks (parallelized)
+    const [existingSess, existingOut, existingIn] = await Promise.all([
+      getP2PSessionForPeer(this.db, req.botId, req.peerId),
+      getOutboundRequest(this.db, req.botId, req.peerId),
+      getInboundRequest(this.db, req.botId, req.peerId),
+    ]);
     if (existingSess) {
       const other = otherParty(existingSess, req.botId, req.peerId);
       return localOnly(
         `你正在与 @${other?.username ?? "对方"} 对话中。请先发送 /断开 再发起新请求。`,
       );
     }
-    const existingOut = await getOutboundRequest(
-      this.db,
-      req.botId,
-      req.peerId,
-    );
     if (existingOut) {
       return localOnly(
         `已有等待中的请求（@${existingOut.to.username}）。发送 /取消请求 可取消。`,
       );
     }
-    const existingIn = await getInboundRequest(
-      this.db,
-      req.botId,
-      req.peerId,
-    );
     if (existingIn) {
       return localOnly(
         `你有来自 @${existingIn.from.username} 的待处理请求。请先 /同意 或 /拒绝。`,
       );
     }
 
+    const targetUnavailable =
+      "暂时无法向该用户发起对话，请确认对方已登录、绑定并允许联系。";
     const targetUser = await getUserByUsername(this.db, rawUsername);
     if (!targetUser) {
-      return localOnly(`找不到用户 @${rawUsername}。请确认对方已用 LINUX DO 登录过本平台。`);
+      return localOnly(targetUnavailable);
     }
     if (targetUser.id === selfBind.userId) {
       return localOnly("不能与自己建立对话。");
     }
 
-    if (await isBlockedEitherWay(this.db, selfBind.userId, targetUser.id)) {
-      return localOnly(
-        `无法与 @${targetUser.username} 建立对话（黑名单限制）。可在用户中心查看/管理黑名单。`,
-      );
-    }
-
-    const targetBind = await getBindByUser(this.db, targetUser.id);
-    if (!targetBind) {
-      return localOnly(
-        `@${targetUser.username} 尚未绑定微信，暂时无法联系。请对方先在用户中心完成绑定。`,
-      );
+    const [blocked, targetBind] = await Promise.all([
+      isBlockedEitherWay(this.db, selfBind.userId, targetUser.id),
+      getBindByUser(this.db, targetUser.id),
+    ]);
+    if (blocked || !targetBind) {
+      return localOnly(targetUnavailable);
     }
 
     const reachable = await isPeerReachable(
@@ -360,9 +356,7 @@ export class P2PService {
       targetBind.peerId,
     );
     if (!reachable) {
-      return localOnly(
-        `@${targetUser.username} 当前不可达（对方需先与机器人聊过至少一次）。`,
-      );
+      return localOnly(targetUnavailable);
     }
 
     // Daily rate
@@ -433,14 +427,16 @@ export class P2PService {
   ): Promise<P2PHandleResult> {
     const inbound = await getInboundRequest(this.db, req.botId, req.peerId);
     if (inbound) {
-      const selfBind = await getBindByPeer(this.db, req.botId, req.peerId);
+      const [selfBind, fromBind] = await Promise.all([
+        getBindByPeer(this.db, req.botId, req.peerId),
+        getBindByPeer(this.db, inbound.from.botId, inbound.from.peerId),
+      ]);
+      const selfUserId = selfBind?.userId || inbound.to.userId;
+      const fromUserId = inbound.from.userId || fromBind?.userId;
       if (
-        selfBind &&
-        (await isBlockedEitherWay(
-          this.db,
-          selfBind.userId,
-          inbound.from.userId,
-        ))
+        selfUserId &&
+        fromUserId &&
+        (await isBlockedEitherWay(this.db, selfUserId, fromUserId))
       ) {
         await deleteConnectRequest(this.db, inbound);
         return localOnly(

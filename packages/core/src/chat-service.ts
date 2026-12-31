@@ -46,6 +46,34 @@ import {
   selectMemoriesForPrompt,
 } from "./memory-retrieve.js";
 import { ChatflowEngine } from "./chatflow/engine.js";
+import { ChatflowError } from "./chatflow/types.js";
+
+const MAX_INBOUND_TEXT_CHARS = 4000;
+const MAX_HISTORY_CHARS = 24_000;
+const CAPTION_CONCURRENCY = 2;
+const PUNCT_ONLY_RE = /^[\p{P}\p{S}\p{Z}\s]*$/u;
+
+function trimHistoryByChars<T extends { content: string }>(
+  history: T[],
+  maxChars: number,
+): T[] {
+  let total = 0;
+  let start = history.length;
+  for (let i = history.length - 1; i >= 0; i--) {
+    const len = history[i]!.content.length;
+    if (total + len > maxChars && start < history.length) break;
+    total += len;
+    start = i;
+  }
+  return start === 0 ? history : history.slice(start);
+}
+
+function shouldExtractMemory(userText: string): boolean {
+  const t = userText.trim();
+  if (t.length < 6) return false;
+  if (PUNCT_ONLY_RE.test(t)) return false;
+  return true;
+}
 
 export interface ChatServiceOptions {
   shortHistoryLimit: number;
@@ -380,7 +408,7 @@ export class ChatService {
       const parts =
         filtered.parts.length > 0
           ? filtered.parts
-          : raw
+          : !filtered.fromFilterJson && raw
             ? [{ kind: "text" as const, text: raw }]
             : [];
       const bubbles =
@@ -390,7 +418,9 @@ export class ChatService {
               p.kind === "text" ? p.text : `[表情:${p.slug}]`,
             );
       const displayText =
-        filtered.displayText || bubbles.join("\n") || raw;
+        filtered.displayText ||
+        bubbles.join("\n") ||
+        (!filtered.fromFilterJson ? raw : "");
       return {
         parts,
         bubbles,
@@ -423,7 +453,7 @@ export class ChatService {
         ? parts.map((p) =>
             p.kind === "text" ? p.text : `[表情:${p.slug}]`,
           )
-        : raw
+        : !parsed.fromJson && raw
           ? [raw]
           : [];
     const displayText =
@@ -478,37 +508,48 @@ export class ChatService {
 
     let promptTokens = 0;
     let completionTokens = 0;
-    const out = await Promise.all(
-      params.attachments.map(async (a) => {
-        if (!a.dataUri) return a;
-        try {
-          const res = await vision.chatWithUsage(
-            buildImageCaptionMessages({
-              dataUri: a.dataUri,
-              userText: params.userText,
-            }),
-            {
-              model,
-              tools: [],
-              maxToolRounds: 0,
-              maxTokens: this.opts.visionCaptionMaxTokens,
-            },
-          );
-          promptTokens += res.promptTokens;
-          completionTokens += res.completionTokens;
-          const caption = res.text.trim();
-          return {
-            ...a,
-            dataUri: undefined,
-            caption: caption || undefined,
-          } satisfies PromptAttachment;
-        } catch (err) {
-          console.error(
-            `[vision] caption failed bot=${params.botAccountId}: ${
-              err instanceof Error ? err.message : String(err)
-            }`,
-          );
-          return { ...a, dataUri: undefined };
+    const out: PromptAttachment[] = new Array(params.attachments.length);
+    let nextIdx = 0;
+    const workerCount = Math.min(CAPTION_CONCURRENCY, params.attachments.length);
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (true) {
+          const i = nextIdx++;
+          if (i >= params.attachments.length) break;
+          const a = params.attachments[i]!;
+          if (!a.dataUri) {
+            out[i] = a;
+            continue;
+          }
+          try {
+            const res = await vision.chatWithUsage(
+              buildImageCaptionMessages({
+                dataUri: a.dataUri,
+                userText: params.userText,
+              }),
+              {
+                model,
+                tools: [],
+                maxToolRounds: 0,
+                maxTokens: this.opts.visionCaptionMaxTokens,
+              },
+            );
+            promptTokens += res.promptTokens;
+            completionTokens += res.completionTokens;
+            const caption = res.text.trim();
+            out[i] = {
+              ...a,
+              dataUri: undefined,
+              caption: caption || undefined,
+            } satisfies PromptAttachment;
+          } catch (err) {
+            console.error(
+              `[vision] caption failed bot=${params.botAccountId}: ${
+                err instanceof Error ? err.message : String(err)
+              }`,
+            );
+            out[i] = { ...a, dataUri: undefined };
+          }
         }
       }),
     );
@@ -527,7 +568,11 @@ export class ChatService {
   }
 
   async handleInbound(req: InboundChatRequest): Promise<InboundChatResult> {
-    const peer = await ensurePeer(this.db, req.botAccountId, req.peerId);
+    const userText = (req.text ?? "").slice(0, MAX_INBOUND_TEXT_CHARS);
+    const [peer, bot] = await Promise.all([
+      ensurePeer(this.db, req.botAccountId, req.peerId),
+      getBotAccount(this.db, req.botAccountId),
+    ]);
     // NOTE: no upsertContextToken here — BotWorkerManager.handleJob already
     // wrote the identical key/value, and it does so *before* the rate-limit
     // early-return and the P2P intercept. Writing it again here would be a
@@ -539,7 +584,7 @@ export class ChatService {
       return { kind: "reject", text: this.opts.unapprovedReply };
     }
 
-    if (/^\s*\/角色/.test(req.text)) {
+    if (/^\s*\/角色/.test(userText)) {
       return {
         kind: "reply",
         text: "角色切换仅支持机器人主人在后台分配，暂不支持用户自助 /角色 命令。",
@@ -550,15 +595,15 @@ export class ChatService {
       this.db,
       req.botAccountId,
       req.peerId,
+      bot?.owner_user_id,
     );
     if (!persona) {
       return { kind: "reject", text: this.opts.noPersonaReply };
     }
 
     // Parallelize independent Redis reads (critical on remote Redis / Upstash)
-    const [systemPrompt, bot, history, memories] = await Promise.all([
+    const [systemPrompt, rawHistory, memories, owner] = await Promise.all([
       getPublishedPrompt(this.db, persona.id),
-      getBotAccount(this.db, req.botAccountId),
       listRecentMessages(
         this.db,
         req.botAccountId,
@@ -567,15 +612,16 @@ export class ChatService {
         persona.id,
       ),
       listMemories(this.db, req.botAccountId, req.peerId, persona.id),
+      bot?.owner_user_id
+        ? getUser(this.db, bot.owner_user_id)
+        : Promise.resolve(undefined),
     ]);
     if (!systemPrompt) {
       return { kind: "reject", text: this.opts.noPersonaReply };
     }
 
+    const history = trimHistoryByChars(rawHistory, MAX_HISTORY_CHARS);
     const botName = bot?.display_name?.trim() || "助手";
-    const owner = bot?.owner_user_id
-      ? await getUser(this.db, bot.owner_user_id)
-      : undefined;
 
     // Caption mode turns the image into text here, before anything else reads
     // the attachments — so history, memory retrieval and the roleplay prompt all
@@ -587,7 +633,7 @@ export class ChatService {
     ) {
       attachments = await this.captionAttachments({
         attachments,
-        userText: req.text,
+        userText,
         botAccountId: req.botAccountId,
         ownerUserId: bot?.owner_user_id,
         ownerUsername: owner?.username,
@@ -596,7 +642,7 @@ export class ChatService {
     }
     // The media bytes are never persisted, so this described text is the only
     // trace a later turn can see.
-    const historyText = describeAttachments(req.text, attachments);
+    const historyText = describeAttachments(userText, attachments);
 
     const [userMsg, , stickers] = await Promise.all([
       insertMessage(this.db, {
@@ -656,26 +702,43 @@ export class ChatService {
           };
         }
       }
-      const cf = await this.chatflow.run(graph, {
-        // The graph engine has no multimodal node, so a chatflow persona sees
-        // the `[图片]` placeholder rather than the image itself.
-        userText: historyText,
-        botName,
-        systemPrompt,
-        history: history.map((m) => ({ role: m.role, content: m.content })),
-        memories: selectedMemories.map((m) => m.content),
-        webSearchEnabled: Boolean(persona.web_search_enabled),
-        upstream,
-      });
-      rawLlmText = cf.text;
-      promptTokens = cf.promptTokens;
-      completionTokens = cf.completionTokens;
+      try {
+        const cf = await this.chatflow.run(graph, {
+          // The graph engine has no multimodal node, so a chatflow persona sees
+          // the `[图片]` placeholder rather than the image itself.
+          userText: historyText,
+          botName,
+          systemPrompt,
+          history: history.map((m) => ({ role: m.role, content: m.content })),
+          memories: selectedMemories.map((m) => m.content),
+          webSearchEnabled: Boolean(persona.web_search_enabled),
+          upstream,
+        });
+        rawLlmText = cf.text;
+        promptTokens = cf.promptTokens;
+        completionTokens = cf.completionTokens;
+      } catch (err) {
+        if (
+          err instanceof ChatflowError &&
+          (err.promptTokens > 0 || err.completionTokens > 0)
+        ) {
+          await recordTokenUsage(this.db, {
+            userId: bot?.owner_user_id,
+            botId: req.botAccountId,
+            promptTokens: err.promptTokens,
+            completionTokens: err.completionTokens,
+            username: owner?.username,
+            botName: bot?.display_name,
+          }).catch(() => {});
+        }
+        throw err;
+      }
     } else {
       const messages = buildChatMessages({
         systemPrompt,
         memories: selectedMemories,
         history,
-        userText: req.text,
+        userText,
         botName,
         multiBubbleJson: this.primaryMultiBubbleJson(),
         stickers,
@@ -740,7 +803,8 @@ export class ChatService {
 
     if (
       userMsgCount > 0 &&
-      userMsgCount % this.opts.memoryExtractEveryN === 0
+      userMsgCount % this.opts.memoryExtractEveryN === 0 &&
+      shouldExtractMemory(userText)
     ) {
       void this.extractMemory(req.botAccountId, req.peerId, persona.id).catch(
         (err) => {
@@ -766,7 +830,10 @@ export class ChatService {
    * Does not insert a user message. May return kind=skip if the model declines.
    */
   async handleProactive(req: ProactiveChatRequest): Promise<InboundChatResult> {
-    const peer = await ensurePeer(this.db, req.botAccountId, req.peerId);
+    const [peer, bot] = await Promise.all([
+      ensurePeer(this.db, req.botAccountId, req.peerId),
+      getBotAccount(this.db, req.botAccountId),
+    ]);
     if (!peer.approved && !this.opts.allowUnapproved) {
       return { kind: "reject", text: this.opts.unapprovedReply };
     }
@@ -778,6 +845,7 @@ export class ChatService {
       this.db,
       req.botAccountId,
       req.peerId,
+      bot?.owner_user_id,
     );
     if (!persona) {
       return { kind: "reject", text: this.opts.noPersonaReply };
@@ -787,9 +855,8 @@ export class ChatService {
       return { kind: "skip", skipReason: "chatflow_no_proactive" };
     }
 
-    const [systemPrompt, bot, history, memories] = await Promise.all([
+    const [systemPrompt, rawHistory, memories] = await Promise.all([
       getPublishedPrompt(this.db, persona.id),
-      getBotAccount(this.db, req.botAccountId),
       listRecentMessages(
         this.db,
         req.botAccountId,
@@ -803,6 +870,7 @@ export class ChatService {
       return { kind: "reject", text: this.opts.noPersonaReply };
     }
 
+    const history = trimHistoryByChars(rawHistory, MAX_HISTORY_CHARS);
     const botName = bot?.display_name?.trim() || "助手";
     const stickers =
       this.opts.stickersEnabled === false || !bot?.owner_user_id
@@ -911,19 +979,10 @@ export class ChatService {
     peerId: string,
     personaId: string,
   ): Promise<void> {
-    const history = await listRecentMessages(
-      this.db,
-      botAccountId,
-      peerId,
-      30,
-      personaId,
-    );
-    const existing = await listMemories(
-      this.db,
-      botAccountId,
-      peerId,
-      personaId,
-    );
+    const [history, existing] = await Promise.all([
+      listRecentMessages(this.db, botAccountId, peerId, 30, personaId),
+      listMemories(this.db, botAccountId, peerId, personaId),
+    ]);
     const msgs = buildMemoryExtractMessages({ history, existing });
     const raw = await this.llm.chatWithUsage(msgs);
     const parsed = parseFactsJson(raw.text);

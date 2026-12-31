@@ -62,6 +62,9 @@ export interface ChatflowRunResult {
 }
 
 export class ChatflowError extends Error {
+  public readonly promptTokens: number;
+  public readonly completionTokens: number;
+
   constructor(
     public code:
       | "invalid_graph"
@@ -72,8 +75,11 @@ export class ChatflowError extends Error {
       | "node"
       | "timeout",
     message: string,
+    usage?: { promptTokens?: number; completionTokens?: number },
   ) {
     super(message);
     this.name = "ChatflowError";
+    this.promptTokens = Math.max(0, Math.floor(usage?.promptTokens ?? 0));
+    this.completionTokens = Math.max(0, Math.floor(usage?.completionTokens ?? 0));
   }
 }

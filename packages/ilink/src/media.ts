@@ -194,39 +194,68 @@ export function extractMediaRefs(msg: WeixinMessage): InboundMediaRef[] {
  * be blind. The chatflow http node and the HF tools gateway already gate
  * outbound URLs this way; this keeps the media path consistent with them.
  */
-const WECHAT_CDN_SUFFIXES = [".weixin.qq.com", ".qq.com"];
+const WECHAT_CDN_SUFFIXES = [".weixin.qq.com", ".qpic.cn", ".gtimg.cn"];
 
 const BLOCKED_HOSTS = new Set([
   "localhost",
   "localhost.localdomain",
   "metadata",
   "metadata.google.internal",
+  "metadata.goog",
+  "instance-data",
 ]);
 
-/** Literal private / loopback / link-local addresses, without a DNS lookup. */
+/** Literal private / loopback / link-local / NAT64 / mapped addresses, without DNS lookup. */
 function isPrivateHostLiteral(hostname: string): boolean {
-  const h = hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  if (BLOCKED_HOSTS.has(h) || h.endsWith(".local")) return true;
-  if (h === "::1" || h === "::" || h.startsWith("fe80:") || h.startsWith("fc")) {
+  const h = hostname
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.+$/, "");
+  if (!h || h.includes("%")) return true;
+  if (BLOCKED_HOSTS.has(h) || h.endsWith(".local") || h.endsWith(".internal")) {
     return true;
+  }
+  if (h.includes(":")) {
+    if (
+      h === "::1" ||
+      h === "::" ||
+      h.startsWith("fe80:") ||
+      h.startsWith("fec0:") ||
+      h.startsWith("fc") ||
+      h.startsWith("fd") ||
+      h.startsWith("ff") ||
+      h.startsWith("64:ff9b:") ||
+      h.startsWith("2002:") ||
+      h.startsWith("2001:db8:") ||
+      h.startsWith("2001:0:") ||
+      h.startsWith("2001:0000:")
+    ) {
+      return true;
+    }
+    const mapped = /^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(h);
+    if (mapped) return isPrivateHostLiteral(mapped[1]!);
+    if (h.startsWith("::ffff:")) return true;
+    return false;
   }
   const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
   if (!v4) return false;
-  const [a, b] = [Number(v4[1]), Number(v4[2])];
-  if (a === 10 || a === 127 || a === 0) return true;
+  const [a, b, c] = [Number(v4[1]), Number(v4[2]), Number(v4[3])];
+  if (a === 10 || a === 127 || a === 0 || a >= 224) return true;
   if (a === 169 && b === 254) return true; // link-local / cloud metadata
   if (a === 172 && b >= 16 && b <= 31) return true;
   if (a === 192 && b === 168) return true;
   if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+  if (a === 198 && (b === 18 || b === 19)) return true; // benchmark
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
   return false;
 }
 
 /**
  * Whether an inbound `full_url` is safe to fetch.
  *
- * Accepts http(s) only, no embedded credentials, and only the configured CDN
- * host, a WeChat/QQ CDN subdomain, or an explicit extra host. Anything else
- * falls back to rebuilding the URL from our own CDN base, which is always safe.
+ * Accepts https only for CDN suffixes (http allowed only when explicitly matched
+ * by configured cdnBaseUrl or extraHosts), no embedded credentials, and blocks
+ * private/loopback/metadata/zone-id literals.
  */
 export function isAllowedMediaUrl(
   rawUrl: string,
@@ -241,20 +270,30 @@ export function isAllowedMediaUrl(
   if (url.protocol !== "https:" && url.protocol !== "http:") return false;
   if (url.username || url.password) return false;
 
-  const host = url.hostname.toLowerCase();
+  const host = url.hostname.toLowerCase().replace(/\.+$/, "");
   if (!host || isPrivateHostLiteral(host)) return false;
 
   let cdnHost = "";
+  let cdnProto = "";
   if (opts.cdnBaseUrl) {
     try {
-      cdnHost = new URL(opts.cdnBaseUrl).hostname.toLowerCase();
+      const cu = new URL(opts.cdnBaseUrl);
+      cdnHost = cu.hostname.toLowerCase().replace(/\.+$/, "");
+      cdnProto = cu.protocol;
     } catch {
       /* ignore a malformed configured base */
     }
   }
-  if (cdnHost && host === cdnHost) return true;
-  if (WECHAT_CDN_SUFFIXES.some((s) => host.endsWith(s))) return true;
-  return (opts.extraHosts ?? []).some((h) => host === h.trim().toLowerCase());
+  if (cdnHost && host === cdnHost && (url.protocol === "https:" || url.protocol === cdnProto)) {
+    return true;
+  }
+  if ((opts.extraHosts ?? []).some((h) => host === h.trim().toLowerCase().replace(/\.+$/, ""))) {
+    return true;
+  }
+  if (url.protocol === "https:" && WECHAT_CDN_SUFFIXES.some((s) => host.endsWith(s))) {
+    return true;
+  }
+  return false;
 }
 
 /** Human-facing label for a media kind (used in fallback replies / history). */

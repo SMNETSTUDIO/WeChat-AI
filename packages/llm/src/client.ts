@@ -121,6 +121,14 @@ export interface ChatCallOptions {
   /** Override default upstream for this call (user custom API via tools) */
   upstream?: LlmUpstream | null;
   /**
+   * Optional AbortSignal to cancel the completion mid-flight.
+   */
+  signal?: AbortSignal;
+  /**
+   * Optional per-call temperature override (clamped to 0..2).
+   */
+  temperature?: number;
+  /**
    * When web_search tool is enabled, called by the client to execute search
    * exclusively via the tools gateway (main site never dials search engines).
    */
@@ -171,13 +179,22 @@ const WEB_SEARCH_TOOL: ChatCompletionTool = {
   },
 };
 
-export function formatCurrentTime(timeZone = "Asia/Shanghai"): string {
-  const tz = timeZone?.trim() || "Asia/Shanghai";
-  const now = new Date();
-  let local = "";
-  let weekday = "";
-  try {
-    local = new Intl.DateTimeFormat("zh-CN", {
+const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
+const MAX_TOOL_CALLS_PER_ROUND = 4;
+const TIME_FMT_CACHE_MAX = 32;
+const timeFmtCache = new Map<
+  string,
+  { local: Intl.DateTimeFormat; weekday: Intl.DateTimeFormat }
+>();
+
+function getTimeFormatters(tz: string): {
+  local: Intl.DateTimeFormat;
+  weekday: Intl.DateTimeFormat;
+} {
+  const hit = timeFmtCache.get(tz);
+  if (hit) return hit;
+  const pair = {
+    local: new Intl.DateTimeFormat("zh-CN", {
       timeZone: tz,
       year: "numeric",
       month: "2-digit",
@@ -186,11 +203,111 @@ export function formatCurrentTime(timeZone = "Asia/Shanghai"): string {
       minute: "2-digit",
       second: "2-digit",
       hour12: false,
-    }).format(now);
-    weekday = new Intl.DateTimeFormat("zh-CN", {
+    }),
+    weekday: new Intl.DateTimeFormat("zh-CN", {
       timeZone: tz,
       weekday: "long",
-    }).format(now);
+    }),
+  };
+  if (timeFmtCache.size >= TIME_FMT_CACHE_MAX) {
+    const oldest = timeFmtCache.keys().next().value;
+    if (oldest) timeFmtCache.delete(oldest);
+  }
+  timeFmtCache.set(tz, pair);
+  return pair;
+}
+
+export function scrubSecrets(text: string): string {
+  return String(text || "")
+    .replace(/Bearer\s+[A-Za-z0-9._~+/-]+=*/gi, "Bearer [redacted]")
+    .replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, "sk-[redacted]");
+}
+
+function clampTimeoutMs(raw: number | undefined, fallback: number): number {
+  const fb = Number.isFinite(fallback) && fallback > 0 ? fallback : 120_000;
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? Math.max(1000, Math.floor(n)) : Math.max(1000, Math.floor(fb));
+}
+
+function clampTokens(raw: unknown): number {
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+}
+
+function clampMaxResults(raw: unknown, fallback = 5): number {
+  const n = Math.floor(Number(raw));
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(1, Math.min(10, n));
+}
+
+function linkAbortSignal(
+  parent: AbortSignal | undefined,
+  timeoutMs: number,
+): { signal: AbortSignal; cleanup: () => void; timedOut: () => boolean } {
+  const ctrl = new AbortController();
+  let isTimeout = false;
+  const timer = setTimeout(() => {
+    isTimeout = true;
+    ctrl.abort();
+  }, timeoutMs);
+  const onAbort = () => ctrl.abort();
+  if (parent) {
+    if (parent.aborted) ctrl.abort();
+    else parent.addEventListener("abort", onAbort, { once: true });
+  }
+  return {
+    signal: ctrl.signal,
+    timedOut: () => isTimeout,
+    cleanup: () => {
+      clearTimeout(timer);
+      parent?.removeEventListener("abort", onAbort);
+    },
+  };
+}
+
+async function readTextBounded(resp: Response, maxBytes = MAX_RESPONSE_BYTES): Promise<string> {
+  const declared = Number(resp.headers.get("content-length") ?? "");
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await resp.body?.cancel().catch(() => {});
+    throw new Error(`Response too large: ${declared} > ${maxBytes} bytes`);
+  }
+  if (!resp.body) {
+    const t = await resp.text();
+    if (Buffer.byteLength(t, "utf8") > maxBytes) {
+      throw new Error(`Response too large: exceeded ${maxBytes} bytes`);
+    }
+    return t;
+  }
+  const reader = resp.body.getReader();
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!value) continue;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => {});
+      throw new Error(`Response too large: exceeded ${maxBytes} bytes`);
+    }
+    chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+function isTransientGatewayStatus(status: number): boolean {
+  return status === 502 || status === 503 || status === 504;
+}
+
+export function formatCurrentTime(timeZone = "Asia/Shanghai"): string {
+  const tz = timeZone?.trim() || "Asia/Shanghai";
+  const now = new Date();
+  let local = "";
+  let weekday = "";
+  try {
+    const fmt = getTimeFormatters(tz);
+    local = fmt.local.format(now);
+    weekday = fmt.weekday.format(now);
   } catch {
     local = now.toISOString();
     weekday = "";
@@ -241,7 +358,8 @@ function toApiMessage(m: ChatMessage): ChatCompletionMessageParam {
 }
 
 export class LlmClient {
-  private client: OpenAI;
+  private client: OpenAI | null;
+  private cfg: LlmConfig;
   private model: string;
   private temperature: number;
   private maxTokens: number;
@@ -251,32 +369,38 @@ export class LlmClient {
   private timeoutMs: number;
 
   constructor(cfg: LlmConfig) {
+    this.cfg = cfg;
     this.model = cfg.model;
-    this.temperature = cfg.temperature ?? 0.8;
-    this.maxTokens = cfg.maxTokens ?? 1024;
+    this.temperature =
+      typeof cfg.temperature === "number" && Number.isFinite(cfg.temperature)
+        ? Math.max(0, Math.min(2, cfg.temperature))
+        : 0.8;
+    this.maxTokens =
+      typeof cfg.maxTokens === "number" && Number.isFinite(cfg.maxTokens) && cfg.maxTokens > 0
+        ? Math.floor(cfg.maxTokens)
+        : 1024;
     this.toolsBaseUrl = cfg.toolsBaseUrl
       ? normalizeBaseUrl(cfg.toolsBaseUrl)
       : null;
     this.toolsApiKey = (cfg.toolsApiKey ?? "").trim();
     this.defaultUpstream = cfg.defaultUpstream ?? null;
-    this.timeoutMs = Math.max(1000, cfg.timeoutMs ?? DEFAULT_LLM_TIMEOUT_MS);
+    this.timeoutMs = clampTimeoutMs(cfg.timeoutMs, DEFAULT_LLM_TIMEOUT_MS);
 
-    // Platform mode: SDK baseURL = real provider (admin LLM).
-    // User custom path ignores this client and uses createViaToolsGateway + upstream.
-    this.client = new OpenAI({
-      apiKey: cfg.apiKey,
-      baseURL: normalizeBaseUrl(cfg.baseURL),
-      // Bounded per attempt; one retry only. A hung upstream must not pin a
-      // reply-consumer slot for half an hour.
+    // Skip unused OpenAI SDK instance when routed exclusively through defaultUpstream.
+    this.client = this.defaultUpstream ? null : this.buildOpenAiClient();
+  }
+
+  private buildOpenAiClient(): OpenAI {
+    return new OpenAI({
+      apiKey: this.cfg.apiKey,
+      baseURL: normalizeBaseUrl(this.cfg.baseURL),
       timeout: this.timeoutMs,
       maxRetries: 1,
       defaultHeaders: {
         "User-Agent": "WeChat-AI/1.0",
       },
-      // The SDK types this against its bundled node-fetch; a native fetch
-      // satisfies everything it actually uses (ok / headers / json / body).
-      ...(cfg.fetchImpl
-        ? { fetch: cfg.fetchImpl as unknown as ClientOptions["fetch"] }
+      ...(this.cfg.fetchImpl
+        ? { fetch: this.cfg.fetchImpl as unknown as ClientOptions["fetch"] }
         : {}),
     });
   }
@@ -352,7 +476,7 @@ export class LlmClient {
   ): Promise<ChatResult> {
     const toolNames = opts.tools?.length ? opts.tools : [];
     const timeZone = opts.timeZone?.trim() || "Asia/Shanghai";
-    const maxRounds = Math.max(0, opts.maxToolRounds ?? 2);
+    const maxRounds = Math.max(0, Math.min(4, opts.maxToolRounds ?? 2));
     const upstream =
       opts.upstream === undefined ? this.defaultUpstream : opts.upstream;
 
@@ -364,8 +488,12 @@ export class LlmClient {
     const apiMessages: ChatCompletionMessageParam[] = messages.map(toApiMessage);
     const modelOverride = opts.model?.trim() || null;
     const maxTokensOverride =
-      typeof opts.maxTokens === "number" && opts.maxTokens > 0
+      typeof opts.maxTokens === "number" && Number.isFinite(opts.maxTokens) && opts.maxTokens > 0
         ? Math.floor(opts.maxTokens)
+        : null;
+    const tempOverride =
+      typeof opts.temperature === "number" && Number.isFinite(opts.temperature)
+        ? Math.max(0, Math.min(2, opts.temperature))
         : null;
 
     let promptTokens = 0;
@@ -379,11 +507,13 @@ export class LlmClient {
         upstream,
         modelOverride,
         maxTokensOverride,
+        tempOverride,
+        opts.signal,
       );
 
       const usage = res.usage;
-      promptTokens += usage?.prompt_tokens ?? 0;
-      completionTokens += usage?.completion_tokens ?? 0;
+      promptTokens += clampTokens(usage?.prompt_tokens);
+      completionTokens += clampTokens(usage?.completion_tokens);
       model = res.model || modelOverride || this.model;
 
       const choice = res.choices[0]?.message;
@@ -393,25 +523,31 @@ export class LlmClient {
 
       const toolCalls = choice.tool_calls;
       if (toolsOpt && toolCalls?.length && round < maxRounds) {
+        const capped = toolCalls.slice(0, MAX_TOOL_CALLS_PER_ROUND);
         apiMessages.push({
           role: "assistant",
           content: choice.content ?? null,
-          tool_calls: toolCalls,
+          tool_calls: capped,
         });
-        for (const tc of toolCalls) {
-          const fn = tc.function;
-          const result = await this.runBuiltinTool(
-            fn?.name ?? "",
-            fn?.arguments ?? "{}",
-            timeZone,
-            opts.webSearch,
-          );
-          apiMessages.push({
-            role: "tool",
-            tool_call_id: tc.id,
-            content: result,
-          });
-        }
+        const results = await Promise.all(
+          capped.map(async (tc) => {
+            const name = tc.function?.name ?? "";
+            const content = toolNames.includes(name as BuiltinToolName)
+              ? await this.runBuiltinTool(
+                  name,
+                  tc.function?.arguments ?? "{}",
+                  timeZone,
+                  opts.webSearch,
+                )
+              : JSON.stringify({ error: `tool not allowed: ${name}` });
+            return {
+              role: "tool" as const,
+              tool_call_id: tc.id,
+              content,
+            };
+          }),
+        );
+        for (const r of results) apiMessages.push(r);
         continue;
       }
 
@@ -437,24 +573,32 @@ export class LlmClient {
     upstream: LlmUpstream | null | undefined,
     modelOverride?: string | null,
     maxTokensOverride?: number | null,
+    temperatureOverride?: number | null,
+    signal?: AbortSignal,
   ) {
-    // User custom path: must go through tools with upstream body field.
     if (upstream) {
       return this.createViaToolsGateway(
         apiMessages,
         tools,
         upstream,
         maxTokensOverride,
+        temperatureOverride,
+        signal,
       );
     }
-    // Platform path: direct OpenAI SDK (admin-configured LLM).
-    return this.client.chat.completions.create({
-      model: modelOverride ?? this.model,
-      messages: apiMessages,
-      temperature: this.temperature,
-      max_tokens: maxTokensOverride ?? this.maxTokens,
-      ...(tools ? { tools, tool_choice: "auto" as const } : {}),
-    });
+    if (!this.client) {
+      this.client = this.buildOpenAiClient();
+    }
+    return this.client.chat.completions.create(
+      {
+        model: modelOverride ?? this.model,
+        messages: apiMessages,
+        temperature: temperatureOverride ?? this.temperature,
+        max_tokens: maxTokensOverride ?? this.maxTokens,
+        ...(tools ? { tools, tool_choice: "auto" as const } : {}),
+      },
+      signal ? { signal } : undefined,
+    );
   }
 
   /**
@@ -466,6 +610,8 @@ export class LlmClient {
     tools: ChatCompletionTool[] | undefined,
     upstream: LlmUpstream,
     maxTokensOverride?: number | null,
+    temperatureOverride?: number | null,
+    signal?: AbortSignal,
   ) {
     const toolsRoot = this.toolsBaseUrl;
     if (!toolsRoot) {
@@ -477,7 +623,7 @@ export class LlmClient {
     const body: Record<string, unknown> = {
       model: upstream.model || this.model,
       messages: apiMessages,
-      temperature: this.temperature,
+      temperature: temperatureOverride ?? this.temperature,
       max_tokens: maxTokensOverride ?? this.maxTokens,
       upstream: {
         base_url: upstream.baseUrl,
@@ -496,36 +642,48 @@ export class LlmClient {
     };
     const key = this.toolsApiKey || "";
     if (key) headers.Authorization = `Bearer ${key}`;
+    const serializedBody = JSON.stringify(body);
 
-    // Sole egress for user-custom providers, and the target is a HF Space that
-    // can be cold-starting — must be bounded.
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), this.timeoutMs);
-    let resp: Response;
-    let text: string;
-    try {
-      resp = await fetch(url, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(body),
-        signal: ctrl.signal,
-      });
-      text = await resp.text();
-    } catch (err: unknown) {
-      if (ctrl.signal.aborted) {
-        throw new Error(
-          `Tools gateway chat timed out after ${this.timeoutMs}ms`,
-        );
+    let lastErr: unknown;
+    let status = 0;
+    let text = "";
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const link = linkAbortSignal(signal, this.timeoutMs);
+      try {
+        const resp = await fetch(url, {
+          method: "POST",
+          headers,
+          body: serializedBody,
+          redirect: "error",
+          signal: link.signal,
+        });
+        status = resp.status;
+        text = await readTextBounded(resp);
+        if (resp.ok || !isTransientGatewayStatus(status) || attempt === 1) {
+          lastErr = null;
+          break;
+        }
+      } catch (err: unknown) {
+        if (link.timedOut()) {
+          lastErr = new Error(
+            `Tools gateway chat timed out after ${this.timeoutMs}ms`,
+          );
+        } else if (signal?.aborted) {
+          throw err;
+        } else {
+          lastErr = err;
+        }
+        if (attempt === 1) throw lastErr;
+      } finally {
+        link.cleanup();
       }
-      throw err;
-    } finally {
-      clearTimeout(timer);
+      if (signal?.aborted) throw lastErr ?? new Error("aborted");
+      await new Promise((r) => setTimeout(r, 250));
     }
-    if (!resp.ok) {
-      const snippet = text.slice(0, 400);
-      throw new Error(
-        `Tools gateway chat failed HTTP ${resp.status}: ${snippet}`,
-      );
+    if (lastErr) throw lastErr;
+    if (status < 200 || status >= 300) {
+      const snippet = scrubSecrets(text).slice(0, 400);
+      throw new Error(`Tools gateway chat failed HTTP ${status}: ${snippet}`);
     }
     type GatewayMsg = {
       content?: string | null;
@@ -546,7 +704,6 @@ export class LlmClient {
     } catch {
       throw new Error("Tools gateway returned non-JSON");
     }
-    // Shape compatible with OpenAI SDK response used in chatWithUsage
     return {
       choices: (data.choices ?? []).map((c) => ({
         message: {
@@ -556,8 +713,8 @@ export class LlmClient {
         },
       })),
       usage: {
-        prompt_tokens: data.usage?.prompt_tokens ?? 0,
-        completion_tokens: data.usage?.completion_tokens ?? 0,
+        prompt_tokens: clampTokens(data.usage?.prompt_tokens),
+        completion_tokens: clampTokens(data.usage?.completion_tokens),
       },
       model: data.model || upstream.model || this.model,
     };
@@ -599,9 +756,7 @@ export class LlmClient {
             })
           : {};
         query = typeof args.query === "string" ? args.query.trim() : "";
-        if (typeof args.max_results === "number") {
-          maxResults = args.max_results;
-        }
+        maxResults = clampMaxResults(args.max_results, 5);
       } catch {
         return JSON.stringify({ error: "invalid web_search arguments" });
       }
@@ -612,7 +767,7 @@ export class LlmClient {
         return await webSearch(query, maxResults);
       } catch (err) {
         return JSON.stringify({
-          error: `web_search failed: ${(err as Error).message}`,
+          error: `web_search failed: ${scrubSecrets((err as Error).message).slice(0, 200)}`,
         });
       }
     }
@@ -643,7 +798,7 @@ export class WebSearchClient {
   constructor(cfg: ToolsGatewayConfig) {
     this.baseUrl = normalizeBaseUrl(cfg.toolsBaseUrl);
     this.apiKey = (cfg.toolsApiKey ?? "").trim();
-    this.timeoutMs = cfg.timeoutMs ?? 15_000;
+    this.timeoutMs = clampTimeoutMs(cfg.timeoutMs, 15_000);
     if (!this.baseUrl) {
       throw new Error("TOOLS_BASE_URL is required for web search");
     }
@@ -652,6 +807,7 @@ export class WebSearchClient {
   async search(
     query: string,
     maxResults = 5,
+    signal?: AbortSignal,
   ): Promise<WebSearchHit[]> {
     const url = `${this.baseUrl}/v1/web-search`;
     const headers: Record<string, string> = {
@@ -659,33 +815,38 @@ export class WebSearchClient {
       "User-Agent": "WeChat-AI/1.0",
     };
     if (this.apiKey) headers.Authorization = `Bearer ${this.apiKey}`;
+    const capped = clampMaxResults(maxResults, 5);
 
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), this.timeoutMs);
+    const link = linkAbortSignal(signal, this.timeoutMs);
     try {
       const resp = await fetch(url, {
         method: "POST",
         headers,
         body: JSON.stringify({
           query,
-          max_results: maxResults,
+          max_results: capped,
         }),
-        signal: ctrl.signal,
+        redirect: "error",
+        signal: link.signal,
       });
-      const text = await resp.text();
+      const text = await readTextBounded(resp);
       if (!resp.ok) {
-        throw new Error(`HTTP ${resp.status}: ${text.slice(0, 200)}`);
+        throw new Error(`HTTP ${resp.status}: ${scrubSecrets(text).slice(0, 200)}`);
       }
       const data = JSON.parse(text) as { results?: WebSearchHit[] };
       return Array.isArray(data.results) ? data.results : [];
     } finally {
-      clearTimeout(timer);
+      link.cleanup();
     }
   }
 
   /** Tool-friendly JSON string for LLM tool results. */
-  async searchAsToolResult(query: string, maxResults = 5): Promise<string> {
-    const results = await this.search(query, maxResults);
+  async searchAsToolResult(
+    query: string,
+    maxResults = 5,
+    signal?: AbortSignal,
+  ): Promise<string> {
+    const results = await this.search(query, maxResults, signal);
     return JSON.stringify({ query, results });
   }
 }
@@ -696,19 +857,21 @@ export async function probeToolsHealth(
 ): Promise<{ ok: boolean; detail: string }> {
   const base = normalizeBaseUrl(toolsBaseUrl);
   if (!base) return { ok: false, detail: "TOOLS_BASE_URL empty" };
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  const link = linkAbortSignal(undefined, clampTimeoutMs(timeoutMs, 8000));
   try {
-    const resp = await fetch(`${base}/health`, { signal: ctrl.signal });
-    const text = await resp.text();
+    const resp = await fetch(`${base}/health`, {
+      redirect: "error",
+      signal: link.signal,
+    });
+    const text = await readTextBounded(resp, 64 * 1024);
     if (!resp.ok) {
-      return { ok: false, detail: `HTTP ${resp.status}: ${text.slice(0, 120)}` };
+      return { ok: false, detail: `HTTP ${resp.status}: ${scrubSecrets(text).slice(0, 120)}` };
     }
     return { ok: true, detail: text.slice(0, 200) };
   } catch (err) {
-    return { ok: false, detail: (err as Error).message };
+    return { ok: false, detail: scrubSecrets((err as Error).message) };
   } finally {
-    clearTimeout(timer);
+    link.cleanup();
   }
 }
 
