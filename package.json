@@ -1,7 +1,7 @@
 {
   "name": "wechat-ai",
   "private": true,
-  "version": "0.12.0",
+  "version": "0.13.0",
   "description": "Multi-user WeChat roleplay via iLink + PostgreSQL + optional Redis cache + LINUX DO OAuth",
   "packageManager": "pnpm@11.15.0",
   "scripts": {
