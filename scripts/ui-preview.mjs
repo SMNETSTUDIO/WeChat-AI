@@ -154,6 +154,8 @@ const ADMIN_DASHBOARD = {
     { id: "bot_xt01", displayName: "小桃", status: "active" },
     { id: "bot_mm04", displayName: "momo", status: "active" },
   ],
+  dbOk: true,
+  redisConfigured: false,
   redisOk: true,
   safeConfig: SAFE_CONFIG,
 };
@@ -208,6 +210,8 @@ const ADMIN_PEERS = {
 const ADMIN_SYSTEM = {
   snapshot: SNAPSHOT,
   workers: ["bot_xt01", "bot_mm04"],
+  dbOk: true,
+  redisConfigured: false,
   redisOk: true,
   uptimeSec: 2 * 86400 + 3 * 3600 + 1200,
   node: process.version,

@@ -65,6 +65,8 @@ export interface AppConfig {
   port: number;
   /** legacy bearer for scripts; optional when OAuth enabled */
   token: string;
+  databaseUrl: string;
+  /** Optional Redis URL for L2 cache and multi-node coordination */
   redisUrl: string;
   /** Admin platform LLM (main site connects directly) */
   llmBaseUrl: string;
@@ -366,7 +368,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     host,
     port,
     token: env.WECHAT_AI_TOKEN ?? "dev-insecure-token",
-    redisUrl: env.REDIS_URL ?? "redis://127.0.0.1:6379",
+    databaseUrl: (env.DATABASE_URL ?? "").trim(),
+    redisUrl: (env.REDIS_URL ?? "").trim(),
     stickerMaxBytes: Number(env.STICKER_MAX_BYTES ?? String(2 * 1024 * 1024)),
     uploadBodyLimit: Math.max(
       12 * 1024 * 1024,

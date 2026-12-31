@@ -15,7 +15,8 @@ import {
 import type { LlmClient } from "@wechat-ai/llm";
 import { ChatService } from "./chat-service.js";
 
-const redisUrl = process.env.REDIS_URL ?? "redis://127.0.0.1:6379";
+const databaseUrl = process.env.DATABASE_URL ?? "pglite://memory";
+const redisUrl = process.env.REDIS_URL ?? "";
 
 class FakeLlm implements Pick<LlmClient, "chat" | "chatWithUsage"> {
   calls = 0;
@@ -48,11 +49,11 @@ describe("ChatService multi-user isolation (Redis)", () => {
   it("keeps separate memories per peer", async (t) => {
     let db;
     try {
-      db = openDatabase(redisUrl);
+      db = openDatabase({ databaseUrl, redisUrl });
       await Promise.race([
         db.ping(),
         new Promise((_, rej) =>
-          setTimeout(() => rej(new Error("timeout")), 2500),
+          setTimeout(() => rej(new Error("timeout")), 15000),
         ),
       ]);
     } catch {
@@ -105,11 +106,11 @@ describe("ChatService multi-user isolation (Redis)", () => {
   it("handleInbound uses reply filter second LLM pass", async (t) => {
     let db;
     try {
-      db = openDatabase(redisUrl);
+      db = openDatabase({ databaseUrl, redisUrl });
       await Promise.race([
         db.ping(),
         new Promise((_, rej) =>
-          setTimeout(() => rej(new Error("timeout")), 2500),
+          setTimeout(() => rej(new Error("timeout")), 15000),
         ),
       ]);
     } catch {
@@ -159,11 +160,11 @@ describe("ChatService multi-user isolation (Redis)", () => {
   it("handleProactive skips without writing user message", async (t) => {
     let db;
     try {
-      db = openDatabase(redisUrl);
+      db = openDatabase({ databaseUrl, redisUrl });
       await Promise.race([
         db.ping(),
         new Promise((_, rej) =>
-          setTimeout(() => rej(new Error("timeout")), 2500),
+          setTimeout(() => rej(new Error("timeout")), 15000),
         ),
       ]);
     } catch {
@@ -212,11 +213,11 @@ describe("ChatService multi-user isolation (Redis)", () => {
   it("handleProactive stores assistant reply", async (t) => {
     let db;
     try {
-      db = openDatabase(redisUrl);
+      db = openDatabase({ databaseUrl, redisUrl });
       await Promise.race([
         db.ping(),
         new Promise((_, rej) =>
-          setTimeout(() => rej(new Error("timeout")), 2500),
+          setTimeout(() => rej(new Error("timeout")), 15000),
         ),
       ]);
     } catch {
@@ -269,11 +270,11 @@ describe("ChatService multi-user isolation (Redis)", () => {
   it("handleInbound single-pass parses primary multi-bubble JSON (filter off)", async (t) => {
     let db;
     try {
-      db = openDatabase(redisUrl);
+      db = openDatabase({ databaseUrl, redisUrl });
       await Promise.race([
         db.ping(),
         new Promise((_, rej) =>
-          setTimeout(() => rej(new Error("timeout")), 2500),
+          setTimeout(() => rej(new Error("timeout")), 15000),
         ),
       ]);
     } catch {

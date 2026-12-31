@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { loginWithQrcode, ILinkClient } from "@wechat-ai/ilink";
 import {
+  isPlaceholderDatabaseUrl,
   openDatabase,
   upsertBotAccount,
   writeAudit,
@@ -22,11 +23,18 @@ function parseArgs(argv: string[]): { name?: string; owner?: string } {
 
 async function main(): Promise<void> {
   const cfg = loadConfig();
+  if (!cfg.databaseUrl || isPlaceholderDatabaseUrl(cfg.databaseUrl)) {
+    console.error("[ilink:login] DATABASE_URL is required");
+    process.exit(1);
+  }
   const args = parseArgs(process.argv.slice(2));
-  const db = openDatabase(cfg.redisUrl);
+  const db = openDatabase({
+    databaseUrl: cfg.databaseUrl,
+    redisUrl: cfg.redisUrl,
+  });
 
   console.log("Requesting iLink QR code…");
-  console.log("推荐：浏览器打开 /app → 机器人 → 扫码添加（token 写入 Redis）。");
+  console.log("推荐：浏览器打开 /app → 机器人 → 扫码添加（token 写入 PostgreSQL）。");
   console.log("Open WeChat → scan the QR (ClawBot / 插件扫码).\n");
   if (args.name) console.log(`Display name: ${args.name}\n`);
 
@@ -71,7 +79,7 @@ async function main(): Promise<void> {
   });
 
   console.log("Saved bot:", botId, `(${displayName})`);
-  console.log("Token: Redis key wa:bot:" + botId + ":creds");
+  console.log("Token: PostgreSQL table bot_credentials (bot_id=" + botId + ")");
   console.log("多 Bot：再次运行 pnpm ilink:login -- --name 第二个号");
   console.log("Start: pnpm dev  →  http://127.0.0.1:8787/app");
   await db.close();

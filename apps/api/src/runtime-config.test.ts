@@ -1,6 +1,6 @@
 import { describe, it, beforeEach } from "node:test";
 import assert from "node:assert/strict";
-import type { Db } from "@wechat-ai/db";
+import { openDatabase, type Db } from "@wechat-ai/db";
 import { loadConfig, type AppConfig } from "./config.js";
 import {
   RuntimeConfigManager,
@@ -79,6 +79,7 @@ describe("runtime settings spec", () => {
 
   it("excludes bootstrap-critical config", () => {
     const forbidden = [
+      "databaseUrl",
       "redisUrl",
       "llmBaseUrl",
       "llmApiKey",
@@ -112,6 +113,7 @@ describe("runtime settings spec", () => {
   it("classifies every AppConfig field as editable or env-only", () => {
     const ENV_ONLY = new Set([
       // bootstrap / connection
+      "databaseUrl",
       "redisUrl",
       "host",
       "port",
@@ -481,5 +483,38 @@ describe("RuntimeConfigManager", () => {
     });
     await mgr.refresh();
     assert.equal(cfg.chatflowMaxSteps, 32);
+  });
+});
+
+describe("RuntimeConfigManager PostgreSQL persistence (without Redis)", () => {
+  it("persists overrides in system_settings and reloads cleanly on another instance", async () => {
+    const db = openDatabase({ databaseUrl: "pglite://memory", redisUrl: "" });
+    try {
+      assert.equal(db.hasRedis, false);
+      const cfg1 = baseConfig({ WEB_SEARCH_ENABLED: "false", CHATFLOW_MAX_STEPS: "32" });
+      const mgr1 = new RuntimeConfigManager(db, cfg1, () => {}, () => {});
+      await mgr1.init();
+
+      await mgr1.patch({
+        patch: { chatflowMaxSteps: 88, webSearchEnabled: true },
+        actor: "admin",
+      });
+      assert.equal(cfg1.chatflowMaxSteps, 88);
+      assert.equal(cfg1.webSearchEnabled, true);
+
+      const cfg2 = baseConfig({ WEB_SEARCH_ENABLED: "false", CHATFLOW_MAX_STEPS: "32" });
+      const mgr2 = new RuntimeConfigManager(db, cfg2, () => {}, () => {});
+      await mgr2.init();
+      assert.equal(cfg2.chatflowMaxSteps, 88);
+      assert.equal(cfg2.webSearchEnabled, true);
+      assert.equal(mgr2.view().overriddenCount, 2);
+
+      await mgr2.patch({ resetAll: true, actor: "admin" });
+      assert.equal(mgr2.view().overriddenCount, 0);
+      assert.equal(cfg2.chatflowMaxSteps, 32);
+      assert.equal(cfg2.webSearchEnabled, false);
+    } finally {
+      await db.close();
+    }
   });
 });

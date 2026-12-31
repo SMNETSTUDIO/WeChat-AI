@@ -4682,7 +4682,7 @@
   <div class="tab-progress" id="tabProgress" aria-hidden="true"><i id="tabProgressBar"></i></div>
   <footer class="status-footer" id="statusFooter">
     <button type="button" class="sf-item" id="sfRedisBtn" style="border:none;background:transparent;font:inherit;color:inherit;cursor:pointer;padding:0">
-      <span class="sf-dot" id="sfRedis"></span><span id="sfRedisText">Redis —</span>
+      <span class="sf-dot" id="sfRedis"></span><span id="sfRedisText">PG —</span>
     </button>
     <button type="button" class="sf-item" id="sfWorkerBtn" style="border:none;background:transparent;font:inherit;color:inherit;cursor:pointer;padding:0">
       <span class="sf-dot" id="sfWorker"></span><span id="sfWorkerText">Worker —</span>
@@ -7371,6 +7371,8 @@
           }
           const payload = {
             exportedAt: new Date().toISOString(),
+            dbOk: d.dbOk,
+            redisConfigured: d.redisConfigured,
             redisOk: d.redisOk,
             workers: d.workers,
             workerBots: d.workerBots,
@@ -7865,6 +7867,9 @@
       const p = partial || {};
       const dash = state.cache.dash || {};
       const sys = state.cache.system || {};
+      const dbOk = p.dbOk ?? dash.dbOk ?? sys.dbOk;
+      const redisConfigured =
+        p.redisConfigured ?? dash.redisConfigured ?? sys.redisConfigured;
       const redisOk = p.redisOk ?? dash.redisOk ?? sys.redisOk;
       const workers = p.workers ?? dash.workers ?? sys.workers ?? [];
       const unap =
@@ -7880,8 +7885,24 @@
       const rd = $("sfRedis");
       const rt = $("sfRedisText");
       if (rd && rt) {
-        const nextRdCls = "sf-dot " + (redisOk === true ? "ok" : redisOk === false ? "bad" : "");
-        const nextRdTxt = redisOk === true ? "Redis OK" : redisOk === false ? "Redis 异常" : "Redis —";
+        let nextRdCls = "sf-dot ";
+        let nextRdTxt = "PG —";
+        if (dbOk === false) {
+          nextRdCls += "bad";
+          nextRdTxt = "PG 异常";
+        } else if (dbOk === true && redisConfigured === false) {
+          nextRdCls += "ok";
+          nextRdTxt = "PG OK · 内存缓存";
+        } else if (dbOk === true && redisOk === false) {
+          nextRdCls += "warn";
+          nextRdTxt = "PG OK · 缓存降级";
+        } else if (dbOk === true || redisOk === true) {
+          nextRdCls += "ok";
+          nextRdTxt = "PG/Redis OK";
+        } else if (redisOk === false) {
+          nextRdCls += "bad";
+          nextRdTxt = "数据库异常";
+        }
         if (rd.className !== nextRdCls) rd.className = nextRdCls;
         if (rt.textContent !== nextRdTxt) rt.textContent = nextRdTxt;
       }
@@ -8509,6 +8530,8 @@
       const updated = $("workersUpdated");
       if (updated) updated.textContent = "更新于 " + fmtRel(new Date().toISOString());
       updateStatusFooter({
+        dbOk: d.dbOk,
+        redisConfigured: d.redisConfigured,
         redisOk: d.redisOk,
         workers: d.workers,
         unapprovedPeers: d.snapshot?.unapprovedPeers,
@@ -9469,6 +9492,8 @@
       const s = d.snapshot || {};
       setPendingBadge(Number(s.unapprovedPeers || 0));
       updateStatusFooter({
+        dbOk: d.dbOk,
+        redisConfigured: d.redisConfigured,
         redisOk: d.redisOk,
         workers: d.workers,
         unapprovedPeers: s.unapprovedPeers,
@@ -9483,10 +9508,18 @@
       const inboxDropN = Number(ws?.inboxDropped ?? 0);
       const nodesOnline = Number(d.nodesOnline ?? 0);
       const nodesTotal = Number(d.nodesTotal ?? (d.nodes || []).length);
+      const dbOk = d.dbOk !== undefined ? Boolean(d.dbOk) : Boolean(d.redisOk);
+      const redisPill =
+        d.redisConfigured === false
+          ? `<span class="health-pill ok"><span class="dot"></span>缓存: 内存模式</span>`
+          : d.redisOk
+            ? `<span class="health-pill ok"><span class="dot"></span>Redis 缓存正常</span>`
+            : `<span class="health-pill warn"><span class="dot"></span>Redis 缓存降级</span>`;
       $("healthStrip").innerHTML = [
-        d.redisOk
-          ? `<span class="health-pill ok"><span class="dot"></span>Redis 正常</span>`
-          : `<span class="health-pill bad"><span class="dot"></span>Redis 异常</span>`,
+        dbOk
+          ? `<span class="health-pill ok"><span class="dot"></span>PG 正常</span>`
+          : `<span class="health-pill bad"><span class="dot"></span>PG 异常</span>`,
+        redisPill,
         nodesTotal > 0
           ? `<span class="health-pill ${nodesOnline > 0 ? "ok" : "warn"}" style="cursor:pointer" data-goto="nodes"><span class="dot"></span>节点 ${nodesOnline}/${nodesTotal}</span>`
           : `<span class="health-pill warn" style="cursor:pointer" data-goto="nodes"><span class="dot"></span>无注册节点</span>`,
@@ -9540,17 +9573,23 @@
           pill.onclick = () => {
             $("pendingPeers")?.scrollIntoView({ behavior: "smooth", block: "start" });
           };
-        } else if (text.includes("Redis")) {
+        } else if (text.includes("Redis") || text.includes("PG") || text.includes("缓存")) {
           pill.style.cursor = "pointer";
           pill.onclick = () => switchTab("system");
         }
       });
       // ops alerts
       const alerts = [];
-      if (!d.redisOk) {
+      if (!dbOk) {
         alerts.push({
           kind: "bad",
-          text: "Redis 不可用，读写与 Worker 可能全部失败",
+          text: "PostgreSQL 不可用，读写与 Worker 可能全部失败",
+          actions: [{ label: "系统", go: "system" }],
+        });
+      } else if (d.redisConfigured === true && !d.redisOk) {
+        alerts.push({
+          kind: "warn",
+          text: "可选 Redis 缓存暂时不可达，当前已降级直连 PostgreSQL",
           actions: [{ label: "系统", go: "system" }],
         });
       }
@@ -13673,6 +13712,8 @@
       loadInviteSettings().catch(() => {});
       const s = d.snapshot || {};
       updateStatusFooter({
+        dbOk: d.dbOk,
+        redisConfigured: d.redisConfigured,
         redisOk: d.redisOk,
         workers: d.workers,
         unapprovedPeers: s.unapprovedPeers,
@@ -13692,7 +13733,16 @@
               : "warn";
       const ws = d.workerStats || null;
       $("sysCards").innerHTML = [
-        ["Redis", d.redisOk ? "连通" : "失败", d.redisOk ? "accent" : "warn"],
+        [
+          "PostgreSQL",
+          (d.dbOk !== undefined ? d.dbOk : d.redisOk) ? "连通" : "失败",
+          (d.dbOk !== undefined ? d.dbOk : d.redisOk) ? "accent" : "warn",
+        ],
+        [
+          "Redis 缓存",
+          d.redisConfigured === false ? "内存模式" : d.redisOk ? "连通" : "降级",
+          d.redisConfigured === false || d.redisOk ? "accent" : "warn",
+        ],
         ["API 延迟", lat, latKind],
         ["进程运行", fmtUptime(d.uptimeSec), "accent"],
         ["Worker 开关", d.safeConfig?.workerEnabled ? "开" : "关", ""],
@@ -13816,7 +13866,8 @@
 
       const report = [
         `WeChat-AI health @ ${new Date().toISOString()}`,
-        `redis=${d.redisOk ? "ok" : "fail"}`,
+        `postgres=${(d.dbOk !== undefined ? d.dbOk : d.redisOk) ? "ok" : "fail"}`,
+        `redis=${d.redisConfigured === false ? "disabled(memory)" : d.redisOk ? "ok" : "degraded"}`,
         `node=${d.node || "?"}`,
         `uptime=${fmtUptime(d.uptimeSec)}`,
         `fleetNodes=${d.nodesOnline ?? 0}/${d.nodesTotal ?? (d.nodes || []).length} [${(d.nodes || []).map((n) => n.id).join(", ")}]`,
@@ -13860,6 +13911,8 @@
       // Strip nothing sensitive — API already returns safeConfig only
       const payload = {
         exportedAt: new Date().toISOString(),
+        dbOk: d.dbOk,
+        redisConfigured: d.redisConfigured,
         redisOk: d.redisOk,
         uptimeSec: d.uptimeSec,
         node: d.node,

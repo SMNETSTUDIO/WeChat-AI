@@ -1,13 +1,16 @@
 import {
   doctorSnapshot,
   getBotCredentials,
+  isPlaceholderDatabaseUrl,
+  isPlaceholderRedisUrl,
   listBotAccounts,
   openDatabase,
+  redactDatabaseUrl,
   seedPersonas,
 } from "@wechat-ai/db";
 import { probeToolsHealth } from "@wechat-ai/llm";
 import { loadConfig } from "./config.js";
-import { isPlaceholderRedisUrl, loadLinuxDoConfig } from "./oauth-linuxdo.js";
+import { loadLinuxDoConfig } from "./oauth-linuxdo.js";
 
 function ok(msg: string): void {
   console.log(`  ✓ ${msg}`);
@@ -25,20 +28,21 @@ async function main(): Promise<void> {
 
   console.log("WeChat-AI doctor\n");
   console.log("Environment");
-  // Mask password in redis URL for logs
-  const maskedRedis = cfg.redisUrl.replace(
-    /:\/\/([^:]+):([^@]+)@/,
-    "://$1:***@",
-  );
-  ok(`REDIS_URL=${maskedRedis}`);
-  if (isPlaceholderRedisUrl(cfg.redisUrl)) {
+  if (!cfg.databaseUrl || isPlaceholderDatabaseUrl(cfg.databaseUrl)) {
     fail(
-      "REDIS_URL 仍是占位符。请到 Upstash Console → Connect 复制 rediss:// 连接串写入 .env",
+      "DATABASE_URL 未配置或仍是占位符。请填写 PostgreSQL 连接串（例如 postgresql://user:pass@127.0.0.1:5432/wechat_ai）",
     );
     process.exit(1);
   }
-  if (/upstash\.io/i.test(cfg.redisUrl) && cfg.redisUrl.startsWith("redis://")) {
-    warn("Upstash 建议使用 rediss://（TLS），当前是 redis://");
+  ok(`DATABASE_URL=${redactDatabaseUrl(cfg.databaseUrl)}`);
+
+  if (!cfg.redisUrl || isPlaceholderRedisUrl(cfg.redisUrl)) {
+    ok("REDIS_URL 未配置（可选）— 将使用内存缓存与单机协调模式");
+  } else {
+    ok(`REDIS_URL=${redactDatabaseUrl(cfg.redisUrl)} (可选 L2 缓存)`);
+    if (/upstash\.io/i.test(cfg.redisUrl) && cfg.redisUrl.startsWith("redis://")) {
+      warn("Upstash 建议使用 rediss://（TLS），当前是 redis://");
+    }
   }
   if (!cfg.llmApiKey) {
     fail("LLM_API_KEY missing (platform / admin LLM)");
@@ -85,15 +89,27 @@ async function main(): Promise<void> {
     ok(`admin ids: ${[...cfg.adminIds].join(",")}`);
   }
 
-  console.log("\nRedis");
-  const db = openDatabase(cfg.redisUrl);
+  console.log("\nDatabase");
+  const db = openDatabase({
+    databaseUrl: cfg.databaseUrl,
+    redisUrl: cfg.redisUrl,
+  });
   try {
     await db.ping();
-    ok("PONG");
+    ok("PostgreSQL PONG & migrations applied");
   } catch (err) {
-    fail(`连接失败: ${(err as Error).message}`);
+    fail(`PostgreSQL 连接失败: ${(err as Error).message}`);
     process.exit(1);
   }
+  const health = await db.pingHealth();
+  if (!health.redisConfigured) {
+    ok("Redis cache: disabled (in-memory mode)");
+  } else if (health.redisOk) {
+    ok("Redis cache: PONG");
+  } else {
+    warn("Redis cache: unreachable (will fail-open to PostgreSQL)");
+  }
+
   await seedPersonas(db);
   const snap = await doctorSnapshot(db);
   ok(
@@ -117,16 +133,16 @@ async function main(): Promise<void> {
   }
   if (snap.activeBots === 0) warn("尚无机器人 — 用户登录后扫码添加");
 
-  console.log("\nBot credentials (Redis)");
+  console.log("\nBot credentials (PostgreSQL)");
   for (const bot of await listBotAccounts(db)) {
     const creds = await getBotCredentials(db, bot.id);
     if (!creds?.botToken) {
       fail(
-        `bot ${bot.id}: missing Redis token (wa:bot:${bot.id}:creds) — re-scan login`,
+        `bot ${bot.id}: missing PostgreSQL bot_credentials — re-scan login`,
       );
       exitCode = 1;
     } else {
-      ok(`bot ${bot.id} owner=${bot.owner_user_id} token=redis`);
+      ok(`bot ${bot.id} owner=${bot.owner_user_id} token=postgres`);
     }
   }
 

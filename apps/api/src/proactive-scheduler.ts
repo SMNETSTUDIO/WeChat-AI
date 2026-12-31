@@ -2,14 +2,14 @@ import {
   type Db,
   getBotAccountsByIds,
   getContextToken,
+  getPeer,
   getProactiveDayCount,
   incrProactiveDayCount,
+  listProactivePeersForBots,
   markPeerProactive,
   releaseProactiveLock,
   tryAcquireProactiveLock,
   writeAudit,
-  type Peer,
-  K,
 } from "@wechat-ai/db";
 import {
   isProactiveEligible,
@@ -156,31 +156,22 @@ export class ProactiveScheduler {
 
       if (!activeBots.length) return { sent, skipped, considered };
 
-      // Batch SMEMBERS across all active bots in one pipeline
-      const smPipe = this.opts.db.redis.pipeline();
-      for (const b of activeBots) {
-        smPipe.smembers(K.proactivePeersByBot(b.botId));
-      }
-      const smRes = (await smPipe.exec()) ?? [];
+      const proactiveMap = await listProactivePeersForBots(
+        this.opts.db,
+        activeBots.map((b) => b.botId),
+      );
 
       for (let bi = 0; bi < activeBots.length; bi++) {
         if (this.stopped || sent >= budget) break;
         const { botId, bot, client, cfg } = activeBots[bi]!;
-        const peerIds = (
-          Array.isArray(smRes[bi]?.[1]) ? (smRes[bi]![1] as string[]) : []
-        ).filter(Boolean);
-        if (!peerIds.length) continue;
+        const peers = proactiveMap.get(botId) ?? [];
+        if (!peers.length) continue;
 
-        const peers = await this.opts.db.mgetJson<Peer>(
-          peerIds.map((pid) => K.peer(botId, pid)),
-        );
-
-        for (let pi = 0; pi < peerIds.length; pi++) {
+        for (let pi = 0; pi < peers.length; pi++) {
           if (this.stopped || sent >= budget) break;
-          const peerId = peerIds[pi]!;
-          const peer = peers[pi];
+          const peer = peers[pi]!;
+          const peerId = peer.peer_id;
           considered++;
-          if (!peer) continue;
 
           const [contextToken, dayCount] = await Promise.all([
             getContextToken(this.opts.db, botId, peerId),
@@ -229,7 +220,7 @@ export class ProactiveScheduler {
               // Re-read peer and context token inside peer chain to avoid
               // nudging a user who just replied while waiting for the lock.
               const [freshPeer, tok] = await Promise.all([
-                this.opts.db.getJson<Peer>(K.peer(botId, peerId)),
+                getPeer(this.opts.db, botId, peerId),
                 getContextToken(this.opts.db, botId, peerId),
               ]);
               if (!tok) {

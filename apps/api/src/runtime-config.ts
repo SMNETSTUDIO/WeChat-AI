@@ -1,4 +1,10 @@
-import { atomicReleaseLock, K, type Db } from "@wechat-ai/db";
+import {
+  atomicReleaseLock,
+  getSystemSettingRaw,
+  K,
+  setSystemSetting,
+  type Db,
+} from "@wechat-ai/db";
 import type { AppConfig } from "./config.js";
 import {
   coerceSetting,
@@ -164,7 +170,10 @@ export class RuntimeConfigManager {
     { ok: true; doc: RuntimeSettingsDoc | null } | { ok: false; error: string }
   > {
     try {
-      const doc = await this.db.getJson<RuntimeSettingsDoc>(K.runtimeSettings);
+      const doc =
+        "pg" in this.db && this.db.pg
+          ? await getSystemSettingRaw<RuntimeSettingsDoc>(this.db, "runtime")
+          : await this.db.getJson<RuntimeSettingsDoc>(K.runtimeSettings);
       return { ok: true, doc };
     } catch (err) {
       return {
@@ -462,7 +471,16 @@ export class RuntimeConfigManager {
       updatedBy: input.actor || "admin",
     };
     if (changed.length || forceWrite) {
-      await this.db.setJson(K.runtimeSettings, nextDoc);
+      if ("pg" in this.db && this.db.pg) {
+        await setSystemSetting(
+          this.db,
+          "runtime",
+          nextDoc,
+          input.actor || "admin",
+        );
+      } else {
+        await this.db.setJson(K.runtimeSettings, nextDoc);
+      }
     }
     // Force the next refresh() to re-apply even if the doc string matches.
     this.lastSeen = "";

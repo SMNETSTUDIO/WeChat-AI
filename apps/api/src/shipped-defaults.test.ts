@@ -160,3 +160,11 @@ describe("shipped defaults: cookieSecure tracks PUBLIC_BASE_URL when unset", () 
     );
   });
 });
+
+describe("shipped defaults: databaseUrl primary, redisUrl optional", () => {
+  it("defaults databaseUrl and redisUrl to empty strings", () => {
+    const cfg = bare();
+    assert.equal(cfg.databaseUrl, "");
+    assert.equal(cfg.redisUrl, "");
+  });
+});

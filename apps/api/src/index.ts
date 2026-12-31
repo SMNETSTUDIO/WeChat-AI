@@ -6,8 +6,13 @@ import compress from "@fastify/compress";
 import { ChatService, TryChatService } from "@wechat-ai/core";
 import {
   applyCacheInvalidation,
+  isPlaceholderDatabaseUrl,
+  isPlaceholderRedisUrl,
   K,
+  migrate,
   openDatabase,
+  purgeExpiredRows,
+  redactDatabaseUrl,
   seedPersonas,
   setCacheInvalidationPublisher,
   setRedisCommandHook,
@@ -74,41 +79,77 @@ process.on("uncaughtException", (err) => {
 
 async function main(): Promise<void> {
   const cfg = loadConfig();
-  const safeRedisUrl = redactRedisUrl(cfg.redisUrl);
+  if (!cfg.databaseUrl || isPlaceholderDatabaseUrl(cfg.databaseUrl)) {
+    console.error(
+      "[pg] 缺少有效的 DATABASE_URL，请配置 PostgreSQL 连接串（例如 postgresql://user:pass@127.0.0.1:5432/wechat_ai）",
+    );
+    process.exit(1);
+  }
+  const safeDbUrl = redactDatabaseUrl(cfg.databaseUrl);
+  const redisConfigured = Boolean(cfg.redisUrl) && !isPlaceholderRedisUrl(cfg.redisUrl);
+  const safeRedisUrl = redisConfigured ? redactRedisUrl(cfg.redisUrl) : "(disabled — memory mode)";
   console.log(`[config] repoRoot=${cfg.repoRoot}`);
+  console.log(`[config] postgres=${safeDbUrl}`);
   console.log(`[config] redis=${safeRedisUrl}`);
   console.log(
-    `[config] stickers=redis blob (max ${cfg.stickerMaxBytes} bytes)`,
+    `[config] stickers=postgres BYTEA (max ${cfg.stickerMaxBytes} bytes${redisConfigured ? ", L2 cache on" : ""})`,
   );
 
-  const db = openDatabase(cfg.redisUrl);
+  const db = openDatabase({
+    databaseUrl: cfg.databaseUrl,
+    redisUrl: redisConfigured ? cfg.redisUrl : "",
+  });
   try {
     await db.ping();
-    console.log("[redis] PONG");
+    await migrate(db);
+    console.log("[pg] PONG (migrations ready)");
   } catch (err) {
     console.error(
-      "[redis] 无法连接 REDIS_URL，请检查远端 Redis：",
-      safeRedisUrl,
+      "[pg] 无法连接 DATABASE_URL，请检查 PostgreSQL：",
+      safeDbUrl,
       err,
     );
     process.exit(1);
   }
 
-  // Cross-node L1 cache invalidation via Redis Pub/Sub
-  db.enableCacheInvalidation(K.cacheInvalidationChannel, (raw) => {
-    try {
-      applyCacheInvalidation(JSON.parse(raw) as CacheInvalidationEvent);
-    } catch {
-      /* ignore malformed invalidation frame */
+  if (db.hasRedis) {
+    const health = await db.pingHealth();
+    if (health.redisOk) {
+      console.log("[redis] PONG (optional L2 cache & fleet coordination)");
+    } else {
+      console.warn(
+        "[redis] 可选缓存暂时不可达，服务将继续以 PostgreSQL 直连模式运行：",
+        safeRedisUrl,
+      );
     }
-  });
-  setCacheInvalidationPublisher((ev) => {
-    void db.redis
-      .publish(K.cacheInvalidationChannel, JSON.stringify(ev))
-      .catch(() => {});
-  });
+    // Cross-node L1 cache invalidation via Redis Pub/Sub
+    db.enableCacheInvalidation(K.cacheInvalidationChannel, (raw) => {
+      try {
+        applyCacheInvalidation(JSON.parse(raw) as CacheInvalidationEvent);
+      } catch {
+        /* ignore malformed invalidation frame */
+      }
+    });
+    setCacheInvalidationPublisher((ev) => {
+      void db.redis
+        .publish(K.cacheInvalidationChannel, JSON.stringify(ev))
+        .catch(() => {});
+    });
+  } else {
+    console.log("[redis] 未配置 REDIS_URL，已启用内存缓存与单机协调模式");
+  }
 
   await seedPersonas(db);
+
+  const purgeTimer = setInterval(() => {
+    void purgeExpiredRows(db).catch((err) => {
+      console.warn(
+        "[pg] purgeExpiredRows failed:",
+        err instanceof Error ? err.message : String(err),
+      );
+    });
+  }, 10 * 60_000);
+  purgeTimer.unref?.();
 
   let runtimeTargets: RuntimeConfigTargets | null = null;
   const settings = new RuntimeConfigManager(db, cfg, (changed, live) => {
@@ -535,6 +576,7 @@ async function main(): Promise<void> {
   shutdownImpl = async (exitCode = 0) => {
     if (shuttingDown) return;
     shuttingDown = true;
+    clearInterval(purgeTimer);
     settings.stop();
     loginSessions.stop();
     setCacheInvalidationPublisher(null);

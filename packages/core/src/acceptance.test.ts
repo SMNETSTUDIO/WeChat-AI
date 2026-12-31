@@ -13,7 +13,8 @@ import {
 import type { LlmClient } from "@wechat-ai/llm";
 import { ChatService } from "./chat-service.js";
 
-const redisUrl = process.env.REDIS_URL ?? "redis://127.0.0.1:6379";
+const databaseUrl = process.env.DATABASE_URL ?? "pglite://memory";
+const redisUrl = process.env.REDIS_URL ?? "";
 
 class FakeLlm {
   lastSystem = "";
@@ -37,11 +38,11 @@ describe("acceptance scenarios (Redis)", () => {
   it("rejects unapproved and blocks /角色", async (t) => {
     let db;
     try {
-      db = openDatabase(redisUrl);
+      db = openDatabase({ databaseUrl, redisUrl });
       await Promise.race([
         db.ping(),
         new Promise((_, rej) =>
-          setTimeout(() => rej(new Error("timeout")), 2500),
+          setTimeout(() => rej(new Error("timeout")), 15000),
         ),
       ]);
     } catch {
@@ -86,11 +87,11 @@ describe("acceptance scenarios (Redis)", () => {
   it("sticky memories per persona", async (t) => {
     let db;
     try {
-      db = openDatabase(redisUrl);
+      db = openDatabase({ databaseUrl, redisUrl });
       await Promise.race([
         db.ping(),
         new Promise((_, rej) =>
-          setTimeout(() => rej(new Error("timeout")), 2500),
+          setTimeout(() => rej(new Error("timeout")), 15000),
         ),
       ]);
     } catch {

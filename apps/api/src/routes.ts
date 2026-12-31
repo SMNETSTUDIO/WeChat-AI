@@ -83,6 +83,7 @@ import {
   listUserPersonaLibrary,
   listUserStickerLibrary,
   countUsers,
+  countAdmins as countAdminsInDb,
   listUsers,
   isSuperAdmin,
   resolveSuperAdminId,
@@ -713,19 +714,7 @@ export async function registerRoutes(
   const countAdmins = async (
     opts: { excludeBanned?: boolean } = {},
   ): Promise<number> => {
-    const ids = (await ctx.db.redis.smembers(K.adminIds)) as string[];
-    if (ids.length === 0) {
-      const all = await listUsers(ctx.db);
-      return all.filter(
-        (u) => u.is_admin && (!opts.excludeBanned || !u.is_banned),
-      ).length;
-    }
-    const users = await getUsersByIds(ctx.db, ids);
-    let count = 0;
-    for (const u of users.values()) {
-      if (u.is_admin && (!opts.excludeBanned || !u.is_banned)) count++;
-    }
-    return count;
+    return countAdminsInDb(ctx.db, opts);
   };
 
   // CORS only on /api/v1 — never on HTML shells (keeps CF cache clean)
@@ -807,18 +796,19 @@ export async function registerRoutes(
   /** LB / CF Worker readiness (minimal public payload; no topology leak). */
   app.get("/health/ready", async (_req, reply) => {
     reply.header("Cache-Control", CC_NO_STORE);
-    const [redisOk, tools] = await Promise.all([
-      ctx.db.ping().then(
-        () => true,
-        () => false,
-      ),
+    const [health, tools] = await Promise.all([
+      ctx.db.pingHealth().catch(() => ({
+        dbOk: false,
+        redisConfigured: Boolean(ctx.db.hasRedis),
+        redisOk: false,
+      })),
       ctx.cfg.toolsBaseUrl
         ? cachedToolsHealth(ctx.cfg.toolsBaseUrl)
         : Promise.resolve(null),
     ]);
     const toolsRequired =
       Boolean(ctx.cfg.toolsBaseUrl) && ctx.cfg.webSearchEnabled;
-    const ok = redisOk && (!toolsRequired || tools?.ok === true);
+    const ok = health.dbOk && (!toolsRequired || tools?.ok === true);
     const body = {
       ok,
       status: ok ? "ready" : "degraded",
@@ -2865,8 +2855,7 @@ export async function registerRoutes(
     const admin = await requireAdmin(req, reply, ctx);
     if (!admin) return;
     // Everything here is independent — one wave instead of 4 chained waits.
-    // redisOk doubles as the liveness probe, so it rides along too.
-    const [snap, today, yesterday, workerIds, workerStats, nodes, botOwners, redisOk] =
+    const [snap, today, yesterday, workerIds, workerStats, nodes, botOwners, health] =
       await Promise.all([
         doctorSnapshot(ctx.db),
         getUsageDayStats(ctx.db, dayKey()),
@@ -2875,10 +2864,11 @@ export async function registerRoutes(
         ctx.worker.getFleetStats(),
         ctx.worker.listFleetNodes().catch(() => []),
         listLeasedBots(ctx.db).catch(() => ({} as Record<string, string>)),
-        ctx.db.ping().then(
-          () => true,
-          () => false,
-        ),
+        ctx.db.pingHealth().catch(() => ({
+          dbOk: false,
+          redisConfigured: Boolean(ctx.db.hasRedis),
+          redisOk: false,
+        })),
       ]);
     const botMap = await getBotAccountsByIds(ctx.db, workerIds);
     const workerBots = workerIds.map((id) => {
@@ -2901,7 +2891,9 @@ export async function registerRoutes(
       nodes,
       nodesOnline,
       nodesTotal: nodes.length,
-      redisOk,
+      dbOk: health.dbOk,
+      redisConfigured: health.redisConfigured,
+      redisOk: health.redisOk,
       safeConfig: {
         publicBaseUrl: ctx.cfg.publicBaseUrl,
         workerEnabled: ctx.cfg.workerEnabled,
@@ -3020,15 +3012,16 @@ export async function registerRoutes(
     const admin = await requireAdmin(req, reply, ctx);
     if (!admin) return;
     // Independent — one wave instead of three chained waits
-    const [snap, workerIds, workerStats, nodes, redisOk] = await Promise.all([
+    const [snap, workerIds, workerStats, nodes, health] = await Promise.all([
       doctorSnapshot(ctx.db),
       ctx.worker.listActiveBotIdsAsync(),
       ctx.worker.getFleetStats(),
       ctx.worker.listFleetNodes().catch(() => []),
-      ctx.db.ping().then(
-        () => true,
-        () => false,
-      ),
+      ctx.db.pingHealth().catch(() => ({
+        dbOk: false,
+        redisConfigured: Boolean(ctx.db.hasRedis),
+        redisOk: false,
+      })),
     ]);
     return {
       snapshot: snap,
@@ -3038,7 +3031,9 @@ export async function registerRoutes(
       nodes,
       nodesOnline: nodes.filter((n) => n.online && !n.fenced).length,
       nodesTotal: nodes.length,
-      redisOk,
+      dbOk: health.dbOk,
+      redisConfigured: health.redisConfigured,
+      redisOk: health.redisOk,
       uptimeSec: Math.floor(process.uptime()),
       node: process.version,
       safeConfig: {

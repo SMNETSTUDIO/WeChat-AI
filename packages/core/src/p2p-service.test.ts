@@ -13,7 +13,8 @@ import {
 } from "@wechat-ai/db";
 import { P2PService, isP2PCommand, parseAtUsername } from "./p2p-service.js";
 
-const redisUrl = process.env.REDIS_URL ?? "redis://127.0.0.1:6379";
+const databaseUrl = process.env.DATABASE_URL ?? "pglite://memory";
+const redisUrl = process.env.REDIS_URL ?? "";
 
 describe("P2P parse helpers", () => {
   it("parses whole-message @username only", () => {
@@ -38,11 +39,11 @@ describe("P2PService (Redis)", () => {
   ) {
     let db;
     try {
-      db = openDatabase(redisUrl);
+      db = openDatabase({ databaseUrl, redisUrl });
       await Promise.race([
         db.ping(),
         new Promise((_, rej) =>
-          setTimeout(() => rej(new Error("timeout")), 2500),
+          setTimeout(() => rej(new Error("timeout")), 15000),
         ),
       ]);
     } catch {

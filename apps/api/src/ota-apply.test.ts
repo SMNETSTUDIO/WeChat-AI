@@ -2,72 +2,25 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { describe, it } from "node:test";
+import { after, describe, it } from "node:test";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import {
-  K,
   buildReleaseMeta,
+  getWorkerUpdateStatus,
+  openDatabase,
+  publishRelease,
   putBlobChunks,
   signReleaseMeta,
-  type Db,
   type NodeUpdateJob,
-  type NodeUpdateStatus,
   type ReleaseMeta,
 } from "@wechat-ai/db";
 import { applyOtaJob, scanLocalOtaHashes } from "./ota-apply.js";
 
-function createFakeOtaDb() {
-  const strings = new Map<string, string>();
-  const buffers = new Map<string, Buffer>();
-  const db = {
-    async getJson<T>(key: string): Promise<T | null> {
-      const raw = strings.get(key);
-      return raw ? (JSON.parse(raw) as T) : null;
-    },
-    async setJson(key: string, val: unknown): Promise<void> {
-      strings.set(key, JSON.stringify(val));
-    },
-    async del(...keys: string[]): Promise<void> {
-      for (const k of keys) {
-        strings.delete(k);
-        buffers.delete(k);
-      }
-    },
-    redis: {
-      async exists(key: string): Promise<number> {
-        return strings.has(key) || buffers.has(key) ? 1 : 0;
-      },
-      pipeline() {
-        const ops: Array<() => [null, unknown]> = [];
-        const pipe = {
-          set(key: string, val: Buffer) {
-            ops.push(() => {
-              buffers.set(key, Buffer.from(val));
-              return [null, "OK"];
-            });
-            return pipe;
-          },
-          getBuffer(key: string) {
-            ops.push(() => [null, buffers.get(key) ?? null]);
-            return pipe;
-          },
-          async exec() {
-            return ops.map((fn) => fn());
-          },
-        };
-        return pipe;
-      },
-    },
-  };
+function createFakeOtaDb(db: ReturnType<typeof openDatabase>) {
   return {
-    db: db as unknown as Db,
-    getStatus: (workerId: string): NodeUpdateStatus | null => {
-      const raw = strings.get(K.workerUpdateStatus(workerId));
-      return raw ? (JSON.parse(raw) as NodeUpdateStatus) : null;
-    },
-    setMeta: (meta: ReleaseMeta) => {
-      strings.set(K.releaseMeta(meta.version), JSON.stringify(meta));
-    },
+    db,
+    getStatus: (workerId: string) => getWorkerUpdateStatus(db, workerId),
+    setMeta: (meta: ReleaseMeta) => publishRelease(db, meta),
   };
 }
 
@@ -142,6 +95,11 @@ describe("ota-apply applyOtaJob security and apply", () => {
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
   const pubPem = publicKey.export({ type: "spki", format: "pem" }).toString();
   const privPem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+  const sharedDb = openDatabase({ databaseUrl: "pglite://memory", redisUrl: "" });
+
+  after(async () => {
+    await sharedDb.close();
+  });
 
   async function seedSignedRelease(fake: ReturnType<typeof createFakeOtaDb>, content = "export const v = 2;\n") {
     const data = Buffer.from(content, "utf8");
@@ -153,13 +111,13 @@ describe("ota-apply applyOtaJob security and apply", () => {
       createdBy: "ci",
     });
     meta.signature = signReleaseMeta(meta, privPem);
-    fake.setMeta(meta);
+    await fake.setMeta(meta);
     return meta;
   }
 
   it("rejects when signingPubkey is missing", async () => {
     const root = makeFakeRepo();
-    const fake = createFakeOtaDb();
+    const fake = createFakeOtaDb(sharedDb);
     try {
       await seedSignedRelease(fake);
       const res = await applyOtaJob(
@@ -174,7 +132,7 @@ describe("ota-apply applyOtaJob security and apply", () => {
         makeJob(),
       );
       assert.equal(res, "failed");
-      assert.equal(fake.getStatus("w1")?.error, "ota_signing_pubkey_missing");
+      assert.equal((await fake.getStatus("w1"))?.error, "ota_signing_pubkey_missing");
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
@@ -182,10 +140,10 @@ describe("ota-apply applyOtaJob security and apply", () => {
 
   it("rejects unsigned and tampered releases", async () => {
     const root = makeFakeRepo();
-    const fake = createFakeOtaDb();
+    const fake = createFakeOtaDb(sharedDb);
     try {
       const meta = await seedSignedRelease(fake);
-      fake.setMeta({ ...meta, signature: undefined });
+      await fake.setMeta({ ...meta, signature: undefined });
       assert.equal(
         await applyOtaJob(
           {
@@ -201,9 +159,9 @@ describe("ota-apply applyOtaJob security and apply", () => {
         ),
         "failed",
       );
-      assert.equal(fake.getStatus("w1")?.error, "release_signature_invalid");
+      assert.equal((await fake.getStatus("w1"))?.error, "release_signature_invalid");
 
-      fake.setMeta({ ...meta, packSha256: "0".repeat(64) });
+      await fake.setMeta({ ...meta, packSha256: "0".repeat(64) });
       assert.equal(
         await applyOtaJob(
           {
@@ -219,7 +177,7 @@ describe("ota-apply applyOtaJob security and apply", () => {
         ),
         "failed",
       );
-      assert.equal(fake.getStatus("w1")?.error, "release_pack_sha256_mismatch");
+      assert.equal((await fake.getStatus("w1"))?.error, "release_pack_sha256_mismatch");
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
@@ -227,7 +185,7 @@ describe("ota-apply applyOtaJob security and apply", () => {
 
   it("rejects stagingDir escaping repository root", async () => {
     const root = makeFakeRepo();
-    const fake = createFakeOtaDb();
+    const fake = createFakeOtaDb(sharedDb);
     try {
       await seedSignedRelease(fake);
       const res = await applyOtaJob(
@@ -243,7 +201,7 @@ describe("ota-apply applyOtaJob security and apply", () => {
         makeJob(),
       );
       assert.equal(res, "failed");
-      assert.equal(fake.getStatus("w1")?.error, "staging_dir_outside_repo");
+      assert.equal((await fake.getStatus("w1"))?.error, "staging_dir_outside_repo");
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
@@ -251,7 +209,7 @@ describe("ota-apply applyOtaJob security and apply", () => {
 
   it("applies a valid Ed25519-signed release and invokes beforeRestart", async () => {
     const root = makeFakeRepo();
-    const fake = createFakeOtaDb();
+    const fake = createFakeOtaDb(sharedDb);
     let restarted = false;
     try {
       await seedSignedRelease(fake, "export const v = 2;\n");
@@ -280,7 +238,7 @@ describe("ota-apply applyOtaJob security and apply", () => {
         fs.readFileSync(path.join(root, ".wa-version"), "utf8").trim(),
         "1.0.1",
       );
-      assert.equal(fake.getStatus("w1")?.phase, "restarting");
+      assert.equal((await fake.getStatus("w1"))?.phase, "restarting");
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
