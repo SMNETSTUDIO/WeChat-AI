@@ -1,6 +1,6 @@
 /**
  * Offline acceptance gate: typecheck + unit tests + CF worker sync/tests + structural checks.
- * Live Redis seed/diag runs automatically only when REDIS_URL is configured.
+ * Live PostgreSQL seed/diag runs automatically only when DATABASE_URL is configured.
  */
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";

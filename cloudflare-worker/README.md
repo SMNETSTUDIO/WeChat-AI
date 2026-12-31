@@ -34,7 +34,7 @@ DevTools 看 `/api/v1/...` 的 TTFB 应接近直连源站。
               ├─► http://node1:8787
               ├─► http://node2:8787
               └─► …
-                     └── 共享 REDIS_URL
+                     └── 共享 DATABASE_URL + REDIS_URL（任意自建或云托管 Redis/Valkey 服务）
 ```
 
 ## 方式 A：Cloudflare 控制台（Hello World，推荐上手）
@@ -137,7 +137,7 @@ curl -s https://你的主域名/ | head -n 40
 ### 本地调试
 
 ```bash
-# 终端 1/2：两台源站（不同端口，同一 REDIS_URL）
+# 终端 1/2：两台源站（不同端口，同一 DATABASE_URL 和 REDIS_URL）
 # 终端 3：
 npx wrangler dev --var ORIGINS:http://127.0.0.1:8787,http://127.0.0.1:8788
 ```
@@ -172,7 +172,7 @@ WORKER_ID=node-01   # 每机唯一
 
 ## 扩缩容
 
-1. 新机器 `docker run` 同镜像，配同一 `REDIS_URL` / `PUBLIC_BASE_URL`，唯一 `WORKER_ID`  
+1. 新机器 `docker run` 同镜像，配同一 `DATABASE_URL` / `REDIS_URL`（任意自建或云托管 Redis/Valkey 服务） / `PUBLIC_BASE_URL`，唯一 `WORKER_ID`  
 2. 更新 Worker `ORIGINS` 并 `wrangler deploy`  
 3. 管理后台 **节点** 页应出现新 `WORKER_ID` 心跳  
 

@@ -15,8 +15,9 @@
 
 ```env
 DATABASE_URL=postgresql://wechat_ai:密码@127.0.0.1:5432/wechat_ai
-# 可选：Redis 仅用于 L2 缓存与多节点协调；单机部署可留空
-# REDIS_URL=rediss://default:密码@xxxx.upstash.io:6379
+# 可选：Redis 仅用于 L2 缓存与多节点协调（任意 Redis/Valkey 兼容服务）；单机部署可留空
+# REDIS_URL=redis://:密码@127.0.0.1:6379
+# 若使用需 TLS 的云托管 Redis，请改用 rediss:// 协议
 LLM_API_KEY=...
 LLM_BASE_URL=...
 LLM_MODEL=...
@@ -278,10 +279,11 @@ API 与 iLink Worker **同进程**（单镜像 / 单容器）。
 
 | 现象 | 处理 |
 |------|------|
-| Redis Connection closed / 占位符 | 填真实 Upstash `rediss://` URL |
+| PostgreSQL 连接失败 / `ECONNREFUSED` | 检查 `DATABASE_URL`、PG 服务状态与云托管 SSL 参数（`PG_SSL=true`） |
+| Redis Connection closed / 占位符 | 确认协议是 `redis://` 或 TLS `rediss://`（支持任意 Redis/Valkey 兼容服务），或单机留空 `REDIS_URL` 退回内存模式 |
 | OAuth redirect_uri mismatch | 控制台回调与 `.env` 一致 |
 | OAuth userinfo 失败 | 确认 scope `openid profile`（已默认） |
-| 无管理员 | 清空 Redis 用户或设置 `LINUXDO_ADMIN_IDS` 后重登 |
+| 无管理员 | 清空 PostgreSQL `users` 表或设置 `LINUXDO_ADMIN_IDS` 后重登 |
 | 微信 session expired | 在用户中心删除机器人后重新扫码 |
 | 无 AI 回复 | 检查 LLM_API_KEY、用户是否批准 |
 | `at capacity` / 部分 bot 不 poll | 调高 `MAX_BOTS_PER_WORKER` |
@@ -290,17 +292,16 @@ API 与 iLink Worker **同进程**（单镜像 / 单容器）。
 | chatflow `http_blocked` | 目标域名不在 tools host / `CHATFLOW_HTTP_ALLOWLIST`；或命中内网段（报文里带 `private host blocked` 与原因）；或重定向跳进内网 |
 | chatflow http 节点全部 `resolves to ...` 被拦 | 本机 DNS 在劫持解析（把所有域名答成 CGNAT/`198.18` 之类占位地址）。先 `nslookup` 确认，再排查 resolver，不要直接放宽白名单 |
 | chatflow `search_disabled` | 人设未开搜索，或 `WEB_SEARCH_ENABLED` / TOOLS 未配 |
-| `/health/ready` 503 但 Redis 正常 | tools 网关不可达（见 §2.5） |
+| `/health/ready` 503 但 PostgreSQL 正常 | tools 网关不可达（见 §2.5） |
 
 ## 6. 备份
 
-- Upstash：控制台备份 / 导出（按套餐）
-- Redis `wa:bot:{id}:creds`（Bot token，敏感）
-- `.env`（勿提交 Git）
+- PostgreSQL：`pg_dump "$DATABASE_URL"` 或托管 PG 控制台快照（含 `bot_credentials` 加密 Bot token 及全部业务表）
+- `.env`（勿提交 Git，含加密与会话密钥）
 
 ## 7. 文档
 
-- Upstash：`docs/upstash-redis.md`
+- 存储配置（PostgreSQL & 可选 Redis）：`docs/storage.md`
 - OAuth：`docs/oauth-linuxdo.md`
 - API：`docs/admin-api.md`
 - AI 网关（主站↔HF 契约）：`docs/ai-gateway.md`

@@ -1,7 +1,7 @@
 /**
  * Admin live activity bus: in-process listeners + Redis Pub/Sub fan-in.
  *
- * redis.cmd samples stay local (never LPUSH) to avoid Upstash recursion.
+ * redis.cmd samples stay local (never LPUSH) to avoid remote Redis recursion.
  * Important domain events (message / worker / llm) may PUBLISH + optional backlog.
  */
 import { randomUUID } from "node:crypto";

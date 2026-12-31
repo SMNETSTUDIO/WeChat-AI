@@ -12,7 +12,7 @@
 | 默认 API `private, no-store` | `apps/api/src/routes.ts` `onSend` |
 | CORS 白名单 | `CORS_ORIGINS` + `PUBLIC_BASE_URL` |
 
-**本阶段不上 R2**；公开表情仍由源站 Redis blob 提供，靠边缘长缓存降压。
+**本阶段不上 R2**；公开表情仍由源站 PostgreSQL blob（可选 Redis 缓存）提供，靠边缘长缓存降压。
 
 ---
 
@@ -170,7 +170,7 @@ Dashboard → Caching → Cache Analytics 可看 HIT 率。
 - 若 Nginx 仅 TLS 终结再反代 Node：  
   - 转发 `Host`、`X-Forwarded-Proto`、`CF-Connecting-IP`  
   - **不要**强行剥掉 `Accept-Encoding` 导致双重压缩混乱  
-- 源站健康检查：`GET /health`（进程）或 `GET /health/ready`（含 Redis，推荐给 LB）  
+- 源站健康检查：`GET /health`（进程）或 `GET /health/ready`（含 PostgreSQL，推荐给 LB）  
 - 应用侧 `PUBLIC_BASE_URL` 始终为主域名；源站 IP 不必暴露在后台 UI
 ---
 

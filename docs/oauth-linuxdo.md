@@ -24,7 +24,9 @@ LINUXDO_CLIENT_ID=...
 LINUXDO_CLIENT_SECRET=...
 LINUXDO_REDIRECT_URI=http://127.0.0.1:8787/api/v1/auth/callback
 LINUXDO_ADMIN_IDS=你的LINUXDO数字ID,你的用户名
-REDIS_URL=redis://:密码@远端:6379/0
+DATABASE_URL=postgresql://wechat_ai:密码@127.0.0.1:5432/wechat_ai
+# 可选（单机可留空；多节点建议配置任意 Redis/Valkey 兼容服务）
+# REDIS_URL=redis://:密码@远端:6379/0
 PUBLIC_BASE_URL=http://127.0.0.1:8787
 ```
 
@@ -47,8 +49,8 @@ LINUXDO_AUTH_ENABLED=false
 > 前端按钮可能不会立即消失。此接口现在返回 `no-store`，但请确保已重启进程、
 > 并清除 Cloudflare 边缘缓存（`/api/v1/auth/config` 曾允许最长 5 分钟缓存）。
 >
-> **`linuxdoAuthEnabled` 是运行时设置**：`/admin → 设置` 页面存到 Redis 的
-> 覆盖值会**优先于 `.env`**。若曾在该页把开关切到 `true`（或 Redis 残留旧值），
+> **`linuxdoAuthEnabled` 是运行时设置**：`/admin → 设置` 页面存到 PostgreSQL（`system_settings`）的
+> 覆盖值会**优先于 `.env`**。若曾在该页把开关切到 `true`（或数据库中残留旧覆盖值），
 > 需回到 `/admin → 设置` 把它关闭（或「重置全部设置」），`.env` 的
 > `LINUXDO_AUTH_ENABLED=false` 才会生效。
 
@@ -84,7 +86,7 @@ LINUXDO_ADMIN_IDS=             # 留空，交给 FIRST_USER_IS_ADMIN 引导
 
 1. 用户访问 `/app` → 可用 **用户名密码** 登录，或点「LINUX DO 登录」
 2. LINUX DO 跳转 `connect.linux.do` 授权（scope：`openid profile`）
-3. 回调 `/api/v1/auth/callback` 写 Redis session cookie  
+3. 回调 `/api/v1/auth/callback` 写会话 cookie（会话存于 PostgreSQL + 可选 Redis L2 缓存）  
    - **OAuth 新用户不需要邀请码**（与本地注册不同）
 4. 本地注册：需好友分享的一次性邀请码/链接（`/app?invite=CODE`），成功后同样写 session cookie
 5. 普通用户：管理自己的机器人（添加/删除、批准 peer、分配人设）、生成邀请

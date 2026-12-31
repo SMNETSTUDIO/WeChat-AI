@@ -1153,7 +1153,7 @@ export class BotWorkerManager {
       return;
     }
     const ids = active.map((b) => b.id);
-    // Batch credential + pause checks (2 RTTs) instead of 2N sequential Upstash calls
+    // Batch credential + pause checks (2 RTTs) instead of 2N sequential remote Redis calls
     const [tokenMap, pausedFlags] = await Promise.all([
       hasBotCredentialsMany(this.opts.db, ids),
       this.opts.db.existsMany(ids.map((id) => K.botPaused(id))),

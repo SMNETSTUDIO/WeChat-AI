@@ -4,8 +4,8 @@
 
 **自托管微信角色扮演对话服务** · Self-hosted WeChat roleplay chatbot service
 
-直连腾讯 **iLink**，数据存 **远端 Redis**，登录用 **LINUX DO OAuth**。
-Connects directly to Tencent **iLink**, stores data in **remote Redis**, and authenticates via **LINUX DO OAuth**.
+直连腾讯 **iLink**，数据存 **PostgreSQL**（支持可选 Redis 缓存，不限平台），登录用 **LINUX DO OAuth**。
+Connects directly to Tencent **iLink**, stores data in **PostgreSQL** (with optional provider-agnostic Redis cache), and authenticates via **LINUX DO OAuth**.
 
 [功能 Features](#功能-features) · [架构 Architecture](#架构-architecture) · [快速开始 Quick Start](#快速开始-quick-start) · [文档 Docs](#文档-docs) · [许可证 License](#许可证-license)
 
@@ -28,7 +28,7 @@ Connects directly to Tencent **iLink**, stores data in **remote Redis**, and aut
 | 输入状态指示（getconfig + sendtyping，回复送达即消失） | Typing indicator (getconfig + sendtyping, disappears when reply is delivered) |
 | 入站图片理解（`VISION_ENABLED`，默认关闭；caption 模式人设模型无需视觉） | Inbound image understanding (`VISION_ENABLED`, off by default; `caption` mode needs no vision-capable roleplay model) |
 | 入站语音转写（微信自带转写，默认开启） | Inbound voice transcription (WeChat built-in STT, on by default) |
-| 远端 Redis 存储（bot token 与表情包均在 Redis） | Remote Redis storage (bot tokens & stickers in Redis) |
+| PostgreSQL 持久化（Bot Token 加密存储、表情包 BYTEA）+ 可选 Redis 缓存（不限平台，单机可不配） | PostgreSQL persistence (encrypted bot tokens & sticker BYTEA) + optional Redis cache (provider-agnostic, optional on single-node) |
 | OpenAI 兼容 LLM + 按日 Token 统计 | OpenAI-compatible LLM + daily token stats |
 | 用户自定义模型 + 联网搜索（经 HF 工具网关出站，主站不直连用户 API） | User custom models + web search (egress only via HF tools gateway) |
 | Chatflow：可视化编排（`/chatflow`），人设可选 prompt / chatflow 模式 | Chatflow: visual orchestration (`/chatflow`), personas support prompt / chatflow mode |
@@ -41,8 +41,8 @@ Connects directly to Tencent **iLink**, stores data in **remote Redis**, and aut
 微信用户 ──► 腾讯 iLink ──► 本系统多节点 (收消息 / 人设+记忆 / LLM / 回消息)
 WeChat user ──► Tencent iLink ──► multi-node system (receive / persona+memory / LLM / reply)
 
-浏览器 ──► 主域名 CF Worker LB ──► Node-1…N (同一镜像, 共享 Redis)
-Browser ──► main domain CF Worker LB ──► Node-1…N (same image, shared Redis)
+浏览器 ──► 主域名 CF Worker LB ──► Node-1…N (同一镜像, 共享 PostgreSQL + 可选 Redis)
+Browser ──► main domain CF Worker LB ──► Node-1…N (same image, shared PostgreSQL + optional Redis)
 ```
 
 ## 快速开始 Quick Start
@@ -52,9 +52,11 @@ Browser ──► main domain CF Worker LB ──► Node-1…N (same image, sha
 ```bash
 pnpm install
 cp .env.example .env
-# 必填 Required: REDIS_URL（Upstash 用 rediss://）、LLM_API_KEY（平台）、LINUXDO_* 、LINUXDO_ADMIN_IDS
+# 必填 Required: DATABASE_URL（PostgreSQL）、LLM_API_KEY（平台）、LINUXDO_* 、LINUXDO_ADMIN_IDS
+# 可选 Optional: REDIS_URL（任意自建/云托管 Redis/Valkey，单机可留空）
 # 用户自定义 LLM / 联网搜索：部署 huggingface/wechat-ai-tools，配置 TOOLS_BASE_URL + TOOLS_API_KEY
 
+pnpm db:migrate
 pnpm db:seed
 pnpm diag
 pnpm dev
@@ -81,15 +83,15 @@ docker compose up -d --build
 
 ### 多节点 Multi-Node
 
-每台服务器运行**同一镜像**，共享同一个 Upstash Redis，用户只访问主域名。Cloudflare Worker 负责健康检查与轮询分流，源站地址只写在 Worker 的 `ORIGINS` 中。详见 / See `cloudflare-worker/README.md`。
+每台服务器运行**同一镜像**，共享同一个 PostgreSQL 与 Redis（任意自建或云托管 Redis/Valkey 兼容服务），用户只访问主域名。Cloudflare Worker 负责健康检查与轮询分流，源站地址只写在 Worker 的 `ORIGINS` 中。详见 / See `cloudflare-worker/README.md`。
 
-Each server runs the **same image**, shares one Upstash Redis; users only visit the main domain. A Cloudflare Worker handles health checks and round-robin, origin addresses live only in the Worker's `ORIGINS`.
+Each server runs the **same image**, shares one PostgreSQL database and Redis instance (any self-hosted or managed Redis/Valkey-compatible server); users only visit the main domain. A Cloudflare Worker handles health checks and round-robin, origin addresses live only in the Worker's `ORIGINS`.
 
 ## 文档 Docs
 
 | 文档 Doc | 内容 Content |
 |----------|-------------|
-| [docs/upstash-redis.md](docs/upstash-redis.md) | Upstash Redis 配置 Redis setup |
+| [docs/storage.md](docs/storage.md) | PostgreSQL 与可选 Redis 存储配置 Storage setup |
 | [docs/oauth-linuxdo.md](docs/oauth-linuxdo.md) | LINUX DO OAuth 配置 |
 | [docs/docker.md](docs/docker.md) | Docker / 多节点部署 Multi-node deploy |
 | [docs/cloudflare.md](docs/cloudflare.md) | Cloudflare 缓存 Cache |
@@ -105,7 +107,7 @@ Each server runs the **same image**, shares one Upstash Redis; users only visit 
 ```
 apps/api           # REST + iLink worker + Admin/App/Chatflow UI (public/*.html)
 packages/ilink     # iLink HTTP 客户端 iLink HTTP client
-packages/db        # Redis 仓储 / seed / 人设与模型连接 Redis repos / seed
+packages/db        # PostgreSQL 仓储 / 可选 Redis 缓存 / 迁移 PG repos / optional Redis cache / migrations
 packages/llm       # OpenAI 兼容 chat + tools 网关客户端
 packages/core      # 会话、人设、记忆、路由、chatflow 引擎
 huggingface/       # wechat-ai-tools：唯一外网 AI/搜索出口（可独立部署）

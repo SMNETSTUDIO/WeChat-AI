@@ -29,7 +29,9 @@ export function isPlaceholderRedisUrl(url: string | undefined | null): boolean {
 }
 
 /**
- * Build ioredis options for local Redis or Upstash (rediss:// TLS).
+ * Build ioredis options for any Redis/Valkey-compatible server (local,
+ * self-hosted, or managed TLS via rediss://; auto-upgrades upstash.io URLs to
+ * TLS/IPv4 for convenience).
  */
 export function buildRedisOptions(redisUrl: string): {
   url: string;

@@ -601,7 +601,7 @@ export class ChatService {
       return { kind: "reject", text: this.opts.noPersonaReply };
     }
 
-    // Parallelize independent Redis reads (critical on remote Redis / Upstash)
+    // Parallelize independent reads (critical on remote Redis / high-RTT networks)
     const [systemPrompt, rawHistory, memories, owner] = await Promise.all([
       getPublishedPrompt(this.db, persona.id),
       listRecentMessages(

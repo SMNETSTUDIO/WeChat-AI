@@ -55,7 +55,7 @@ WEB_SEARCH_MAX_RESULTS=5          # 默认条数；search 节点可用 max_resul
 ```
 
 以上都是**默认值**：`/admin` → 设置 → 「Chatflow」「联网搜索与工具网关」可直接改，
-覆盖存 Redis，各节点 5 秒内生效，无需重启。详见 `docs/runtime-settings.md`。
+覆盖存 PostgreSQL（`system_settings`），各节点 5 秒内生效，无需重启。详见 `docs/runtime-settings.md`。
 
 ## http 节点的出站边界
 

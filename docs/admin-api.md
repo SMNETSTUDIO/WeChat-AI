@@ -1,4 +1,4 @@
-# API 概览（Redis + LINUX DO OAuth）
+# API 概览（PostgreSQL + 可选 Redis + LINUX DO OAuth）
 
 Base: `http://127.0.0.1:8787`  
 Auth: **Cookie 会话**（OAuth 登录后 `wa_session`），`credentials: include`
@@ -34,7 +34,7 @@ Auth: **Cookie 会话**（OAuth 登录后 `wa_session`），`credentials: includ
 | POST | `/api/v1/me/bots/login/start` | 扫码添加机器人（新建 botId） |
 | POST | `/api/v1/me/bots/:botId/relogin/start` | **重新扫码绑定**（更新 token，保留 peers/记忆/分配） |
 | GET | `/api/v1/me/bots/login/:sessionId` | 扫码状态 |
-| DELETE | `/api/v1/me/bots/:botId` | 删除自己的机器人（含 Redis token） |
+| DELETE | `/api/v1/me/bots/:botId` | 删除自己的机器人（含 Bot token） |
 | GET | `/api/v1/me/peers` | 私聊用户 |
 | POST | `/api/v1/me/peers/approve` | 批准 |
 | PUT | `/api/v1/me/assignments` | 分配人设（须在库中） |
@@ -74,7 +74,7 @@ Auth: **Cookie 会话**（OAuth 登录后 `wa_session`），`credentials: includ
 
 ## 网页试聊
 
-不经微信，在 `/app` 内限量体验公开/可用人设。计入用户 Token 用量；会话存 Redis TTL。
+不经微信，在 `/app` 内限量体验公开/可用人设。计入用户 Token 用量；会话存 PostgreSQL（`try_chat_sessions`，带过期清理）。
 
 | Method | Path | 说明 |
 |--------|------|------|
@@ -90,7 +90,7 @@ Auth: **Cookie 会话**（OAuth 登录后 `wa_session`），`credentials: includ
 
 | Method | Path | 说明 |
 |--------|------|------|
-| GET | `/api/v1/admin/dashboard` | 仪表盘 + 今日 Token + **全舰队** workerStats + nodes 摘要 + Redis |
+| GET | `/api/v1/admin/dashboard` | 仪表盘 + 今日 Token + **全舰队** workerStats + nodes 摘要 + PostgreSQL / Redis 状态 |
 | GET | `/api/v1/admin/system` | 系统健康 / doctor / **全舰队** workerStats / nodes 摘要 |
 | GET | `/api/v1/admin/nodes` | **仅超管** 部署节点列表（含 fenced） |
 | POST | `/api/v1/admin/nodes/:workerId/force-offline` | **仅超管** 强制下线 |
@@ -119,17 +119,17 @@ Auth: **Cookie 会话**（OAuth 登录后 `wa_session`），`credentials: includ
 
 > **超管**：仍为管理员的用户中 `created_at` 最早者（系统首位管理员）。对超管的撤销管理 / 封禁 / 删除一律拒绝（`cannot_revoke_super_admin` / `cannot_ban_super_admin` / `cannot_delete_super_admin`）。
 | GET | `/api/v1/admin/settings/invites` | 邀请策略（配额窗口小时 / 每窗口上限 / TTL / pending） |
-| PATCH | `/api/v1/admin/settings/invites` | 更新邀请策略（Redis 覆盖 env 默认） |
+| PATCH | `/api/v1/admin/settings/invites` | 更新邀请策略（PostgreSQL 覆盖 env 默认） |
 | GET | `/api/v1/admin/settings/runtime` | **仅超管** 运行时配置：分组 + 全部项（当前值 / env 默认 / 是否已覆盖 / 是否需重启）+ 警告 |
-| PATCH | `/api/v1/admin/settings/runtime` | **仅超管** `{ patch: {key: value}, reset: [key] }` 写 Redis 覆盖 |
+| PATCH | `/api/v1/admin/settings/runtime` | **仅超管** `{ patch: {key: value}, reset: [key] }` 写 PostgreSQL 覆盖 |
 | POST | `/api/v1/admin/settings/runtime/reset` | **仅超管** 删除全部覆盖，回到 `.env` |
 
-> 运行时配置详见 [`docs/runtime-settings.md`](./runtime-settings.md)：`.env` 是默认值，Redis 存覆盖，各节点 5 秒内同步。密钥字段 GET 只返回掩码；PATCH 传空 = 不改，传 `-` = 清空。
+> 运行时配置详见 [`docs/runtime-settings.md`](./runtime-settings.md)：`.env` 是默认值，PostgreSQL（`system_settings`）存覆盖，各节点 5 秒内同步。密钥字段 GET 只返回掩码；PATCH 传空 = 不改，传 `-` = 清空。
 | GET | `/api/v1/admin/bots` | 全部机器人（owner、worker、hasToken、peer 计数；前端分页，后端批量读） |
 | GET | `/api/v1/admin/bots/:botId` | 机器人详情 + peers |
 | PATCH | `/api/v1/admin/bots/:botId` | 改名 / `{ status: active\|inactive }` 启停 |
 | POST | `/api/v1/admin/bots/:botId/stop-worker` | **仅超管** 停止 Worker 轮询 |
-| POST | `/api/v1/admin/bots/:botId/start-worker` | **仅超管** 启动/重启 Worker（需已有 Redis token） |
+| POST | `/api/v1/admin/bots/:botId/start-worker` | **仅超管** 启动/重启 Worker（需已有 Bot token） |
 | DELETE | `/api/v1/admin/bots/:botId` | 删除机器人 |
 | GET | `/api/v1/admin/bots/:botId/send-targets` | **仅超管** 该 bot 的 peers + `hasContextToken`（广播勾选） |
 | POST | `/api/v1/admin/broadcast` | **仅超管** 创建广播任务或 `preview:true` 仅预估人数 |
@@ -158,7 +158,7 @@ Auth: **Cookie 会话**（OAuth 登录后 `wa_session`），`credentials: includ
 
 ### 表情包广场 / 回图
 
-- **元数据 + 图片二进制均在 Redis**（`wa:sticker:{id}` / `wa:sticker:{id}:blob`）。
+- **元数据 + 图片二进制均在 PostgreSQL**（`stickers` / `sticker_blobs`；可选 Redis L2 缓存）。
 - Meta 含 **`content_hash`**（blob sha256 前缀）；换图会更新 hash，CDN 用 `?v=` 缓存破坏。
 - **公开已审图**可走无登录 `GET /cdn/s/:id?v=hash`（`public, max-age=31536000, immutable`），供 Cloudflare 边缘缓存。
 - **公开投稿必须管理员审核**（`pending` → `approve` 后进广场与 CDN）；私有仅作者 bot 可用。
@@ -181,7 +181,7 @@ Auth: **Cookie 会话**（OAuth 登录后 `wa_session`），`credentials: includ
 - **仅纯文本**；不经 LLM、不写短期对话 / 长期记忆。
 - **必须有 `context_token`**（peer 曾给该 bot 发过消息）；无 token 的目标在展开时跳过。
 - **不按批准过滤**：未批准但可触达的 peer 也会进入队列。
-- 异步任务：`POST` 只写 Redis job；Worker 进程内 `BroadcastRunner` 限速发送（`BROADCAST_INTERVAL_MS`，默认 200ms；生产可调到 50–100ms 加速，注意 iLink 限流）。
+- 异步任务：`POST` 写入 PostgreSQL（`broadcast_jobs`）；Worker 进程内 `BroadcastRunner` 限速发送（`BROADCAST_INTERVAL_MS`，默认 200ms；生产可调到 50–100ms 加速，注意 iLink 限流）。
 - `scope`：
   - `all_bots` — 全部机器人下可触达 peer
   - `bots` — `botIds[]` 指定机器人
@@ -235,7 +235,7 @@ Redis 心跳注册的**部署进程**（多机时每台一条），**不包含**
 后台「节点」页 → **负载权重**列 → 滑杆 / 预设 / 手填百分比，保存前可预览各节点调整后的目标 bot 数。
 
 - **相对值**：在线节点按各自权重占比分摊 `wa:bots:pollable`。A=200%、B=100% → 2:1；两个节点都是 200% 与都是 100% 等价。
-- **范围** 0–500，默认 100。写入 100 等同删除覆盖（`wa:workers:weights` 只保存真正调过的节点）。
+- **范围** 0–500，默认 100。写入 100 等同删除覆盖（`worker_weights` 表只保存真正调过的节点）。
 - **0% = 腾空**：节点保持在线心跳、继续处理 HTTP，但不再认领 bot，并会把已持有的租约全部释放（此时忽略 `REBALANCE_SLACK`，能真正归零）。与「强制下线」不同：不写 fence，改回非 0 即刻恢复。
 - **上限仍然生效**：实际数量取 `min(权重份额, MAX_BOTS_PER_WORKER)`。权重只在容量内重新分配，不能突破单进程上限。
 - **单节点例外**：只有一个在线节点时它拿全部（权重是节点之间的比例）。全舰队都设 0% 时退化为均分，避免所有 bot 停止轮询。
@@ -243,24 +243,22 @@ Redis 心跳注册的**部署进程**（多机时每台一条），**不包含**
 
 #### 存储与自动清理
 
-存储在 Redis，不进 env，节点重启不丢失。两个 hash 分开写，互不干扰：
+存储在 PostgreSQL `worker_weights` 表，不进 env，节点重启不丢失：
 
-| Key | 内容 | 写入方 |
+| 列 | 内容 | 写入方 |
 |-----|------|--------|
-| `wa:workers:weights` | `workerId` → JSON `{ percent, updatedAt, byUserId, byUsername }` | 仅管理员操作 |
-| `wa:workers:weights:seen` | `workerId` → 最后一次确认存活的 ISO 时间 | 仅 GC |
-
-> 拆成两个 hash 是必需的：GC 若为了盖时间戳而回写整条权重记录，会把管理员同一时刻的改动覆盖掉（read-modify-write 丢失更新）。
+| `worker_id` / `percent` / `updated_at` / `by_user_id` / `by_username` | 管理员覆盖的节点权重 | 仅管理员操作 |
+| `last_seen_at` | 最后一次确认存活的 ISO 时间 | 仅 GC |
 
 **节点消失后权重会自动删除**，无需人工干预：
 
 - 判活以心跳 meta（`wa:worker:<id>`，TTL `WORKER_STALE_SEC`）为准，不看时间戳——所有版本的进程都会写 meta，因此 OTA 混版滚动期间旧版本节点不会被误判为消失。
-- 任一在线节点每 5 分钟扫一次（`HSET`/`HDEL` 幂等，多节点并发无害），给还活着的节点刷新时间戳，给已消失且超过宽限期的删除记录，并顺带清掉没有对应权重的孤儿时间戳。权重 hash 为空时完全不产生 Redis 调用。
+- 任一在线节点每 5 分钟扫一次（幂等，多节点并发无害），给还活着的节点刷新 `last_seen_at`，给已消失且超过宽限期的删除记录。权重表为空时几乎不产生额外开销。
 - 宽限期 `WORKER_WEIGHT_TTL_SEC`（默认 3600 秒，下限 60 秒）必须长于一次重启 / OTA 应用，否则每次发版都会重置调节。
 - **已封锁（force-offline）节点永不过期**：封锁是临时的，解除后权重仍在。
 - 「立即清理权重」按钮跳过宽限期，立刻删除所有无心跳且未封锁节点的权重（`POST /admin/nodes/weights/prune`）。
 
-> **注意**：未在环境变量固定 `WORKER_ID` 时，进程每次重启都会生成新的随机 ID（`w_<host>_<pid>_<rand>`），权重不会跟随到新 ID——这也正是必须自动清理的原因，否则 hash 会随重启次数无限增长。需要权重长期生效，请为每个节点固定 `WORKER_ID`。
+> **注意**：未在环境变量固定 `WORKER_ID` 时，进程每次重启都会生成新的随机 ID（`w_<host>_<pid>_<rand>`），权重不会跟随到新 ID——这也正是必须自动清理的原因，否则记录会随重启次数无限增长。需要权重长期生效，请为每个节点固定 `WORKER_ID`。
 
 ### OTA 发布与节点更新（仅超管）
 
@@ -277,4 +275,4 @@ Redis 心跳注册的**部署进程**（多机时每台一条），**不包含**
 CLI 打包：`pnpm release:pack` / `pnpm docker:build`（见 `docs/docker.md`）。  
 发布通道：`/admin` → 部署节点 → **上传通道包**（`files.json`，浏览器超管会话）→ 节点「更新」。
 
-另有公开探活：`GET /health`（进程）、`GET /health/ready`（含 Redis，供 LB）。
+另有公开探活：`GET /health`（进程）、`GET /health/ready`（检查 PostgreSQL 与已配置的 tools 网关，供 LB）。

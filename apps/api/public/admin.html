@@ -4332,7 +4332,7 @@
 
       <section id="stickers">
         <h1 class="page-title">表情包广场 · 审核</h1>
-        <p class="page-sub">用户投稿需审核；官方可直传自动通过 · Redis 持久 · 上传自动过滤恶意图</p>
+        <p class="page-sub">用户投稿需审核；官方可直传自动通过 · PostgreSQL 持久 · 上传自动过滤恶意图</p>
         <p class="page-meta" id="stickersMeta">—</p>
         <div class="panel collapsed" id="stickerFormPanel">
           <div class="collapsible-head" id="stickerFormToggle" role="button" tabindex="0" aria-expanded="false">
@@ -4537,7 +4537,7 @@
           <div class="panel-head">
             <div>
               <h3>Worker 运维</h3>
-              <p class="muted" style="margin:4px 0 0;font-size:13px">批量启停轮询（仅 active 且 Redis 有 token 的 bot 会启动）</p>
+              <p class="muted" style="margin:4px 0 0;font-size:13px">批量启停轮询（仅 active 且已保存 token 的 bot 会启动）</p>
             </div>
           </div>
           <div class="row-actions" style="margin-top:8px">
@@ -4612,7 +4612,7 @@
       <section id="settings">
         <h1 class="page-title">设置</h1>
         <p class="page-sub">
-          运行时配置。<code>.env</code> 提供默认值，这里的改动写入 Redis 并覆盖它；
+          运行时配置。<code>.env</code> 提供默认值，这里的改动写入 PostgreSQL 并覆盖它；
           留空/恢复默认即回到 <code>.env</code>。
         </p>
         <p class="page-meta" id="settingsMeta">—</p>
@@ -6375,7 +6375,7 @@
       };
     }
 
-    // ── 运行时配置（.env 提供默认值，Redis 存覆盖） ──
+    // ── 运行时配置（.env 提供默认值，PostgreSQL 存覆盖） ──
     const settingsState = {
       items: [],
       groups: [],
@@ -6698,7 +6698,7 @@
           if (restartKeys.length) {
             const ok = await confirmDialog(
               "包含需重启才生效的项",
-              `${restartKeys.join("、")} 会写入 Redis，但要重启进程后才会生效。继续保存？`,
+              `${restartKeys.join("、")} 会写入数据库，但要重启进程后才会生效。继续保存？`,
               { okText: "保存" },
             );
             if (!ok) return;
@@ -6722,7 +6722,7 @@
         withBusy($("settingsResetAll"), async () => {
           const ok = await confirmDialog(
             "全部恢复默认",
-            "将删除所有 Redis 覆盖，所有配置回到 .env 默认值。此操作作用于整个集群。",
+            "将删除所有运行时覆盖，所有配置回到 .env 默认值。此操作作用于整个集群。",
             { danger: true, okText: "全部恢复", requireText: "RESET" },
           );
           if (!ok) return;
@@ -8947,7 +8947,7 @@
       if (
         !(await WA.waConfirm({
           title: "发布 OTA 通道版本",
-          message: `版本：${version}\n文件数：${files.length}\n\n将上传到 Redis 并设为当前通道，之后可对节点点「更新」。`,
+          message: `版本：${version}\n文件数：${files.length}\n\n将上传到数据库并设为当前通道，之后可对节点点「更新」。`,
           okText: "发布",
         }))
       ) {
@@ -9101,7 +9101,7 @@
               : ""
           }
           <p class="muted" style="margin:0;font-size:12px">
-            权重保存在 Redis（<code>wa:workers:weights</code>），节点重启不丢失；节点消失
+            权重保存在 PostgreSQL（<code>worker_weights</code>），节点重启不丢失；节点消失
             ${esc(fmtDurationShort(payload.weightTtlSec || 3600))}后由舰队自动删除。
             注意：未在环境变量固定 <code>WORKER_ID</code> 时，进程每次重启都会换新 ID，权重不会跟随。
           </p>
@@ -9709,7 +9709,20 @@
           "workers",
           null,
         ],
-        ["Redis", d.redisOk ? "OK" : "ERR", d.redisOk ? "accent" : "warn", "system", null],
+        [
+          "PostgreSQL",
+          (d.dbOk !== undefined ? d.dbOk : d.redisOk) ? "OK" : "ERR",
+          (d.dbOk !== undefined ? d.dbOk : d.redisOk) ? "accent" : "warn",
+          "system",
+          null,
+        ],
+        [
+          "Redis 缓存",
+          d.redisConfigured === false ? "内存" : d.redisOk ? "OK" : "降级",
+          d.redisConfigured === false || d.redisOk ? "accent" : "warn",
+          "system",
+          null,
+        ],
       ]
         .map(([l, n, kind, goto, scroll]) => {
           const cls = kind === "accent" ? " accent" : kind === "warn" ? " warn" : "";

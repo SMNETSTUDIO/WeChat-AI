@@ -70,7 +70,7 @@
 ## G. 安全
 
 - [ ] 无 Token 访问 `/api/v1/*` 返回 401
-- [ ] Token 不出现在审计全文中；仅存 Redis `wa:bot:{id}:creds`
+- [ ] Token 不出现在审计全文中；仅存 PostgreSQL `bot_credentials` 表（加密存储）
 
 ## H. 用户对话（@LINUX DO）
 
