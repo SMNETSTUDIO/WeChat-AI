@@ -112,7 +112,6 @@ export type RuntimeSettingKey =
   // ota / node labels
   | "otaEnabled"
   | "otaAllowInstall"
-  | "otaStagingDir"
   | "nodeLabel"
   | "nodeRegion"
   // admin activity stream
@@ -994,13 +993,6 @@ export const SETTING_SPECS: SettingSpec[] = [
     label: "OTA 允许执行安装",
     type: "bool",
     hint: "锁文件/package.json 变化时才会触发 pnpm install",
-  },
-  {
-    key: "otaStagingDir",
-    env: "OTA_STAGING_DIR",
-    group: "ota",
-    label: "OTA 暂存目录",
-    type: "string",
   },
   { key: "nodeLabel", env: "NODE_LABEL", group: "ota", label: "节点标签", type: "string" },
   { key: "nodeRegion", env: "NODE_REGION", group: "ota", label: "节点区域", type: "string" },

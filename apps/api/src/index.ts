@@ -4,16 +4,26 @@ import { fileURLToPath } from "node:url";
 import Fastify from "fastify";
 import compress from "@fastify/compress";
 import { ChatService, TryChatService } from "@wechat-ai/core";
-import { openDatabase, seedPersonas, setRedisCommandHook } from "@wechat-ai/db";
+import {
+  applyCacheInvalidation,
+  K,
+  openDatabase,
+  seedPersonas,
+  setCacheInvalidationPublisher,
+  setRedisCommandHook,
+  type CacheInvalidationEvent,
+} from "@wechat-ai/db";
 import { LlmClient } from "@wechat-ai/llm";
 import { BotLoginSessionManager } from "./bot-login-sessions.js";
 import {
   CC_HTML_APP,
   CC_HTML_MARKETING,
   CC_OG,
+  CC_STATIC_ASSET,
   CDN_HTML_APP,
   CDN_HTML_MARKETING,
   CDN_OG,
+  CDN_STATIC_ASSET,
   ifNoneMatchHits,
   setPublicCache,
 } from "./cache-headers.js";
@@ -23,6 +33,7 @@ import { registerRoutes } from "./routes.js";
 import {
   buildFastifyOptions,
   registerRequestLogging,
+  registerSecurityHeaders,
 } from "./server-options.js";
 import { RuntimeConfigManager } from "./runtime-config.js";
 import {
@@ -40,19 +51,32 @@ import { proxySecretWarning } from "./client-ip.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
+function redactRedisUrl(raw: string): string {
+  return String(raw || "").replace(/:\/\/([^:@/]*):([^@/]*)@/, "://$1:***@");
+}
+
+let shutdownFn: ((exitCode?: number) => Promise<void>) | null = null;
+
 // The bot worker runs in this same process/event loop. A stray rejection from
 // any of its detached loops must not take the HTTP server down with it.
 process.on("unhandledRejection", (reason) => {
   console.error("[fatal] unhandled rejection (kept alive):", reason);
 });
 process.on("uncaughtException", (err) => {
-  console.error("[fatal] uncaught exception (kept alive):", err);
+  console.error("[fatal] uncaught exception, shutting down gracefully:", err);
+  if (shutdownFn) {
+    setTimeout(() => process.exit(1), 5000).unref?.();
+    void shutdownFn(1);
+  } else {
+    process.exit(1);
+  }
 });
 
 async function main(): Promise<void> {
   const cfg = loadConfig();
+  const safeRedisUrl = redactRedisUrl(cfg.redisUrl);
   console.log(`[config] repoRoot=${cfg.repoRoot}`);
-  console.log(`[config] redis=${cfg.redisUrl}`);
+  console.log(`[config] redis=${safeRedisUrl}`);
   console.log(
     `[config] stickers=redis blob (max ${cfg.stickerMaxBytes} bytes)`,
   );
@@ -64,17 +88,28 @@ async function main(): Promise<void> {
   } catch (err) {
     console.error(
       "[redis] 无法连接 REDIS_URL，请检查远端 Redis：",
-      cfg.redisUrl,
+      safeRedisUrl,
       err,
     );
     process.exit(1);
   }
 
+  // Cross-node L1 cache invalidation via Redis Pub/Sub
+  db.enableCacheInvalidation(K.cacheInvalidationChannel, (raw) => {
+    try {
+      applyCacheInvalidation(JSON.parse(raw) as CacheInvalidationEvent);
+    } catch {
+      /* ignore malformed invalidation frame */
+    }
+  });
+  setCacheInvalidationPublisher((ev) => {
+    void db.redis
+      .publish(K.cacheInvalidationChannel, JSON.stringify(ev))
+      .catch(() => {});
+  });
+
   await seedPersonas(db);
 
-  // Redis-stored admin overrides on top of env. Loaded BEFORE any service is
-  // constructed so boot already uses the effective values; the fan-out target
-  // is filled in once the services exist, and the 5s poll starts after that.
   let runtimeTargets: RuntimeConfigTargets | null = null;
   const settings = new RuntimeConfigManager(db, cfg, (changed, live) => {
     if (runtimeTargets) {
@@ -98,9 +133,6 @@ async function main(): Promise<void> {
     maxEps: cfg.dataStreamMaxEps,
     redisSample: cfg.dataStreamRedisSample,
   });
-  // Installed unconditionally: noteRedisCmd() no-ops while the bus is
-  // disabled, and the admin panel can turn DATA_STREAM_ENABLED on at runtime —
-  // a boot-time branch here would leave that switch permanently dead.
   setRedisCommandHook((info) => activityBus.noteRedisCmd(info));
   if (cfg.dataStreamEnabled) {
     void activityBus.start().then(() => {
@@ -134,15 +166,6 @@ async function main(): Promise<void> {
     );
   }
 
-  /**
-   * Vision endpoint for reading inbound images.
-   *
-   * Separate from the platform LLM on purpose: the roleplay model is usually
-   * text-only (deepseek et al), so caption mode sends the image to a
-   * vision-capable endpoint and passes only its text description onward.
-   * Base/key default to the platform LLM's, which covers providers that host a
-   * vision model alongside the chat model.
-   */
   const visionLlm = cfg.visionEnabled
     ? LlmClient.forPlatform({
         baseURL: cfg.visionBaseUrl || cfg.llmBaseUrl,
@@ -219,6 +242,11 @@ async function main(): Promise<void> {
     chatflowMaxNodes: cfg.chatflowMaxNodes,
   });
 
+  let shuttingDown = false;
+  let shutdownImpl: (exitCode?: number) => Promise<void> = async (code = 0) => {
+    process.exit(code);
+  };
+
   const worker = new BotWorkerManager({
     db,
     chat,
@@ -281,6 +309,8 @@ async function main(): Promise<void> {
     otaEnabled: cfg.otaEnabled,
     otaAllowInstall: cfg.otaAllowInstall,
     otaStagingDir: cfg.otaStagingDir,
+    otaSigningPubkey: cfg.otaSigningPubkey,
+    onOtaRestart: () => shutdownImpl(0),
     log: (msg, extra) => {
       if (extra) console.log(msg, extra);
       else console.log(msg);
@@ -291,10 +321,6 @@ async function main(): Promise<void> {
   settings.start();
 
   const loginSessions = new BotLoginSessionManager(db, worker);
-  // Stickers / OTA blob upload as JSON base64 (~4/3 raw); allow up to ~12MB payload
-  // 12MB is only needed by the upload routes; as a global default it let any
-  // unauthenticated POST make the process buffer 12MB before a handler ran.
-  // Those routes set `bodyLimit: cfg.uploadBodyLimit` per route instead.
   const app = Fastify(buildFastifyOptions(cfg));
 
   const rawLogLevel = (process.env.LOG_LEVEL ?? "").trim();
@@ -306,15 +332,12 @@ async function main(): Promise<void> {
   }
 
   registerRequestLogging(app, cfg);
+  registerSecurityHeaders(app, cfg);
 
   await app.register(compress, {
     global: true,
     threshold: 4096,
     encodings: ["br", "gzip", "deflate"],
-    // Dynamic JSON gets compressed synchronously on the event loop. Default
-    // brotli quality is far too slow for 30-60KB admin listings; q4 lands
-    // near gzip speed at better ratio. Static shells bypass this middleware
-    // entirely (static-pages.ts sets Content-Encoding itself).
     brotliOptions: {
       params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 4 },
     },
@@ -334,7 +357,7 @@ async function main(): Promise<void> {
   const publicDir = path.join(__dirname, "../public");
   const staticAssets = loadStaticAssets(publicDir, publicBase);
   console.log(
-    `[static] pages=${[...staticAssets.pages.keys()].join(",") || "(none)"} og=${staticAssets.og ? "yes" : "no"}`,
+    `[static] pages=${[...staticAssets.pages.keys()].join(",") || "(none)"} assets=${staticAssets.assets.size} og=${staticAssets.og ? "yes" : "no"}`,
   );
 
   const sendCachedPage = (
@@ -346,8 +369,6 @@ async function main(): Promise<void> {
   ) => {
     const page = staticAssets.pages.get(route);
     if (!page) return null;
-    // Serve the boot-time brotli/gzip buffer when the client accepts it.
-    // Setting Content-Encoding also tells @fastify/compress to stand down.
     const variant = pickEncoded(page, req.headers["accept-encoding"]);
     const etag = variant?.etag ?? page.etag;
     setPublicCache(reply, browserCc, edgeCc, {
@@ -366,7 +387,6 @@ async function main(): Promise<void> {
     return reply.send(page.body);
   };
 
-  // Landing (feature intro + OG for link previews). App console stays at /app.
   app.get("/", async (req, reply) => {
     const sent = sendCachedPage(
       "/",
@@ -422,6 +442,46 @@ async function main(): Promise<void> {
     if (sent) return sent;
     return reply.code(404).send("chatflow.html missing");
   });
+  app.get("/assets/*", async (req, reply) => {
+    const rawWild = (req.params as { "*": string })["*"] || "";
+    const norm = path.posix.normalize("/" + rawWild).replace(/^\/+/, "");
+    if (!norm || norm.includes("..")) {
+      return reply.code(404).send("not found");
+    }
+    const key = `/assets/${norm}`;
+    const asset = staticAssets.assets.get(key);
+    if (!asset) return reply.code(404).send("asset not found");
+
+    const variant = pickEncoded(asset, req.headers["accept-encoding"]);
+    const etag = variant?.etag ?? asset.etag;
+    const hasVer = Boolean((req.query as Record<string, unknown> | undefined)?.v);
+    if (hasVer) {
+      setPublicCache(reply, CC_STATIC_ASSET, CDN_STATIC_ASSET, {
+        etag,
+        cacheTag: "static-asset",
+      });
+    } else {
+      setPublicCache(reply, "public, max-age=300", "public, max-age=3600", {
+        etag,
+        cacheTag: "static-asset",
+      });
+    }
+    if (key.endsWith(".woff2")) {
+      reply.header("Access-Control-Allow-Origin", "*");
+    }
+    if (asset.encoded.length > 0) {
+      reply.header("Vary", "Accept-Encoding");
+    }
+    if (ifNoneMatchHits(req.headers["if-none-match"], etag)) {
+      return reply.code(304).send();
+    }
+    reply.type(asset.contentType);
+    if (variant) {
+      reply.header("Content-Encoding", variant.encoding);
+      return reply.send(variant.body);
+    }
+    return reply.send(asset.body);
+  });
   app.get("/og.jpg", async (req, reply) => {
     const og = staticAssets.og;
     if (!og) return reply.code(404).send("og image missing");
@@ -438,9 +498,8 @@ async function main(): Promise<void> {
   await app.listen({ host: cfg.host, port: cfg.port });
   const proxyWarning = proxySecretWarning(cfg.originProxySecret);
   if (proxyWarning) console.warn(proxyWarning);
-  // Max-quality shell compression, off the boot path
   void upgradeStaticCompression(staticAssets).then(
-    () => console.log("[static] shells recompressed (brotli q11)"),
+    () => console.log("[static] shells and assets recompressed (brotli q11)"),
     (err) => console.warn("[static] recompress failed (serving q5):", err),
   );
   const oauth = loadLinuxDoConfig();
@@ -461,8 +520,6 @@ async function main(): Promise<void> {
   );
 
   if (cfg.workerEnabled) {
-    // Do not block process forever if Redis is slow; start() is still awaited
-    // but bootstrap is now batched. Log clearly on failure.
     try {
       await worker.start();
     } catch (err) {
@@ -475,20 +532,21 @@ async function main(): Promise<void> {
     console.log("WORKER_ENABLED=false");
   }
 
-  let shuttingDown = false;
-  const shutdown = async () => {
+  shutdownImpl = async (exitCode = 0) => {
     if (shuttingDown) return;
     shuttingDown = true;
     settings.stop();
-    // Await the fleet deregistration so peers re-claim this node's bots
-    // immediately instead of waiting out the lease TTL.
+    loginSessions.stop();
+    setCacheInvalidationPublisher(null);
+    await activityBus.stop().catch(() => undefined);
     await worker.stopAsync().catch(() => undefined);
     await app.close().catch(() => undefined);
     await db.close().catch(() => undefined);
-    process.exit(0);
+    process.exit(exitCode);
   };
-  process.on("SIGINT", () => void shutdown());
-  process.on("SIGTERM", () => void shutdown());
+  shutdownFn = shutdownImpl;
+  process.on("SIGINT", () => void shutdownImpl(0));
+  process.on("SIGTERM", () => void shutdownImpl(0));
 }
 
 main().catch((err) => {

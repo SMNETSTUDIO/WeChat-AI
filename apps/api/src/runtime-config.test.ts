@@ -52,6 +52,9 @@ function fakeDb(): Db & { store: Map<string, unknown>; strings: Map<string, stri
       async get(key: string): Promise<string | null> {
         return strings.get(key) ?? null;
       },
+      async del(key: string): Promise<number> {
+        return strings.delete(key) ? 1 : 0;
+      },
     },
   } as unknown as Db & { store: Map<string, unknown>; strings: Map<string, string> };
 }
@@ -139,6 +142,9 @@ describe("runtime settings spec", () => {
       // derived, not directly settable
       "appVersion",
       "uploadBodyLimit",
+      // OTA security-critical filesystem path and signing key must stay env-only
+      "otaStagingDir",
+      "otaSigningPubkey",
       // no consumer: the default persona comes from the DB is_default flag
       "defaultPersonaSlug",
     ]);

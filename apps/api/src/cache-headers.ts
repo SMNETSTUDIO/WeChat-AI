@@ -18,9 +18,13 @@ export const CC_HTML_APP = "public, max-age=60" as const;
 export const CDN_HTML_APP =
   "public, max-age=3600, stale-while-revalidate=86400" as const;
 
-/** OG share image. */
-export const CC_OG = "public, max-age=86400, immutable" as const;
+/** OG share image (unversioned URL — do not mark immutable). */
+export const CC_OG = "public, max-age=86400" as const;
 export const CDN_OG = "public, max-age=604800" as const;
+
+/** Versioned static assets served at /assets/*?v=<sha16>. */
+export const CC_STATIC_ASSET = "public, max-age=31536000, immutable" as const;
+export const CDN_STATIC_ASSET = "public, max-age=31536000" as const;
 
 /** Public approved sticker CDN. */
 export const CC_CDN_STICKER =

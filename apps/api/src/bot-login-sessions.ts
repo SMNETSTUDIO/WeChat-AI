@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import {
   ILinkClient,
   ILinkError,
@@ -43,6 +44,14 @@ export class BotLoginSessionManager {
     private worker: BotWorkerManager,
   ) {}
 
+  stop(): void {
+    for (const [id, s] of this.sessions) {
+      s.stopped = true;
+      if (s.timer) clearTimeout(s.timer);
+      this.sessions.delete(id);
+    }
+  }
+
   /**
    * Start QR login.
    * - create (default): new bot id
@@ -57,7 +66,7 @@ export class BotLoginSessionManager {
     let mode: LoginMode = "create";
     let name =
       (displayName?.trim() || "").slice(0, 64) ||
-      `bot-${Date.now().toString(36).slice(-6)}`;
+      `bot-${randomBytes(3).toString("hex")}`;
 
     if (rebindBotId) {
       const bot = await getBotAccount(this.db, rebindBotId);
@@ -80,7 +89,7 @@ export class BotLoginSessionManager {
       );
     }
 
-    const sessionId = `login_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    const sessionId = `login_${randomBytes(12).toString("hex")}`;
     const now = new Date().toISOString();
     const openUrl = resolveQrOpenUrl(qr);
 
@@ -135,6 +144,7 @@ export class BotLoginSessionManager {
         const local = this.sessions.get(sessionId);
         if (!local) return false;
         local.stopped = true;
+        local.view.status = "cancelled";
         this.dropLocal(sessionId);
         return true;
       }
@@ -152,6 +162,7 @@ export class BotLoginSessionManager {
       if (!local) return false;
       if (local.view.ownerUserId !== ownerUserId) return false;
       local.stopped = true;
+      local.view.status = "cancelled";
       this.dropLocal(sessionId);
       return true;
     }
@@ -178,7 +189,7 @@ export class BotLoginSessionManager {
 
   private async expireLocal(sessionId: string): Promise<void> {
     const s = this.sessions.get(sessionId);
-    if (s && s.view.status !== "confirmed") {
+    if (s && s.view.status !== "confirmed" && s.view.status !== "cancelled") {
       s.stopped = true;
       s.view.status = "expired";
       s.view.message = "登录超时，请重新发起";
@@ -217,19 +228,28 @@ export class BotLoginSessionManager {
 
       try {
         const status = await session.client.getQrcodeStatus(session.qrcode);
+        if (session.stopped || session.view.status === "cancelled") {
+          this.dropLocal(sessionId);
+          return;
+        }
         await this.applyStatus(session, status);
         await this.persist(session.view);
+        const curStatus: string = session.view.status;
         if (
-          session.view.status === "confirmed" ||
-          session.view.status === "expired" ||
-          session.view.status === "error" ||
-          session.view.status === "cancelled"
+          curStatus === "confirmed" ||
+          curStatus === "expired" ||
+          curStatus === "error" ||
+          curStatus === "cancelled"
         ) {
           // Keep confirmed/error view in Redis for clients; drop local poll resources
           this.dropLocal(sessionId);
           return;
         }
       } catch (err) {
+        if (session.stopped || session.view.status === "cancelled") {
+          this.dropLocal(sessionId);
+          return;
+        }
         if (
           err instanceof ILinkError &&
           (err.body as { aborted?: boolean })?.aborted
@@ -257,7 +277,7 @@ export class BotLoginSessionManager {
       await sleep(400);
     }
 
-    if (session.view.status !== "confirmed") {
+    if (session.view.status !== "confirmed" && session.view.status !== "cancelled") {
       session.view.status = "expired";
       session.view.message = "登录超时，请重新发起";
       session.view.updatedAt = new Date().toISOString();
@@ -321,7 +341,7 @@ export class BotLoginSessionManager {
     session: InternalSession,
     status: QrcodeStatusResponse,
   ): Promise<void> {
-    const botId = `bot_${Date.now().toString(36)}`;
+    const botId = `bot_${randomBytes(8).toString("hex")}`;
     const displayName =
       session.view.displayName ||
       status.account_id ||

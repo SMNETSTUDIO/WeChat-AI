@@ -1,5 +1,7 @@
+import { randomBytes } from "node:crypto";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import {
+  K,
   addPersonaToLibrary,
   addStickerToLibrary,
   approvePeer,
@@ -7,6 +9,7 @@ import {
   clearMemories,
   clearMessages,
   clearPrimaryBind,
+  countActiveTryChatSessions,
   createBindCode,
   blockUser,
   deleteMemory,
@@ -30,8 +33,10 @@ import {
   destroyAppSession,
   destroyAllSessionsForUser,
   doctorSnapshot,
+  dummyPasswordHash,
   ensureStickerContentHash,
   getAppSession,
+  getAssignment,
   getAssignmentsMany,
   getBindByUser,
   getBotAccount,
@@ -67,6 +72,7 @@ import {
   countUserMessages,
   listMemories,
   listMemoriesMany,
+  listMemoryPersonaIds,
   listPeers,
   listPeersForBots,
   listPersonas,
@@ -102,6 +108,7 @@ import {
   hashPassword,
   verifyPassword,
   assertPasswordPolicy,
+  MAX_PASSWORD_LEN,
   softDeletePersona,
   softDeleteSticker,
   takeOauthState,
@@ -141,6 +148,7 @@ import {
   publishRelease,
   setCurrentRelease,
   buildReleaseMeta,
+  verifyReleaseMetaSignature,
   putBlobChunks,
   blobExists,
   enqueueWorkerUpdate,
@@ -181,6 +189,7 @@ import {
   buildAuthorizeUrl,
   exchangeCode,
   fetchUserInfo,
+  generatePkcePair,
   loadLinuxDoConfig,
   newOAuthState,
 } from "./oauth-linuxdo.js";
@@ -258,16 +267,197 @@ function personaPublicDto(
 }
 
 function parseCookie(header: string | undefined): Record<string, string> {
-  const out: Record<string, string> = {};
+  const out: Record<string, string> = Object.create(null) as Record<
+    string,
+    string
+  >;
   if (!header) return out;
   for (const part of header.split(";")) {
     const i = part.indexOf("=");
     if (i < 0) continue;
     const k = part.slice(0, i).trim();
+    if (!k || k === "__proto__" || k === "constructor" || k === "prototype") {
+      continue;
+    }
     const v = part.slice(i + 1).trim();
-    out[k] = decodeURIComponent(v);
+    try {
+      out[k] = decodeURIComponent(v);
+    } catch {
+      out[k] = v;
+    }
   }
   return out;
+}
+
+const OAUTH_STATE_COOKIE = "wa_oauth_state";
+const MAX_PERSONA_NAME = 80;
+const MAX_PERSONA_DESC = 500;
+const MAX_PERSONA_PROMPT = 32_000;
+const MAX_PERSONA_TAGS = 12;
+const MAX_PERSONA_TAG_LEN = 24;
+
+function sanitizeRedirectPath(next: string | undefined): string {
+  const raw = (next || "").trim();
+  if (!raw || !raw.startsWith("/") || raw.startsWith("//")) return "/app";
+  if (raw.includes("\\") || /[\x00-\x1f\x7f]/.test(raw)) return "/app";
+  try {
+    const u = new URL(raw, "http://local.invalid");
+    if (u.origin !== "http://local.invalid") return "/app";
+    const dest = `${u.pathname}${u.search}${u.hash}`;
+    return dest.startsWith("/") && !dest.startsWith("//") ? dest : "/app";
+  } catch {
+    return "/app";
+  }
+}
+
+function setAssetSandboxHeaders(reply: FastifyReply): void {
+  reply.header("X-Content-Type-Options", "nosniff");
+  reply.header(
+    "Content-Security-Policy",
+    "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+  );
+}
+
+function clampNonAdminProactive(input: {
+  proactiveEnabled?: boolean;
+  proactiveIdleHours?: number;
+  proactiveMinIntervalHours?: number;
+  proactiveMaxPerDay?: number;
+  proactiveQuietHours?: string | null;
+}) {
+  const out = { ...input };
+  if (
+    typeof out.proactiveIdleHours === "number" &&
+    Number.isFinite(out.proactiveIdleHours)
+  ) {
+    out.proactiveIdleHours = Math.max(1, out.proactiveIdleHours);
+  }
+  if (
+    typeof out.proactiveMinIntervalHours === "number" &&
+    Number.isFinite(out.proactiveMinIntervalHours)
+  ) {
+    out.proactiveMinIntervalHours = Math.max(1, out.proactiveMinIntervalHours);
+  }
+  if (
+    typeof out.proactiveMaxPerDay === "number" &&
+    Number.isFinite(out.proactiveMaxPerDay)
+  ) {
+    out.proactiveMaxPerDay = Math.min(
+      20,
+      Math.max(0, Math.floor(out.proactiveMaxPerDay)),
+    );
+  }
+  return out;
+}
+
+function validatePersonaTextFields(input: {
+  displayName?: unknown;
+  description?: unknown;
+  systemPrompt?: unknown;
+  tags?: unknown;
+}): string | null {
+  if (input.displayName !== undefined) {
+    if (
+      typeof input.displayName !== "string" ||
+      input.displayName.trim().length > MAX_PERSONA_NAME
+    ) {
+      return `displayName must be a string <= ${MAX_PERSONA_NAME} chars`;
+    }
+  }
+  if (input.description !== undefined && input.description !== null) {
+    if (
+      typeof input.description !== "string" ||
+      input.description.length > MAX_PERSONA_DESC
+    ) {
+      return `description must be a string <= ${MAX_PERSONA_DESC} chars`;
+    }
+  }
+  if (input.systemPrompt !== undefined) {
+    if (
+      typeof input.systemPrompt !== "string" ||
+      input.systemPrompt.length > MAX_PERSONA_PROMPT
+    ) {
+      return `systemPrompt must be a string <= ${MAX_PERSONA_PROMPT} chars`;
+    }
+  }
+  if (input.tags !== undefined && input.tags !== null) {
+    if (!Array.isArray(input.tags)) return "tags must be an array";
+    if (input.tags.length > MAX_PERSONA_TAGS) {
+      return `tags max ${MAX_PERSONA_TAGS} items`;
+    }
+    for (const t of input.tags) {
+      if (typeof t !== "string" || t.trim().length > MAX_PERSONA_TAG_LEN) {
+        return `each tag must be <= ${MAX_PERSONA_TAG_LEN} chars`;
+      }
+    }
+  }
+  return null;
+}
+
+function getPublicOrigin(publicBaseUrl: string): string | null {
+  try {
+    return new URL(publicBaseUrl).origin;
+  } catch {
+    return null;
+  }
+}
+
+function isAllowedMutationOrigin(
+  req: FastifyRequest,
+  cfg: AppConfig,
+): boolean {
+  const authz = req.headers.authorization;
+  if (typeof authz === "string" && authz.toLowerCase().startsWith("bearer ")) {
+    return true;
+  }
+  const cookies = parseCookie(req.headers.cookie);
+  if (!cookies[cfg.sessionCookieName]) {
+    return true;
+  }
+  const publicOrigin = getPublicOrigin(cfg.publicBaseUrl);
+  const rawOrigin =
+    typeof req.headers.origin === "string" ? req.headers.origin.trim() : "";
+  const rawReferer =
+    typeof req.headers.referer === "string" ? req.headers.referer.trim() : "";
+  const secFetchSite =
+    typeof req.headers["sec-fetch-site"] === "string"
+      ? req.headers["sec-fetch-site"].trim().toLowerCase()
+      : "";
+
+  let candidate = rawOrigin;
+  if (!candidate && rawReferer) {
+    try {
+      candidate = new URL(rawReferer).origin;
+    } catch {
+      return false;
+    }
+  }
+
+  if (candidate) {
+    if (candidate === "null") return false;
+    if (cfg.corsOrigins.has(candidate)) return true;
+    if (publicOrigin && candidate === publicOrigin) return true;
+    if (secFetchSite === "cross-site") return false;
+    const reqHost =
+      typeof req.headers.host === "string" ? req.headers.host.trim() : "";
+    if (reqHost) {
+      try {
+        const u = new URL(candidate);
+        if (
+          (u.protocol === "http:" || u.protocol === "https:") &&
+          u.host.toLowerCase() === reqHost.toLowerCase()
+        ) {
+          return true;
+        }
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  if (secFetchSite === "cross-site") return false;
+  return true;
 }
 
 function setSessionCookie(
@@ -284,9 +474,10 @@ function setSessionCookie(
 }
 
 function clearSessionCookie(reply: FastifyReply, cfg: AppConfig): void {
+  const secure = cfg.cookieSecure ? "; Secure" : "";
   reply.header(
     "Set-Cookie",
-    `${cfg.sessionCookieName}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`,
+    `${cfg.sessionCookieName}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secure}`,
   );
 }
 
@@ -401,6 +592,7 @@ async function sendPrivateStickerImage(
   }
   const etag = s.content_hash ? etagFromHash(s.content_hash) : null;
   reply.header("Cache-Control", CC_PRIVATE_STICKER);
+  setAssetSandboxHeaders(reply);
   if (etag) {
     reply.header("ETag", etag);
     if (ifNoneMatchHits(req.headers["if-none-match"], etag)) {
@@ -483,6 +675,59 @@ export async function registerRoutes(
   app: FastifyInstance,
   ctx: RouteContext,
 ): Promise<void> {
+  const qrLoginLimiter = new RateLimiter(5, 10 * 60_000);
+  const stickerUploadLimiter = new RateLimiter(15, 10 * 60_000);
+  const personaWriteLimiter = new RateLimiter(20, 10 * 60_000);
+  const tryChatStartLimiter = new RateLimiter(15, 10 * 60_000);
+  const bindCodeLimiter = new RateLimiter(10, 10 * 60_000);
+  const blockLimiter = new RateLimiter(30, 10 * 60_000);
+  const oauthLoginLimiter = new RateLimiter(30, 10 * 60_000);
+
+  let activeSseGlobal = 0;
+  const activeSseByAdmin = new Map<string, number>();
+  const MAX_SSE_GLOBAL = 16;
+  const MAX_SSE_PER_ADMIN = 4;
+  const MAX_SSE_BACKPRESSURE = 512 * 1024;
+  const MAX_ACTIVE_TRY_CHAT_SESSIONS = 5;
+
+  const parsePagination = (
+    q: { page?: string; limit?: string; offset?: string },
+    defaultLimit: number,
+    maxLimit: number,
+  ): { page: number; limit: number; offset: number } => {
+    const limit = Math.min(
+      Math.max(Math.floor(Number(q.limit) || defaultLimit), 1),
+      maxLimit,
+    );
+    const hasOffset =
+      q.offset !== undefined && q.offset !== "" && Number.isFinite(Number(q.offset));
+    if (hasOffset) {
+      const offset = Math.max(Math.floor(Number(q.offset) || 0), 0);
+      const page = Math.floor(offset / limit) + 1;
+      return { page, limit, offset };
+    }
+    const page = Math.max(Math.floor(Number(q.page) || 1), 1);
+    return { page, limit, offset: (page - 1) * limit };
+  };
+
+  const countAdmins = async (
+    opts: { excludeBanned?: boolean } = {},
+  ): Promise<number> => {
+    const ids = (await ctx.db.redis.smembers(K.adminIds)) as string[];
+    if (ids.length === 0) {
+      const all = await listUsers(ctx.db);
+      return all.filter(
+        (u) => u.is_admin && (!opts.excludeBanned || !u.is_banned),
+      ).length;
+    }
+    const users = await getUsersByIds(ctx.db, ids);
+    let count = 0;
+    for (const u of users.values()) {
+      if (u.is_admin && (!opts.excludeBanned || !u.is_banned)) count++;
+    }
+    return count;
+  };
+
   // CORS only on /api/v1 — never on HTML shells (keeps CF cache clean)
   app.addHook("onRequest", async (req, reply) => {
     const path = req.url.split("?")[0] || "";
@@ -498,9 +743,22 @@ export async function registerRoutes(
       "Access-Control-Allow-Headers",
       "Authorization, Content-Type",
     );
-    reply.header("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS");
+    reply.header(
+      "Access-Control-Allow-Methods",
+      "GET,POST,PUT,PATCH,DELETE,OPTIONS",
+    );
     if (req.method === "OPTIONS") {
       return reply.code(204).send();
+    }
+    if (
+      req.method === "POST" ||
+      req.method === "PUT" ||
+      req.method === "PATCH" ||
+      req.method === "DELETE"
+    ) {
+      if (!isAllowedMutationOrigin(req, ctx.cfg)) {
+        return reply.code(403).send({ error: "csrf_origin_mismatch" });
+      }
     }
   });
 
@@ -546,14 +804,9 @@ export async function registerRoutes(
     return toolsHealthInflight;
   };
 
-  /** LB / CF Worker readiness: Redis + process identity (short timeout on client). */
+  /** LB / CF Worker readiness (minimal public payload; no topology leak). */
   app.get("/health/ready", async (_req, reply) => {
     reply.header("Cache-Control", CC_NO_STORE);
-    const workerId = ctx.worker.getWorkerId();
-    // LB probes hit this constantly — run the three checks concurrently.
-    // Tools gateway is the only egress for user custom LLM + web search;
-    // cachedToolsHealth keeps probes off HF.
-    const workerRunning = ctx.worker.isRunning();
     const [redisOk, tools] = await Promise.all([
       ctx.db.ping().then(
         () => true,
@@ -563,20 +816,12 @@ export async function registerRoutes(
         ? cachedToolsHealth(ctx.cfg.toolsBaseUrl)
         : Promise.resolve(null),
     ]);
-    // Required only when the deployment actually depends on tools
     const toolsRequired =
       Boolean(ctx.cfg.toolsBaseUrl) && ctx.cfg.webSearchEnabled;
     const ok = redisOk && (!toolsRequired || tools?.ok === true);
     const body = {
       ok,
-      service: "wechat-ai",
-      redis: redisOk,
-      workerId,
-      workerRunning,
-      workerEnabled: ctx.cfg.workerEnabled,
-      tools: ctx.cfg.toolsBaseUrl
-        ? { configured: true, ok: tools?.ok === true, required: toolsRequired }
-        : { configured: false, ok: false, required: false },
+      status: ok ? "ready" : "degraded",
     };
     if (!ok) return reply.code(503).send(body);
     return body;
@@ -587,13 +832,11 @@ export async function registerRoutes(
   app.get<{ Params: { id: string }; Querystring: { v?: string } }>(
     "/cdn/s/:id",
     async (req, reply) => {
-      const ip =
-        (req.headers["cf-connecting-ip"] as string | undefined) ||
-        req.ip ||
-        "unknown";
+      const ip = clientIp(req, ctx.cfg.originProxySecret);
       if (!cdnLimiter.tryTake(`cdn:${ip}`)) {
         return reply.code(429).send({ error: "rate limited" });
       }
+      setAssetSandboxHeaders(reply);
       // Strip accidental extension from id (e.g. sticker_xxx.png)
       let id = req.params.id || "";
       id = id.replace(/\.(png|jpe?g|gif|webp|bin)$/i, "");
@@ -679,6 +922,10 @@ export async function registerRoutes(
   });
 
   app.get("/api/v1/auth/login", async (req, reply) => {
+    const ip = clientIp(req, ctx.cfg.originProxySecret);
+    if (!oauthLoginLimiter.tryTake(`oauth:${ip}`)) {
+      return reply.code(429).send({ error: "rate limited" });
+    }
     const oauth = loadLinuxDoConfig();
     if (!ctx.cfg.linuxdoAuthEnabled) {
       return reply
@@ -691,25 +938,62 @@ export async function registerRoutes(
         .send({ error: "LINUX DO OAuth 未配置（LINUXDO_CLIENT_ID/SECRET/REDIRECT_URI）" });
     }
     const state = newOAuthState();
+    const browserNonce = randomBytes(16).toString("base64url");
+    const pkce = generatePkcePair();
     const q = req.query as { redirect?: string };
-    await saveOauthState(ctx.db, state, { redirect: q.redirect || "/app" });
-    return reply.redirect(buildAuthorizeUrl(oauth, state));
+    const safeRedirect = sanitizeRedirectPath(q.redirect);
+    await saveOauthState(ctx.db, state, {
+      redirect: safeRedirect,
+      codeVerifier: pkce.verifier,
+      browserNonce,
+    });
+    const secure = ctx.cfg.cookieSecure ? "; Secure" : "";
+    reply.header(
+      "Set-Cookie",
+      `${OAUTH_STATE_COOKIE}=${encodeURIComponent(browserNonce)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=600${secure}`,
+    );
+    return reply.redirect(buildAuthorizeUrl(oauth, state, pkce.challenge));
   });
 
   app.get("/api/v1/auth/callback", async (req, reply) => {
+    const secure = ctx.cfg.cookieSecure ? "; Secure" : "";
+    const clearOauthCookie = () => {
+      reply.header(
+        "Set-Cookie",
+        `${OAUTH_STATE_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secure}`,
+      );
+    };
     const oauth = loadLinuxDoConfig();
     if (!ctx.cfg.linuxdoAuthEnabled) {
+      clearOauthCookie();
       return reply.code(503).type("text/plain; charset=utf-8").send("LINUX DO 登录已关闭");
     }
-    if (!oauth) return reply.code(503).send("oauth not configured");
+    if (!oauth) {
+      clearOauthCookie();
+      return reply.code(503).type("text/plain; charset=utf-8").send("oauth not configured");
+    }
     const q = req.query as { code?: string; state?: string; error?: string };
-    if (q.error) return reply.code(400).send(`oauth error: ${q.error}`);
-    if (!q.code || !q.state) return reply.code(400).send("missing code/state");
+    if (q.error) {
+      clearOauthCookie();
+      return reply.code(400).type("text/plain; charset=utf-8").send("oauth error");
+    }
+    if (!q.code || !q.state) {
+      clearOauthCookie();
+      return reply.code(400).type("text/plain; charset=utf-8").send("missing code/state");
+    }
+    const cookies = parseCookie(req.headers.cookie);
+    const cookieNonce = cookies[OAUTH_STATE_COOKIE] || "";
     const st = await takeOauthState(ctx.db, q.state);
-    if (!st) return reply.code(400).send("invalid or expired state");
+    clearOauthCookie();
+    if (!st) {
+      return reply.code(400).type("text/plain; charset=utf-8").send("invalid or expired state");
+    }
+    if (st.browserNonce && (!cookieNonce || cookieNonce !== st.browserNonce)) {
+      return reply.code(400).type("text/plain; charset=utf-8").send("invalid oauth browser session");
+    }
 
     try {
-      const token = await exchangeCode(oauth, q.code);
+      const token = await exchangeCode(oauth, q.code, st.codeVerifier);
       const info = await fetchUserInfo(oauth, token.access_token);
       const user = await upsertUser(
         ctx.db,
@@ -735,17 +1019,21 @@ export async function registerRoutes(
           );
       }
       const sid = await createAppSession(ctx.db, user.id);
-      setSessionCookie(reply, ctx.cfg, sid);
+      // Use append-safe header so clearing OAuth cookie and setting session cookie both apply
+      reply.header("Set-Cookie", [
+        `${OAUTH_STATE_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secure}`,
+        `${ctx.cfg.sessionCookieName}=${encodeURIComponent(sid)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${7 * 24 * 3600}${secure}`,
+      ]);
       await writeAudit(ctx.db, "user_login", user.id, {
         username: user.username,
         is_admin: user.is_admin,
         method: "oauth",
       });
-      const dest = st.redirect?.startsWith("/") ? st.redirect : "/app";
+      const dest = sanitizeRedirectPath(st.redirect);
       return reply.redirect(dest);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      return reply.code(502).type("text/plain").send(`OAuth failed: ${msg}`);
+      req.log?.warn({ err }, "oauth callback failed");
+      return reply.code(502).type("text/plain; charset=utf-8").send("OAuth failed");
     }
   });
 
@@ -889,9 +1177,13 @@ export async function registerRoutes(
       const unameKey = usernameRaw.toLowerCase() || "-";
       if (
         !authLoginLimiter.tryTake(`login:${ip}`) ||
-        !authLoginLimiter.tryTake(`loginu:${unameKey}`)
+        !authLoginLimiter.tryTake(`loginu:${ip}:${unameKey}`)
       ) {
         return reply.code(429).send({ error: "rate limited" });
+      }
+      if (password.length > MAX_PASSWORD_LEN) {
+        await verifyPassword("oversized", await dummyPasswordHash());
+        return reply.code(401).send({ error: "invalid_credentials" });
       }
       const user = usernameRaw
         ? await getUserByUsername(ctx.db, usernameRaw)
@@ -902,11 +1194,7 @@ export async function registerRoutes(
       if (hash) {
         ok = await verifyPassword(password, hash);
       } else {
-        // burn some CPU with a failed verify against a fixed-format dummy
-        await verifyPassword(
-          password || "x",
-          "scrypt$16384$8$1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-        );
+        await verifyPassword(password || "x", await dummyPasswordHash());
         ok = false;
       }
       if (!ok || !user) {
@@ -1105,6 +1393,9 @@ export async function registerRoutes(
     if (!ctx.cfg.p2pEnabled) {
       return reply.code(503).send({ error: "p2p_disabled" });
     }
+    if (!bindCodeLimiter.tryTake(`bind:${user.id}`)) {
+      return reply.code(429).send({ error: "rate limited" });
+    }
     try {
       const rec = await createBindCode(
         ctx.db,
@@ -1122,8 +1413,8 @@ export async function registerRoutes(
         instruction: `在微信中给机器人发送：/绑定 ${rec.code}`,
       };
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      return reply.code(500).send({ error: message });
+      req.log?.warn({ err }, "create bind code failed");
+      return reply.code(500).send({ error: "bind_code_failed" });
     }
   });
 
@@ -1169,6 +1460,9 @@ export async function registerRoutes(
       if (!ctx.cfg.p2pEnabled) {
         return reply.code(503).send({ error: "p2p_disabled" });
       }
+      if (!blockLimiter.tryTake(`block:${user.id}`)) {
+        return reply.code(429).send({ error: "rate limited" });
+      }
       const username = (req.body?.username || "").trim();
       let targetId = (req.body?.userId || "").trim();
       let targetUser = targetId ? await getUser(ctx.db, targetId) : undefined;
@@ -1205,6 +1499,9 @@ export async function registerRoutes(
     async (req, reply) => {
       const user = await requireUser(req, reply, ctx);
       if (!user) return;
+      if (!blockLimiter.tryTake(`block:${user.id}`)) {
+        return reply.code(429).send({ error: "rate limited" });
+      }
       const targetId = req.params.userId;
       if (!targetId) {
         return reply.code(400).send({ error: "userId required" });
@@ -1272,6 +1569,9 @@ export async function registerRoutes(
     async (req, reply) => {
       const user = await requireUser(req, reply, ctx);
       if (!user) return;
+      if (!qrLoginLimiter.tryTake(`qr:${user.id}`)) {
+        return reply.code(429).send({ error: "rate limited" });
+      }
       try {
         const session = await ctx.loginSessions.start(
           user.id,
@@ -1279,8 +1579,8 @@ export async function registerRoutes(
         );
         return { session };
       } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        return reply.code(502).send({ error: message });
+        req.log?.warn({ err }, "bot login start failed");
+        return reply.code(502).send({ error: "login_start_failed" });
       }
     },
   );
@@ -1291,6 +1591,9 @@ export async function registerRoutes(
     async (req, reply) => {
       const user = await requireUser(req, reply, ctx);
       if (!user) return;
+      if (!qrLoginLimiter.tryTake(`qr:${user.id}`)) {
+        return reply.code(429).send({ error: "rate limited" });
+      }
       const bot = await getBotAccount(ctx.db, req.params.botId);
       if (!bot) return reply.code(404).send({ error: "not found" });
       if (bot.owner_user_id !== user.id && !user.is_admin) {
@@ -1307,9 +1610,10 @@ export async function registerRoutes(
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         if (/not found/i.test(message)) {
-          return reply.code(404).send({ error: message });
+          return reply.code(404).send({ error: "not found" });
         }
-        return reply.code(502).send({ error: message });
+        req.log?.warn({ err }, "bot relogin start failed");
+        return reply.code(502).send({ error: "relogin_start_failed" });
       }
     },
   );
@@ -1360,6 +1664,7 @@ export async function registerRoutes(
         return reply.code(500).send({ error: "qr render failed" });
       }
 
+      setAssetSandboxHeaders(reply);
       reply.header("Content-Type", "image/svg+xml; charset=utf-8");
       // Ticket-bearing and per-owner: never shared, never stored. The client
       // fetches this once per login session, so no-store costs nothing.
@@ -1429,13 +1734,26 @@ export async function registerRoutes(
         });
       }
       if (hasProactive) {
-        updated = await updateBotProactiveSettings(ctx.db, bot.id, {
-          proactiveEnabled: body.proactiveEnabled,
-          proactiveIdleHours: body.proactiveIdleHours,
-          proactiveMinIntervalHours: body.proactiveMinIntervalHours,
-          proactiveMaxPerDay: body.proactiveMaxPerDay,
-          proactiveQuietHours: body.proactiveQuietHours,
-        });
+        const proactiveInput = user.is_admin
+          ? {
+              proactiveEnabled: body.proactiveEnabled,
+              proactiveIdleHours: body.proactiveIdleHours,
+              proactiveMinIntervalHours: body.proactiveMinIntervalHours,
+              proactiveMaxPerDay: body.proactiveMaxPerDay,
+              proactiveQuietHours: body.proactiveQuietHours,
+            }
+          : clampNonAdminProactive({
+              proactiveEnabled: body.proactiveEnabled,
+              proactiveIdleHours: body.proactiveIdleHours,
+              proactiveMinIntervalHours: body.proactiveMinIntervalHours,
+              proactiveMaxPerDay: body.proactiveMaxPerDay,
+              proactiveQuietHours: body.proactiveQuietHours,
+            });
+        updated = await updateBotProactiveSettings(
+          ctx.db,
+          bot.id,
+          proactiveInput,
+        );
         await writeAudit(ctx.db, "bot_proactive_updated", user.id, {
           botId: bot.id,
           proactiveEnabled: updated.proactive_enabled,
@@ -1578,6 +1896,15 @@ export async function registerRoutes(
     const bot = await getBotAccount(ctx.db, botAccountId);
     if (!bot || (bot.owner_user_id !== user.id && !user.is_admin)) {
       return reply.code(403).send({ error: "forbidden" });
+    }
+    if (
+      personaId &&
+      !user.is_admin &&
+      !(await userCanUsePersona(ctx.db, user.id, personaId))
+    ) {
+      return reply
+        .code(403)
+        .send({ error: "persona_not_in_library", message: "请先添加人设，或人设已私有" });
     }
     const peer = await approvePeer(ctx.db, botAccountId, peerId);
     if (personaId) await setAssignment(ctx.db, botAccountId, peerId, personaId);
@@ -1727,12 +2054,19 @@ export async function registerRoutes(
   }>("/api/v1/square/personas/:id/graph", async (req, reply) => {
     const user = await requireUser(req, reply, ctx);
     if (!user) return;
+    if (!personaWriteLimiter.tryTake(`pw:${user.id}`)) {
+      return reply.code(429).send({ error: "rate limited" });
+    }
     const p = await getPersona(ctx.db, req.params.id);
     if (!p) return reply.code(404).send({ error: "not found" });
     if (p.owner_user_id !== user.id && !user.is_admin) {
       return reply.code(403).send({ error: "forbidden" });
     }
     const body = req.body ?? {};
+    const fieldErr = validatePersonaTextFields({
+      systemPrompt: body.systemPrompt,
+    });
+    if (fieldErr) return reply.code(400).send({ error: fieldErr });
     try {
       const graph = body.graph ?? createDefaultChatflowGraph();
       validateChatflowGraph(graph, {
@@ -1768,9 +2102,16 @@ export async function registerRoutes(
   }>("/api/v1/square/personas/:id/fork", async (req, reply) => {
     const user = await requireUser(req, reply, ctx);
     if (!user) return;
+    if (!personaWriteLimiter.tryTake(`pw:${user.id}`)) {
+      return reply.code(429).send({ error: "rate limited" });
+    }
     if (!ctx.cfg.personaForkEnabled) {
       return reply.code(503).send({ error: "fork_disabled", message: "人设改编已关闭" });
     }
+    const fieldErr = validatePersonaTextFields({
+      displayName: req.body?.displayName,
+    });
+    if (fieldErr) return reply.code(400).send({ error: fieldErr });
     try {
       const { persona, systemPrompt } = await forkPersona(ctx.db, {
         sourceId: req.params.id,
@@ -1812,12 +2153,17 @@ export async function registerRoutes(
   }>("/api/v1/square/personas", async (req, reply) => {
     const user = await requireUser(req, reply, ctx);
     if (!user) return;
+    if (!personaWriteLimiter.tryTake(`pw:${user.id}`)) {
+      return reply.code(429).send({ error: "rate limited" });
+    }
     const body = req.body ?? {};
     if (!body.displayName?.trim() || !body.systemPrompt?.trim()) {
       return reply
         .code(400)
         .send({ error: "displayName and systemPrompt required" });
     }
+    const fieldErr = validatePersonaTextFields(body);
+    if (fieldErr) return reply.code(400).send({ error: fieldErr });
     try {
       if (body.llmProviderId) {
         const prov = await getLlmProvider(ctx.db, body.llmProviderId);
@@ -1862,13 +2208,18 @@ export async function registerRoutes(
   }>("/api/v1/square/personas/:id", async (req, reply) => {
     const user = await requireUser(req, reply, ctx);
     if (!user) return;
+    if (!personaWriteLimiter.tryTake(`pw:${user.id}`)) {
+      return reply.code(429).send({ error: "rate limited" });
+    }
     const p = await getPersona(ctx.db, req.params.id);
     if (!p) return reply.code(404).send({ error: "not found" });
     if (p.owner_user_id !== user.id && !user.is_admin) {
       return reply.code(403).send({ error: "forbidden" });
     }
+    const body = req.body ?? {};
+    const fieldErr = validatePersonaTextFields(body);
+    if (fieldErr) return reply.code(400).send({ error: fieldErr });
     try {
-      const body = req.body ?? {};
       if (body.llmProviderId) {
         const prov = await getLlmProvider(ctx.db, body.llmProviderId);
         if (!prov || prov.owner_user_id !== user.id) {
@@ -2111,6 +2462,15 @@ export async function registerRoutes(
         .code(503)
         .send({ error: "disabled", message: "网页试聊已关闭" });
     }
+    if (!tryChatStartLimiter.tryTake(`try:${user.id}`)) {
+      return reply.code(429).send({ error: "rate limited" });
+    }
+    const activeSessions = await countActiveTryChatSessions(ctx.db, user.id);
+    if (activeSessions >= MAX_ACTIVE_TRY_CHAT_SESSIONS) {
+      return reply
+        .code(429)
+        .send({ error: "too_many_sessions", message: "活跃试聊会话过多，请先结束旧会话" });
+    }
     const personaId = req.body?.personaId?.trim();
     if (!personaId) {
       return reply.code(400).send({ error: "personaId required" });
@@ -2336,6 +2696,9 @@ export async function registerRoutes(
   }>("/api/v1/square/stickers", { bodyLimit: ctx.cfg.uploadBodyLimit }, async (req, reply) => {
     const user = await requireUser(req, reply, ctx);
     if (!user) return;
+    if (!stickerUploadLimiter.tryTake(`stk:${user.id}`)) {
+      return reply.code(429).send({ error: "rate limited" });
+    }
     const body = req.body ?? {};
     if (!body.displayName?.trim() || !body.dataBase64) {
       return reply
@@ -2388,6 +2751,9 @@ export async function registerRoutes(
   }>("/api/v1/square/stickers/:id", { bodyLimit: ctx.cfg.uploadBodyLimit }, async (req, reply) => {
     const user = await requireUser(req, reply, ctx);
     if (!user) return;
+    if (!stickerUploadLimiter.tryTake(`stk:${user.id}`)) {
+      return reply.code(429).send({ error: "rate limited" });
+    }
     const cur = await getSticker(ctx.db, req.params.id);
     if (!cur) return reply.code(404).send({ error: "not found" });
     if (cur.owner_user_id !== user.id && !user.is_admin) {
@@ -2555,13 +2921,19 @@ export async function registerRoutes(
   app.get("/api/v1/admin/peers", async (req, reply) => {
     const admin = await requireAdmin(req, reply, ctx);
     if (!admin) return;
-    const q = req.query as { status?: string; limit?: string };
+    const q = req.query as {
+      status?: string;
+      limit?: string;
+      page?: string;
+      offset?: string;
+    };
     const status = (q.status || "unapproved").toLowerCase();
-    const limit = Math.min(Math.max(Number(q.limit) || 100, 1), 300);
+    const { page, limit, offset } = parsePagination(q, 100, 300);
     let peers = await listPeers(ctx.db);
     if (status === "unapproved") peers = peers.filter((p) => !p.approved);
     else if (status === "approved") peers = peers.filter((p) => p.approved);
-    peers = peers.slice(0, limit);
+    const total = peers.length;
+    peers = peers.slice(offset, offset + limit);
     const botIds = [...new Set(peers.map((p) => p.bot_account_id))];
     const [botMap, asgMap] = await Promise.all([
       getBotAccountsByIds(ctx.db, botIds),
@@ -2598,7 +2970,7 @@ export async function registerRoutes(
         createdAt: p.created_at ?? null,
       };
     });
-    return { total: items.length, peers: items };
+    return { total, page, limit, peers: items };
   });
 
   app.post<{
@@ -2769,7 +3141,7 @@ export async function registerRoutes(
   }>("/api/v1/admin/nodes/:workerId/weight", async (req, reply) => {
     const admin = await requireSuperAdmin(req, reply, ctx);
     if (!admin) return;
-    const workerId = decodeURIComponent(req.params.workerId || "").trim();
+    const workerId = (req.params.workerId || "").trim();
     if (!workerId) {
       return reply.code(400).send({ error: "workerId required" });
     }
@@ -2825,7 +3197,7 @@ export async function registerRoutes(
     async (req, reply) => {
       const admin = await requireSuperAdmin(req, reply, ctx);
       if (!admin) return;
-      const workerId = decodeURIComponent(req.params.workerId || "").trim();
+      const workerId = (req.params.workerId || "").trim();
       if (!workerId) {
         return reply.code(400).send({ error: "workerId required" });
       }
@@ -2914,6 +3286,8 @@ export async function registerRoutes(
       sha256?: string;
       dataBase64?: string;
       version?: string;
+      createdAt?: string;
+      signature?: string;
       files?: Array<{
         path: string;
         sha256: string;
@@ -2956,7 +3330,15 @@ export async function registerRoutes(
           version: body.version || "",
           files,
           createdBy: admin.username || admin.id,
+          createdAt: body.createdAt,
+          signature: body.signature,
         });
+        if (
+          ctx.cfg.otaSigningPubkey &&
+          !verifyReleaseMetaSignature(meta, ctx.cfg.otaSigningPubkey)
+        ) {
+          return reply.code(400).send({ error: "release_signature_invalid" });
+        }
         await publishRelease(ctx.db, meta, {
           setCurrent: body.setCurrent !== false,
         });
@@ -3004,7 +3386,15 @@ export async function registerRoutes(
           version: body.version || "",
           files: entries,
           createdBy: admin.username || admin.id,
+          createdAt: body.createdAt,
+          signature: body.signature,
         });
+        if (
+          ctx.cfg.otaSigningPubkey &&
+          !verifyReleaseMetaSignature(meta, ctx.cfg.otaSigningPubkey)
+        ) {
+          return reply.code(400).send({ error: "release_signature_invalid" });
+        }
         await publishRelease(ctx.db, meta, {
           setCurrent: body.setCurrent !== false,
         });
@@ -3055,7 +3445,7 @@ export async function registerRoutes(
     if (!ctx.cfg.otaEnabled) {
       return reply.code(400).send({ error: "OTA_ENABLED=false" });
     }
-    const workerId = decodeURIComponent(req.params.workerId || "").trim();
+    const workerId = (req.params.workerId || "").trim();
     if (!workerId) {
       return reply.code(400).send({ error: "workerId required" });
     }
@@ -3178,7 +3568,7 @@ export async function registerRoutes(
     async (req, reply) => {
       const admin = await requireSuperAdmin(req, reply, ctx);
       if (!admin) return;
-      const workerId = decodeURIComponent(req.params.workerId || "").trim();
+      const workerId = (req.params.workerId || "").trim();
       if (!workerId) {
         return reply.code(400).send({ error: "workerId required" });
       }
@@ -3196,7 +3586,7 @@ export async function registerRoutes(
   }>("/api/v1/admin/nodes/:workerId/force-offline", async (req, reply) => {
     const admin = await requireSuperAdmin(req, reply, ctx);
     if (!admin) return;
-    const workerId = decodeURIComponent(req.params.workerId || "").trim();
+    const workerId = (req.params.workerId || "").trim();
     if (!workerId) {
       return reply.code(400).send({ error: "workerId required" });
     }
@@ -3245,7 +3635,7 @@ export async function registerRoutes(
     async (req, reply) => {
       const admin = await requireSuperAdmin(req, reply, ctx);
       if (!admin) return;
-      const workerId = decodeURIComponent(req.params.workerId || "").trim();
+      const workerId = (req.params.workerId || "").trim();
       if (!workerId) {
         return reply.code(400).send({ error: "workerId required" });
       }
@@ -3367,26 +3757,30 @@ export async function registerRoutes(
         ),
       };
     }
-    // All personas for this peer — one pipelined wave, not one LRANGE each
-    const personas = await listPersonas(ctx.db);
-    const memMap = await listMemoriesMany(
-      ctx.db,
-      q.botAccountId,
-      q.peerId,
-      personas.map((p) => p.id),
-    );
+    const [indexed, assigned] = await Promise.all([
+      listMemoryPersonaIds(ctx.db, q.botAccountId, q.peerId),
+      getAssignment(ctx.db, q.botAccountId, q.peerId),
+    ]);
+    const candidateIds = [
+      ...new Set([...indexed, ...(assigned?.persona_id ? [assigned.persona_id] : [])]),
+    ];
+    if (!candidateIds.length) return { total: 0, groups: [] };
+    const [personaMap, memMap] = await Promise.all([
+      getPersonasByIds(ctx.db, candidateIds),
+      listMemoriesMany(ctx.db, q.botAccountId, q.peerId, candidateIds),
+    ]);
     const groups: {
       personaId: string;
       personaName: string;
       memories: { id: string; content: string }[];
     }[] = [];
     let total = 0;
-    for (const p of personas) {
-      const mems = memMap.get(p.id);
+    for (const pid of candidateIds) {
+      const mems = memMap.get(pid);
       if (mems?.length) {
         groups.push({
-          personaId: p.id,
-          personaName: p.display_name,
+          personaId: pid,
+          personaName: personaMap.get(pid)?.display_name ?? pid,
           memories: mems.map((m) => ({ id: m.id, content: m.content })),
         });
         total += mems.length;
@@ -3437,15 +3831,32 @@ export async function registerRoutes(
   app.get("/api/v1/admin/users", async (req, reply) => {
     const admin = await requireAdmin(req, reply, ctx);
     if (!admin) return;
-    const users = await listUsers(ctx.db);
+    const query = req.query as {
+      q?: string;
+      page?: string;
+      limit?: string;
+      offset?: string;
+    };
+    const q = (query.q || "").trim().toLowerCase();
+    const { page, limit, offset } = parsePagination(query, 100, 500);
+    const allUsers = await listUsers(ctx.db);
+    const filtered = q
+      ? allUsers.filter((u) =>
+          [u.username, u.name, u.id]
+            .filter(Boolean)
+            .some((s) => String(s).toLowerCase().includes(q)),
+        )
+      : allUsers;
+    const total = filtered.length;
+    const pageUsers = filtered.slice(offset, offset + limit);
     const [botCounts, superAdminId] = await Promise.all([
       countBotsByOwners(
         ctx.db,
-        users.map((u) => u.id),
+        pageUsers.map((u) => u.id),
       ),
       resolveSuperAdminId(ctx.db),
     ]);
-    const mapped = users.map((u) => ({
+    const mapped = pageUsers.map((u) => ({
       id: u.id,
       username: u.username,
       name: u.name,
@@ -3461,7 +3872,7 @@ export async function registerRoutes(
       bannedReason: u.banned_reason ?? null,
       invitedBy: u.invited_by ?? null,
     }));
-    return { users: mapped };
+    return { users: mapped, total, page, limit };
   });
 
   app.get<{ Params: { id: string } }>(
@@ -3520,8 +3931,7 @@ export async function registerRoutes(
       });
     }
     if (!next && target.is_admin) {
-      const all = await listUsers(ctx.db);
-      const adminCount = all.filter((u) => u.is_admin).length;
+      const adminCount = await countAdmins();
       if (adminCount <= 1) {
         return reply
           .code(400)
@@ -3559,8 +3969,7 @@ export async function registerRoutes(
       });
     }
     if (target.is_admin) {
-      const all = await listUsers(ctx.db);
-      const adminCount = all.filter((u) => u.is_admin && !u.is_banned).length;
+      const adminCount = await countAdmins({ excludeBanned: true });
       if (adminCount <= 1) {
         return reply.code(400).send({ error: "cannot ban the last admin" });
       }
@@ -3625,8 +4034,7 @@ export async function registerRoutes(
       });
     }
     if (target.is_admin) {
-      const all = await listUsers(ctx.db);
-      const adminCount = all.filter((u) => u.is_admin).length;
+      const adminCount = await countAdmins();
       if (adminCount <= 1) {
         return reply.code(400).send({ error: "cannot delete the last admin" });
       }
@@ -3781,12 +4189,35 @@ export async function registerRoutes(
   app.get("/api/v1/admin/bots", async (req, reply) => {
     const admin = await requireAdmin(req, reply, ctx);
     if (!admin) return;
+    const query = req.query as {
+      q?: string;
+      status?: string;
+      page?: string;
+      limit?: string;
+      offset?: string;
+    };
+    const q = (query.q || "").trim().toLowerCase();
+    const statusFilter = (query.status || "").trim().toLowerCase();
+    const { page, limit, offset } = parsePagination(query, 100, 500);
     // listActiveBotIdsAsync is itself 2 chained RTTs — don't chain it after
     // the bot listing as well.
-    const [bots, activeIds] = await Promise.all([
+    const [allBots, activeIds] = await Promise.all([
       listBotAccounts(ctx.db),
       ctx.worker.listActiveBotIdsAsync(),
     ]);
+    let filtered = allBots;
+    if (statusFilter === "active" || statusFilter === "inactive") {
+      filtered = filtered.filter((b) => b.status === statusFilter);
+    }
+    if (q) {
+      filtered = filtered.filter((b) =>
+        [b.id, b.display_name, b.account_ref, b.owner_user_id]
+          .filter(Boolean)
+          .some((s) => String(s).toLowerCase().includes(q)),
+      );
+    }
+    const total = filtered.length;
+    const bots = filtered.slice(offset, offset + limit);
     const active = new Set(activeIds);
     const botIds = bots.map((b) => b.id);
     const [owners, tokenMap, peerStats] = await Promise.all([
@@ -3820,7 +4251,7 @@ export async function registerRoutes(
         updatedAt: b.updated_at,
       };
     });
-    return { bots: mapped };
+    return { bots: mapped, total, page, limit };
   });
 
   app.get<{ Params: { botId: string } }>(
@@ -3830,41 +4261,62 @@ export async function registerRoutes(
       if (!admin) return;
       const bot = await getBotAccount(ctx.db, req.params.botId);
       if (!bot) return reply.code(404).send({ error: "not found" });
-      const owner = bot.owner_user_id
-        ? await getUser(ctx.db, bot.owner_user_id)
-        : undefined;
-      const peers = await listPeers(ctx.db, bot.id);
+      const { page, limit, offset } = parsePagination(
+        req.query as { page?: string; limit?: string; offset?: string },
+        100,
+        300,
+      );
+      const [owner, allPeers] = await Promise.all([
+        bot.owner_user_id ? getUser(ctx.db, bot.owner_user_id) : undefined,
+        listPeers(ctx.db, bot.id),
+      ]);
+      const totalPeers = allPeers.length;
+      const pagePeers = allPeers.slice(offset, offset + limit);
       const [active, hasToken, asgMap] = await Promise.all([
         ctx.worker.listActiveBotIdsAsync().then((ids) => new Set(ids)),
         hasBotCredentials(ctx.db, bot.id),
         getAssignmentsMany(
           ctx.db,
-          peers.map((p) => ({
+          pagePeers.map((p) => ({
             botAccountId: p.bot_account_id,
             peerId: p.peer_id,
           })),
         ),
       ]);
-      // Message counts / last message still per-peer but parallelized
-      const peerItems = await Promise.all(
-        peers.map(async (p) => {
-          const [msgCount, recent] = await Promise.all([
-            countUserMessages(ctx.db, p.bot_account_id, p.peer_id),
-            listRecentMessages(ctx.db, p.bot_account_id, p.peer_id, 1),
-          ]);
-          const last = recent[recent.length - 1];
-          return {
-            peerId: p.peer_id,
-            approved: Boolean(p.approved),
-            personaId:
-              asgMap.get(`${p.bot_account_id}|${p.peer_id}`) ?? null,
-            createdAt: p.created_at ?? null,
-            messageCount: msgCount,
-            lastMessageAt: last?.created_at ?? null,
-            lastRole: last?.role ?? null,
-          };
-        }),
-      );
+      // Bounded chunks of 25 so bots with many peers cannot flood Redis
+      const peerItems: Array<{
+        peerId: string;
+        approved: boolean;
+        personaId: string | null;
+        createdAt: string | null;
+        messageCount: number;
+        lastMessageAt: string | null;
+        lastRole: string | null;
+      }> = [];
+      const PEER_CHUNK = 25;
+      for (let i = 0; i < pagePeers.length; i += PEER_CHUNK) {
+        const slice = pagePeers.slice(i, i + PEER_CHUNK);
+        const chunkItems = await Promise.all(
+          slice.map(async (p) => {
+            const [msgCount, recent] = await Promise.all([
+              countUserMessages(ctx.db, p.bot_account_id, p.peer_id),
+              listRecentMessages(ctx.db, p.bot_account_id, p.peer_id, 1),
+            ]);
+            const last = recent[recent.length - 1];
+            return {
+              peerId: p.peer_id,
+              approved: Boolean(p.approved),
+              personaId:
+                asgMap.get(`${p.bot_account_id}|${p.peer_id}`) ?? null,
+              createdAt: p.created_at ?? null,
+              messageCount: msgCount,
+              lastMessageAt: last?.created_at ?? null,
+              lastRole: last?.role ?? null,
+            };
+          }),
+        );
+        peerItems.push(...chunkItems);
+      }
       return {
         bot: {
           id: bot.id,
@@ -3881,6 +4333,9 @@ export async function registerRoutes(
           updatedAt: bot.updated_at,
         },
         peers: peerItems,
+        totalPeers,
+        page,
+        limit,
       };
     },
   );
@@ -4222,6 +4677,13 @@ export async function registerRoutes(
     if (!ctx.cfg.dataStreamEnabled || !ctx.activityBus) {
       return reply.code(503).send({ error: "data_stream_disabled" });
     }
+    const adminCount = activeSseByAdmin.get(admin.id) ?? 0;
+    if (
+      activeSseGlobal >= MAX_SSE_GLOBAL ||
+      adminCount >= MAX_SSE_PER_ADMIN
+    ) {
+      return reply.code(429).send({ error: "too_many_streams" });
+    }
 
     const q = req.query as {
       types?: string;
@@ -4238,32 +4700,77 @@ export async function registerRoutes(
     const backlogLimit = Math.min(Math.max(Number(q.limit) || 80, 0), 200);
     const bus = ctx.activityBus;
 
+    activeSseGlobal++;
+    activeSseByAdmin.set(admin.id, adminCount + 1);
+
     // Disable compression buffering for this response
     reply.hijack();
     const raw = reply.raw;
-    raw.writeHead(200, {
+    const headers: Record<string, string> = {
       "Content-Type": "text/event-stream; charset=utf-8",
-      "Cache-Control": "no-cache, no-transform",
+      "Cache-Control": "private, no-store, no-cache, no-transform",
       Connection: "keep-alive",
       "X-Accel-Buffering": "no",
-    });
+      "X-Content-Type-Options": "nosniff",
+      "X-Frame-Options": "DENY",
+    };
+    const origin = req.headers.origin;
+    if (origin && ctx.cfg.corsOrigins.has(origin)) {
+      headers["Access-Control-Allow-Origin"] = origin;
+      headers["Access-Control-Allow-Credentials"] = "true";
+      headers["Vary"] = "Origin";
+    }
+    raw.writeHead(200, headers);
 
     let closed = false;
+    let unsub: (() => void) | null = null;
+    let heartbeat: ReturnType<typeof setInterval> | null = null;
+
+    const onClose = () => {
+      if (closed) return;
+      closed = true;
+      activeSseGlobal = Math.max(0, activeSseGlobal - 1);
+      const cur = activeSseByAdmin.get(admin.id) ?? 0;
+      if (cur <= 1) activeSseByAdmin.delete(admin.id);
+      else activeSseByAdmin.set(admin.id, cur - 1);
+      if (heartbeat) {
+        clearInterval(heartbeat);
+        heartbeat = null;
+      }
+      if (unsub) {
+        unsub();
+        unsub = null;
+      }
+      try {
+        raw.end();
+      } catch {
+        /* */
+      }
+    };
+
+    // Register before any await so early disconnects always release counters and avoid leaks
+    req.raw.on("close", onClose);
+    req.raw.on("error", onClose);
+
     const write = (chunk: string) => {
       if (closed) return;
       try {
         raw.write(chunk);
       } catch {
-        closed = true;
+        onClose();
       }
     };
 
-    const sendEvent = (ev: import("./activity-stream.js").StreamEvent) => {
+    const sendEvent = (
+      ev: import("./activity-stream.js").StreamEvent,
+      isLive: boolean,
+    ) => {
+      if (closed) return;
       if (typeFilter && !streamTypeMatches(ev.type, typeFilter)) return;
+      if (isLive && raw.writableLength > MAX_SSE_BACKPRESSURE) return;
       const shaped = shapeStreamEventForClient(ev, full);
-      write(`id: ${shaped.id}\n`);
-      write(`event: activity\n`);
-      write(`data: ${JSON.stringify(shaped)}\n\n`);
+      const safeId = String(shaped.id || "").replace(/[\r\n]+/g, " ");
+      write(`id: ${safeId}\nevent: activity\ndata: ${JSON.stringify(shaped)}\n\n`);
     };
 
     write(`event: meta\ndata: ${JSON.stringify({
@@ -4274,43 +4781,33 @@ export async function registerRoutes(
       ts: new Date().toISOString(),
     })}\n\n`);
 
-    if (backlogLimit > 0) {
+    if (backlogLimit > 0 && !closed) {
       try {
         let backlog = await bus.recentMerged(backlogLimit);
+        if (closed) return;
         if (typeFilter) {
           backlog = backlog.filter((e) => streamTypeMatches(e.type, typeFilter));
         }
         // Send oldest first so UI can append chronologically
         for (const ev of backlog.slice().reverse()) {
-          sendEvent(ev);
+          if (closed) return;
+          sendEvent(ev, false);
         }
       } catch {
         /* */
       }
     }
 
-    const unsub = bus.subscribe((ev) => {
-      sendEvent(ev);
+    if (closed) return;
+
+    unsub = bus.subscribe((ev) => {
+      sendEvent(ev, true);
     });
 
-    const heartbeat = setInterval(() => {
+    heartbeat = setInterval(() => {
+      if (closed || raw.writableLength > MAX_SSE_BACKPRESSURE) return;
       write(`: ping ${Date.now()}\n\n`);
     }, heartbeatSec * 1000);
-
-    const onClose = () => {
-      if (closed) return;
-      closed = true;
-      clearInterval(heartbeat);
-      unsub();
-      try {
-        raw.end();
-      } catch {
-        /* */
-      }
-    };
-
-    req.raw.on("close", onClose);
-    req.raw.on("error", onClose);
   });
 
   app.get("/api/v1/admin/usage", async (req, reply) => {
@@ -4335,10 +4832,17 @@ export async function registerRoutes(
   app.get("/api/v1/admin/personas", async (req, reply) => {
     const admin = await requireAdmin(req, reply, ctx);
     if (!admin) return;
-    const q = ((req.query as { q?: string }).q ?? "").trim().toLowerCase();
+    const query = req.query as {
+      q?: string;
+      includeDisabled?: string;
+      page?: string;
+      limit?: string;
+      offset?: string;
+    };
+    const q = (query.q ?? "").trim().toLowerCase();
     const includeDisabled =
-      (req.query as { includeDisabled?: string }).includeDisabled === "1" ||
-      (req.query as { includeDisabled?: string }).includeDisabled === "true";
+      query.includeDisabled === "1" || query.includeDisabled === "true";
+    const { page, limit, offset } = parsePagination(query, 100, 500);
     const all = await listPersonas(ctx.db);
     let personas = includeDisabled ? all : all.filter((p) => p.enabled);
     if (q) {
@@ -4349,9 +4853,13 @@ export async function registerRoutes(
         return hay.includes(q);
       });
     }
+    const total = personas.length;
+    const slice = personas.slice(offset, offset + limit);
     return {
-      total: personas.length,
-      personas: personas.map((p) =>
+      total,
+      page,
+      limit,
+      personas: slice.map((p) =>
         personaPublicDto(p, {
           enabled: p.enabled !== 0,
           isDefault: Boolean(p.is_default),
@@ -4411,14 +4919,47 @@ export async function registerRoutes(
       tags?: string[];
       visibility?: "public" | "private";
       systemPrompt?: string;
+      mode?: "prompt" | "chatflow";
+      llmProviderId?: string | null;
+      webSearchEnabled?: boolean;
+      contentPolicy?: string;
+      graphJson?: unknown;
     };
   }>("/api/v1/admin/personas/:id", async (req, reply) => {
     const admin = await requireAdmin(req, reply, ctx);
     if (!admin) return;
     const p = await getPersona(ctx.db, req.params.id);
     if (!p) return reply.code(404).send({ error: "not found" });
+    const body = req.body ?? {};
+    const fieldErr = validatePersonaTextFields(body);
+    if (fieldErr) return reply.code(400).send({ error: fieldErr });
     try {
-      const persona = await updatePersonaMeta(ctx.db, p.id, req.body ?? {});
+      if (body.graphJson !== undefined) {
+        validateChatflowGraph(body.graphJson, {
+          maxNodes: ctx.cfg.chatflowMaxNodes,
+        });
+      }
+      const patch: Parameters<typeof updatePersonaMeta>[2] = {};
+      if (body.displayName !== undefined) patch.displayName = body.displayName;
+      if (body.description !== undefined) patch.description = body.description;
+      if (body.tags !== undefined) patch.tags = body.tags;
+      if (body.visibility === "public" || body.visibility === "private") {
+        patch.visibility = body.visibility;
+      }
+      if (body.systemPrompt !== undefined) patch.systemPrompt = body.systemPrompt;
+      if (body.mode === "prompt" || body.mode === "chatflow") {
+        patch.mode = body.mode;
+      }
+      if (body.llmProviderId !== undefined) {
+        patch.llmProviderId = body.llmProviderId;
+      }
+      if (typeof body.webSearchEnabled === "boolean") {
+        patch.webSearchEnabled = body.webSearchEnabled;
+      }
+      if (body.graphJson !== undefined) {
+        patch.graphJson = body.graphJson;
+      }
+      const persona = await updatePersonaMeta(ctx.db, p.id, patch);
       await writeAudit(ctx.db, "admin_persona_updated", admin.id, {
         id: p.id,
       });
@@ -4480,6 +5021,8 @@ export async function registerRoutes(
     if (!body?.slug || !body.displayName || !body.systemPrompt) {
       return reply.code(400).send({ error: "missing fields" });
     }
+    const fieldErr = validatePersonaTextFields(body);
+    if (fieldErr) return reply.code(400).send({ error: fieldErr });
     if (await getPersonaBySlug(ctx.db, body.slug)) {
       return reply.code(409).send({ error: "slug exists" });
     }
@@ -4507,6 +5050,10 @@ export async function registerRoutes(
     if (!req.body?.systemPrompt) {
       return reply.code(400).send({ error: "systemPrompt required" });
     }
+    const fieldErr = validatePersonaTextFields({
+      systemPrompt: req.body.systemPrompt,
+    });
+    if (fieldErr) return reply.code(400).send({ error: fieldErr });
     try {
       const version = await publishPersonaVersion(
         ctx.db,
@@ -4531,7 +5078,11 @@ export async function registerRoutes(
       q?: string;
       enabled?: string;
       status?: string;
+      page?: string;
+      limit?: string;
+      offset?: string;
     };
+    const { page, limit, offset } = parsePagination(q, 100, 500);
     const reviewStatus =
       q.status === "pending" ||
       q.status === "approved" ||
@@ -4547,7 +5098,9 @@ export async function registerRoutes(
     } else if (q.enabled === "0" || q.enabled === "false") {
       stickers = stickers.filter((s) => !s.enabled);
     }
-    return { stickers, pendingCount };
+    const total = stickers.length;
+    const slice = stickers.slice(offset, offset + limit);
+    return { stickers: slice, total, page, limit, pendingCount };
   });
 
   app.get<{ Params: { id: string } }>(
@@ -4815,26 +5368,30 @@ export async function registerRoutes(
         ),
       };
     }
-    const personas = await listPersonas(ctx.db);
-    // One pipelined wave instead of one LRANGE per persona on the platform
-    const memMap = await listMemoriesMany(
-      ctx.db,
-      q.botAccountId,
-      q.peerId,
-      personas.map((p) => p.id),
-    );
+    const [indexed, assigned] = await Promise.all([
+      listMemoryPersonaIds(ctx.db, q.botAccountId, q.peerId),
+      getAssignment(ctx.db, q.botAccountId, q.peerId),
+    ]);
+    const candidateIds = [
+      ...new Set([...indexed, ...(assigned?.persona_id ? [assigned.persona_id] : [])]),
+    ];
+    if (!candidateIds.length) return { total: 0, groups: [] };
+    const [personaMap, memMap] = await Promise.all([
+      getPersonasByIds(ctx.db, candidateIds),
+      listMemoriesMany(ctx.db, q.botAccountId, q.peerId, candidateIds),
+    ]);
     const groups: {
       personaId: string;
       personaName: string;
       memories: { id: string; content: string }[];
     }[] = [];
     let total = 0;
-    for (const p of personas) {
-      const mems = memMap.get(p.id);
+    for (const pid of candidateIds) {
+      const mems = memMap.get(pid);
       if (mems?.length) {
         groups.push({
-          personaId: p.id,
-          personaName: p.display_name,
+          personaId: pid,
+          personaName: personaMap.get(pid)?.display_name ?? pid,
           memories: mems.map((m) => ({ id: m.id, content: m.content })),
         });
         total += mems.length;

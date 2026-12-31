@@ -271,12 +271,14 @@ export interface AppConfig {
   nodeRegion: string;
   /** App version string for worker heartbeat */
   appVersion: string;
-  /** Consume OTA update jobs from Redis (default true) */
+  /** Consume OTA update jobs from Redis (default false; opt-in with OTA_ENABLED=true) */
   otaEnabled: boolean;
-  /** Allow pnpm install during OTA when lock/package.json changes */
+  /** Allow pnpm install during OTA when lock/package.json changes (default false) */
   otaAllowInstall: boolean;
   /** Staging dir for OTA writes (absolute or relative to repo root) */
   otaStagingDir: string;
+  /** Ed25519 public key (hex/PEM/base64) required to verify OTA release packs */
+  otaSigningPubkey: string;
   /** Admin live activity stream (SSE) */
   dataStreamEnabled: boolean;
   /** Redis command sample rate for stream (0–1) */
@@ -493,15 +495,20 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     originProxySecret: (env.ORIGIN_PROXY_SECRET ?? "").trim(),
     sessionCookieName: env.SESSION_COOKIE_NAME ?? "wa_session",
     adminIds: parseAdminIds(env.LINUXDO_ADMIN_IDS),
-    cookieSecure: env.COOKIE_SECURE === "true",
+    cookieSecure:
+      env.COOKIE_SECURE === undefined || env.COOKIE_SECURE === ""
+        ? publicBaseUrl.trim().toLowerCase().startsWith("https://")
+        : env.COOKIE_SECURE === "true",
     corsOrigins,
     nodeLabel: (env.NODE_LABEL ?? "").trim(),
     nodeRegion: (env.NODE_REGION ?? "").trim(),
     appVersion: resolveAppVersion(env, repoRoot),
-    otaEnabled: env.OTA_ENABLED !== "false",
-    otaAllowInstall: env.OTA_ALLOW_INSTALL !== "false",
-    otaStagingDir: (env.OTA_STAGING_DIR ?? ".wa-update-staging").trim() ||
+    otaEnabled: env.OTA_ENABLED === "true",
+    otaAllowInstall: env.OTA_ALLOW_INSTALL === "true",
+    otaStagingDir:
+      (env.OTA_STAGING_DIR ?? ".wa-update-staging").trim() ||
       ".wa-update-staging",
+    otaSigningPubkey: (env.OTA_SIGNING_PUBKEY ?? "").trim(),
     dataStreamEnabled: env.DATA_STREAM_ENABLED !== "false",
     dataStreamRedisSample: Math.min(
       1,

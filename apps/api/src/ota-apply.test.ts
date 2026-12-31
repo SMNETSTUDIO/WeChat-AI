@@ -3,8 +3,93 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
-import { createHash } from "node:crypto";
-import { scanLocalOtaHashes } from "./ota-apply.js";
+import { createHash, generateKeyPairSync } from "node:crypto";
+import {
+  K,
+  buildReleaseMeta,
+  putBlobChunks,
+  signReleaseMeta,
+  type Db,
+  type NodeUpdateJob,
+  type NodeUpdateStatus,
+  type ReleaseMeta,
+} from "@wechat-ai/db";
+import { applyOtaJob, scanLocalOtaHashes } from "./ota-apply.js";
+
+function createFakeOtaDb() {
+  const strings = new Map<string, string>();
+  const buffers = new Map<string, Buffer>();
+  const db = {
+    async getJson<T>(key: string): Promise<T | null> {
+      const raw = strings.get(key);
+      return raw ? (JSON.parse(raw) as T) : null;
+    },
+    async setJson(key: string, val: unknown): Promise<void> {
+      strings.set(key, JSON.stringify(val));
+    },
+    async del(...keys: string[]): Promise<void> {
+      for (const k of keys) {
+        strings.delete(k);
+        buffers.delete(k);
+      }
+    },
+    redis: {
+      async exists(key: string): Promise<number> {
+        return strings.has(key) || buffers.has(key) ? 1 : 0;
+      },
+      pipeline() {
+        const ops: Array<() => [null, unknown]> = [];
+        const pipe = {
+          set(key: string, val: Buffer) {
+            ops.push(() => {
+              buffers.set(key, Buffer.from(val));
+              return [null, "OK"];
+            });
+            return pipe;
+          },
+          getBuffer(key: string) {
+            ops.push(() => [null, buffers.get(key) ?? null]);
+            return pipe;
+          },
+          async exec() {
+            return ops.map((fn) => fn());
+          },
+        };
+        return pipe;
+      },
+    },
+  };
+  return {
+    db: db as unknown as Db,
+    getStatus: (workerId: string): NodeUpdateStatus | null => {
+      const raw = strings.get(K.workerUpdateStatus(workerId));
+      return raw ? (JSON.parse(raw) as NodeUpdateStatus) : null;
+    },
+    setMeta: (meta: ReleaseMeta) => {
+      strings.set(K.releaseMeta(meta.version), JSON.stringify(meta));
+    },
+  };
+}
+
+function makeFakeRepo(): string {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "wa-ota-apply-"));
+  fs.writeFileSync(path.join(root, "package.json"), '{"version":"1.0.0"}');
+  fs.mkdirSync(path.join(root, "apps", "api", "src"), { recursive: true });
+  fs.writeFileSync(
+    path.join(root, "apps", "api", "src", "index.ts"),
+    "export const v = 1;\n",
+  );
+  return root;
+}
+
+function makeJob(version = "1.0.1"): NodeUpdateJob {
+  return {
+    version,
+    requestedAt: new Date().toISOString(),
+    requestedBy: "admin",
+    force: false,
+  };
+}
 
 describe("ota-apply scanLocalOtaHashes", () => {
   it("scans allowed files under a fake monorepo", () => {
@@ -47,6 +132,155 @@ describe("ota-apply scanLocalOtaHashes", () => {
         .update(fs.readFileSync(path.join(root, "package.json")))
         .digest("hex");
       assert.equal(map.get("package.json"), h);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("ota-apply applyOtaJob security and apply", () => {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const pubPem = publicKey.export({ type: "spki", format: "pem" }).toString();
+  const privPem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+
+  async function seedSignedRelease(fake: ReturnType<typeof createFakeOtaDb>, content = "export const v = 2;\n") {
+    const data = Buffer.from(content, "utf8");
+    const hash = createHash("sha256").update(data).digest("hex");
+    await putBlobChunks(fake.db, hash, data);
+    const meta = buildReleaseMeta({
+      version: "1.0.1",
+      files: [{ path: "apps/api/src/index.ts", sha256: hash, size: data.length }],
+      createdBy: "ci",
+    });
+    meta.signature = signReleaseMeta(meta, privPem);
+    fake.setMeta(meta);
+    return meta;
+  }
+
+  it("rejects when signingPubkey is missing", async () => {
+    const root = makeFakeRepo();
+    const fake = createFakeOtaDb();
+    try {
+      await seedSignedRelease(fake);
+      const res = await applyOtaJob(
+        {
+          db: fake.db,
+          workerId: "w1",
+          repoRoot: root,
+          appVersion: "1.0.0",
+          stagingDir: ".wa-update-staging",
+          allowInstall: false,
+        },
+        makeJob(),
+      );
+      assert.equal(res, "failed");
+      assert.equal(fake.getStatus("w1")?.error, "ota_signing_pubkey_missing");
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects unsigned and tampered releases", async () => {
+    const root = makeFakeRepo();
+    const fake = createFakeOtaDb();
+    try {
+      const meta = await seedSignedRelease(fake);
+      fake.setMeta({ ...meta, signature: undefined });
+      assert.equal(
+        await applyOtaJob(
+          {
+            db: fake.db,
+            workerId: "w1",
+            repoRoot: root,
+            appVersion: "1.0.0",
+            stagingDir: ".wa-update-staging",
+            allowInstall: false,
+            signingPubkey: pubPem,
+          },
+          makeJob(),
+        ),
+        "failed",
+      );
+      assert.equal(fake.getStatus("w1")?.error, "release_signature_invalid");
+
+      fake.setMeta({ ...meta, packSha256: "0".repeat(64) });
+      assert.equal(
+        await applyOtaJob(
+          {
+            db: fake.db,
+            workerId: "w1",
+            repoRoot: root,
+            appVersion: "1.0.0",
+            stagingDir: ".wa-update-staging",
+            allowInstall: false,
+            signingPubkey: pubPem,
+          },
+          makeJob(),
+        ),
+        "failed",
+      );
+      assert.equal(fake.getStatus("w1")?.error, "release_pack_sha256_mismatch");
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects stagingDir escaping repository root", async () => {
+    const root = makeFakeRepo();
+    const fake = createFakeOtaDb();
+    try {
+      await seedSignedRelease(fake);
+      const res = await applyOtaJob(
+        {
+          db: fake.db,
+          workerId: "w1",
+          repoRoot: root,
+          appVersion: "1.0.0",
+          stagingDir: "../escape",
+          allowInstall: false,
+          signingPubkey: pubPem,
+        },
+        makeJob(),
+      );
+      assert.equal(res, "failed");
+      assert.equal(fake.getStatus("w1")?.error, "staging_dir_outside_repo");
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("applies a valid Ed25519-signed release and invokes beforeRestart", async () => {
+    const root = makeFakeRepo();
+    const fake = createFakeOtaDb();
+    let restarted = false;
+    try {
+      await seedSignedRelease(fake, "export const v = 2;\n");
+      const res = await applyOtaJob(
+        {
+          db: fake.db,
+          workerId: "w1",
+          repoRoot: root,
+          appVersion: "1.0.0",
+          stagingDir: ".wa-update-staging",
+          allowInstall: false,
+          signingPubkey: pubPem,
+          beforeRestart: () => {
+            restarted = true;
+          },
+        },
+        makeJob(),
+      );
+      assert.equal(res, "applied");
+      assert.equal(restarted, true);
+      assert.equal(
+        fs.readFileSync(path.join(root, "apps", "api", "src", "index.ts"), "utf8"),
+        "export const v = 2;\n",
+      );
+      assert.equal(
+        fs.readFileSync(path.join(root, ".wa-version"), "utf8").trim(),
+        "1.0.1",
+      );
+      assert.equal(fake.getStatus("w1")?.phase, "restarting");
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }

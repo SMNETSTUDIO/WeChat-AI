@@ -1,4 +1,5 @@
 import type { ChatService, TryChatService } from "@wechat-ai/core";
+import { LlmClient } from "@wechat-ai/llm";
 import type { ActivityBus } from "./activity-stream.js";
 import type { AppConfig } from "./config.js";
 import type { RuntimeSettingKey } from "./runtime-settings-spec.js";
@@ -42,7 +43,14 @@ const CHAT_KEYS: RuntimeSettingKey[] = [
   "chatflowHttpAllowlist",
   "chatflowMaxSteps",
   "chatflowMaxNodes",
+  "visionEnabled",
   "visionMode",
+  "visionModel",
+  "visionCaptionMaxTokens",
+];
+
+const VISION_CLIENT_KEYS: RuntimeSettingKey[] = [
+  "visionEnabled",
   "visionModel",
   "visionCaptionMaxTokens",
 ];
@@ -112,7 +120,6 @@ const WORKER_KEYS: RuntimeSettingKey[] = [
   "nodeRegion",
   "otaEnabled",
   "otaAllowInstall",
-  "otaStagingDir",
 ];
 
 const STREAM_KEYS: RuntimeSettingKey[] = [
@@ -128,6 +135,11 @@ function touched(
   return keys.some((k) => changed.has(k));
 }
 
+function normToolsBaseUrl(raw: string): string | undefined {
+  const s = (raw || "").trim().replace(/\/+$/, "");
+  return s || undefined;
+}
+
 /**
  * Push the current effective config into services that snapshot their options
  * at construction. Route handlers need nothing here — they read `ctx.cfg.*`
@@ -138,6 +150,20 @@ export function applyRuntimeConfigToServices(
   cfg: AppConfig,
   targets: RuntimeConfigTargets,
 ): void {
+  const toolsBaseUrl = normToolsBaseUrl(cfg.toolsBaseUrl);
+
+  if (touched(changed, VISION_CLIENT_KEYS)) {
+    const visionClient = cfg.visionEnabled
+      ? LlmClient.forPlatform({
+          baseURL: cfg.visionBaseUrl || cfg.llmBaseUrl,
+          apiKey: cfg.visionApiKey || cfg.llmApiKey || "missing",
+          model: cfg.visionModel || cfg.llmModel,
+          maxTokens: cfg.visionCaptionMaxTokens,
+        })
+      : null;
+    targets.chat.setVisionClient(visionClient);
+  }
+
   if (touched(changed, CHAT_KEYS)) {
     targets.chat.applyRuntimeOptions({
       shortHistoryLimit: cfg.shortHistoryLimit,
@@ -156,7 +182,7 @@ export function applyRuntimeConfigToServices(
       timeToolTimeZone: cfg.timeToolTimeZone,
       webSearchEnabled: cfg.webSearchEnabled,
       webSearchMaxResults: cfg.webSearchMaxResults,
-      toolsBaseUrl: cfg.toolsBaseUrl || undefined,
+      toolsBaseUrl,
       toolsApiKey: cfg.toolsApiKey || undefined,
       toolsTimeoutMs: cfg.toolsTimeoutMs,
       chatflowHttpAllowHosts: cfg.chatflowHttpAllowlist,
@@ -180,7 +206,7 @@ export function applyRuntimeConfigToServices(
       maxChunkChars: cfg.maxChunkChars,
       timeToolEnabled: cfg.timeToolEnabled,
       timeToolTimeZone: cfg.timeToolTimeZone,
-      toolsBaseUrl: cfg.toolsBaseUrl || undefined,
+      toolsBaseUrl,
       toolsApiKey: cfg.toolsApiKey || undefined,
       toolsTimeoutMs: cfg.toolsTimeoutMs,
       webSearchEnabled: cfg.webSearchEnabled,
@@ -246,7 +272,6 @@ export function applyRuntimeConfigToServices(
       nodeRegion: cfg.nodeRegion,
       otaEnabled: cfg.otaEnabled,
       otaAllowInstall: cfg.otaAllowInstall,
-      otaStagingDir: cfg.otaStagingDir,
     });
   }
 

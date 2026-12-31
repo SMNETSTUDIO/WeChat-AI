@@ -51,9 +51,16 @@ export function newOAuthState(): string {
   return randomBytes(24).toString("hex");
 }
 
+export function generatePkcePair(): { verifier: string; challenge: string } {
+  const verifier = randomBytes(32).toString("base64url");
+  const challenge = createHash("sha256").update(verifier).digest("base64url");
+  return { verifier, challenge };
+}
+
 export function buildAuthorizeUrl(
   cfg: LinuxDoOAuthConfig,
   state: string,
+  codeChallenge?: string,
 ): string {
   const u = new URL(cfg.authorizeUrl);
   u.searchParams.set("client_id", cfg.clientId);
@@ -61,20 +68,29 @@ export function buildAuthorizeUrl(
   u.searchParams.set("response_type", "code");
   u.searchParams.set("scope", cfg.scope);
   u.searchParams.set("state", state);
+  if (codeChallenge) {
+    u.searchParams.set("code_challenge", codeChallenge);
+    u.searchParams.set("code_challenge_method", "S256");
+  }
   return u.toString();
 }
 
 export async function exchangeCode(
   cfg: LinuxDoOAuthConfig,
   code: string,
+  codeVerifier?: string,
 ): Promise<{ access_token: string; token_type?: string }> {
-  const body = new URLSearchParams({
+  const params: Record<string, string> = {
     grant_type: "authorization_code",
     client_id: cfg.clientId,
     client_secret: cfg.clientSecret,
     code,
     redirect_uri: cfg.redirectUri,
-  });
+  };
+  if (codeVerifier) {
+    params.code_verifier = codeVerifier;
+  }
+  const body = new URLSearchParams(params);
   const res = await fetch(cfg.tokenUrl, {
     method: "POST",
     headers: {
@@ -82,6 +98,7 @@ export async function exchangeCode(
       Accept: "application/json",
     },
     body,
+    signal: AbortSignal.timeout(15_000),
   });
   const text = await res.text();
   let data: {
@@ -93,13 +110,11 @@ export async function exchangeCode(
   try {
     data = JSON.parse(text) as typeof data;
   } catch {
-    throw new Error(`token exchange invalid JSON: HTTP ${res.status} ${text.slice(0, 200)}`);
+    throw new Error(`token exchange invalid JSON: HTTP ${res.status}`);
   }
   if (!res.ok || !data.access_token) {
     throw new Error(
-      data.error_description ||
-        data.error ||
-        `token exchange HTTP ${res.status}: ${text.slice(0, 200)}`,
+      data.error_description || data.error || `token exchange HTTP ${res.status}`,
     );
   }
   return { access_token: data.access_token, token_type: data.token_type };
@@ -193,6 +208,7 @@ export async function fetchUserInfo(
       Authorization: `Bearer ${accessToken}`,
       Accept: "application/json",
     },
+    signal: AbortSignal.timeout(15_000),
   });
   const text = await res.text();
   let data: Record<string, unknown>;
@@ -202,7 +218,7 @@ export async function fetchUserInfo(
     throw new Error(`userinfo invalid JSON: HTTP ${res.status}`);
   }
   if (!res.ok) {
-    throw new Error(`userinfo HTTP ${res.status}: ${text.slice(0, 200)}`);
+    throw new Error(`userinfo HTTP ${res.status}`);
   }
   // Some providers nest under { user: {...} }
   if (data.user && typeof data.user === "object") {

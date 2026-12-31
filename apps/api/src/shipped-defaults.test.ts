@@ -121,4 +121,42 @@ describe("shipped defaults: other optional features stay off", () => {
   it("unapproved users cannot chat", () => {
     assert.equal(bare().allowUnapproved, false);
   });
+
+  it("OTA updates and pnpm install are off by default and only \"true\" enables them", () => {
+    const cfg = bare();
+    assert.equal(cfg.otaEnabled, false);
+    assert.equal(cfg.otaAllowInstall, false);
+    for (const raw of ["1", "yes", "on", "TRUE"]) {
+      const c = loadConfig({
+        OTA_ENABLED: raw,
+        OTA_ALLOW_INSTALL: raw,
+      } as NodeJS.ProcessEnv);
+      assert.equal(c.otaEnabled, false);
+      assert.equal(c.otaAllowInstall, false);
+    }
+    const enabled = loadConfig({
+      OTA_ENABLED: "true",
+      OTA_ALLOW_INSTALL: "true",
+    } as NodeJS.ProcessEnv);
+    assert.equal(enabled.otaEnabled, true);
+    assert.equal(enabled.otaAllowInstall, true);
+  });
+});
+
+describe("shipped defaults: cookieSecure tracks PUBLIC_BASE_URL when unset", () => {
+  it("defaults false for http://localhost and true for https:// PUBLIC_BASE_URL", () => {
+    assert.equal(bare().cookieSecure, false);
+    assert.equal(
+      loadConfig({ PUBLIC_BASE_URL: "https://chat.example.com" } as NodeJS.ProcessEnv)
+        .cookieSecure,
+      true,
+    );
+    assert.equal(
+      loadConfig({
+        PUBLIC_BASE_URL: "https://chat.example.com",
+        COOKIE_SECURE: "false",
+      } as NodeJS.ProcessEnv).cookieSecure,
+      false,
+    );
+  });
 });

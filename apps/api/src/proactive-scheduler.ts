@@ -1,10 +1,9 @@
 import {
   type Db,
-  getBotAccount,
+  getBotAccountsByIds,
   getContextToken,
   getProactiveDayCount,
   incrProactiveDayCount,
-  listProactivePeerIds,
   markPeerProactive,
   releaseProactiveLock,
   tryAcquireProactiveLock,
@@ -34,15 +33,10 @@ export interface ProactiveSchedulerOptions {
   lockTtlSec: number;
   attemptCooldownHours: number;
   log?: (msg: string, extra?: unknown) => void;
-  /**
-   * Bots this process currently long-polls (has live ILinkClient).
-   */
+  /** Bots this process currently long-polls (has live ILinkClient). */
   getLocalBotIds: () => string[];
   getClient: (botId: string) => ILinkClient | undefined;
-  /**
-   * Serialize send with inbound reply chain for the same peer.
-   * Handler should perform send + mark success.
-   */
+  /** Serialize send with inbound reply chain for the same peer. */
   runOnPeerChain: (
     botId: string,
     peerId: string,
@@ -64,23 +58,10 @@ export class ProactiveScheduler {
   private stopped = true;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private running = false;
-  /**
-   * Bumped on every stop(). An in-flight tick re-arms the chain from its
-   * `finally`, which stop() cannot cancel — without this, a disable/enable
-   * toggle during a tick leaves the old chain running untracked alongside the
-   * new one and the scan rate doubles per toggle.
-   */
   private gen = 0;
 
   constructor(private opts: ProactiveSchedulerOptions) {}
 
-  /**
-   * Apply admin-editable settings in place (runtime settings reload).
-   *
-   * `globalEnabled` is latched by start(): the scheduler early-returns and
-   * leaves `stopped = true`, so flipping it on has to re-enter start() rather
-   * than just mutate the flag.
-   */
   applyRuntimeOptions(patch: Partial<ProactiveSchedulerOptions>): void {
     const wasEnabled = this.opts.globalEnabled;
     Object.assign(this.opts, patch);
@@ -134,7 +115,6 @@ export class ProactiveScheduler {
           );
         })
         .finally(() => {
-          // A tick started before a stop() must not resurrect the chain.
           this.scheduleNext(this.opts.scanIntervalSec * 1000, gen);
         });
     }, ms);
@@ -157,45 +137,55 @@ export class ProactiveScheduler {
       if (!botIds.length) return { sent, skipped, considered };
 
       const budget = Math.max(1, this.opts.maxPerScan);
+      const botMap = await getBotAccountsByIds(this.opts.db, botIds);
+      const activeBots = botIds
+        .map((id) => ({ id, bot: botMap.get(id), client: this.opts.getClient(id) }))
+        .filter((x) => x.bot && x.bot.status === "active" && x.client)
+        .map((x) => ({
+          botId: x.id,
+          bot: x.bot!,
+          client: x.client!,
+          cfg: mergeBotProactiveConfig(x.bot!, {
+            idleHours: this.opts.defaultIdleHours,
+            minIntervalHours: this.opts.defaultMinIntervalHours,
+            maxPerDay: this.opts.defaultMaxPerDay,
+            quietHours: this.opts.defaultQuietHours,
+          }),
+        }))
+        .filter((x) => x.cfg.enabled);
 
-      for (const botId of botIds) {
+      if (!activeBots.length) return { sent, skipped, considered };
+
+      // Batch SMEMBERS across all active bots in one pipeline
+      const smPipe = this.opts.db.redis.pipeline();
+      for (const b of activeBots) {
+        smPipe.smembers(K.proactivePeersByBot(b.botId));
+      }
+      const smRes = (await smPipe.exec()) ?? [];
+
+      for (let bi = 0; bi < activeBots.length; bi++) {
         if (this.stopped || sent >= budget) break;
-        const client = this.opts.getClient(botId);
-        if (!client) continue;
-
-        const bot = await getBotAccount(this.opts.db, botId);
-        if (!bot || bot.status !== "active") continue;
-
-        const cfg = mergeBotProactiveConfig(bot, {
-          idleHours: this.opts.defaultIdleHours,
-          minIntervalHours: this.opts.defaultMinIntervalHours,
-          maxPerDay: this.opts.defaultMaxPerDay,
-          quietHours: this.opts.defaultQuietHours,
-        });
-        if (!cfg.enabled) continue;
-
-        const peerIds = await listProactivePeerIds(this.opts.db, botId);
+        const { botId, bot, client, cfg } = activeBots[bi]!;
+        const peerIds = (
+          Array.isArray(smRes[bi]?.[1]) ? (smRes[bi]![1] as string[]) : []
+        ).filter(Boolean);
         if (!peerIds.length) continue;
 
-        for (const peerId of peerIds) {
-          if (this.stopped || sent >= budget) break;
-          considered++;
+        const peers = await this.opts.db.mgetJson<Peer>(
+          peerIds.map((pid) => K.peer(botId, pid)),
+        );
 
-          const peer = await this.opts.db.getJson<Peer>(
-            K.peer(botId, peerId),
-          );
+        for (let pi = 0; pi < peerIds.length; pi++) {
+          if (this.stopped || sent >= budget) break;
+          const peerId = peerIds[pi]!;
+          const peer = peers[pi];
+          considered++;
           if (!peer) continue;
 
-          const contextToken = await getContextToken(
-            this.opts.db,
-            botId,
-            peerId,
-          );
-          const dayCount = await getProactiveDayCount(
-            this.opts.db,
-            botId,
-            peerId,
-          );
+          const [contextToken, dayCount] = await Promise.all([
+            getContextToken(this.opts.db, botId, peerId),
+            getProactiveDayCount(this.opts.db, botId, peerId),
+          ]);
 
           const elig = isProactiveEligible({
             botStatus: bot.status,
@@ -236,16 +226,28 @@ export class ProactiveScheduler {
 
           try {
             await this.opts.runOnPeerChain(botId, peerId, async () => {
-              // Re-check context in case it was cleared
-              const tok =
-                contextToken ||
-                (await getContextToken(this.opts.db, botId, peerId));
+              // Re-read peer and context token inside peer chain to avoid
+              // nudging a user who just replied while waiting for the lock.
+              const [freshPeer, tok] = await Promise.all([
+                this.opts.db.getJson<Peer>(K.peer(botId, peerId)),
+                getContextToken(this.opts.db, botId, peerId),
+              ]);
               if (!tok) {
                 await markPeerProactive(this.opts.db, botId, peerId, {
                   sent: false,
                 });
                 this.opts.log?.(
                   `[proactive] bot=${botId} peer=${peerId} action=no_ctx`,
+                );
+                skipped++;
+                return;
+              }
+              if (
+                freshPeer &&
+                freshPeer.last_activity_at !== peer.last_activity_at
+              ) {
+                this.opts.log?.(
+                  `[proactive] bot=${botId} peer=${peerId} action=skip reason=recent_activity`,
                 );
                 skipped++;
                 return;
@@ -279,7 +281,7 @@ export class ProactiveScheduler {
                 return;
               }
 
-              let parts: ReplyPart[] =
+              const parts: ReplyPart[] =
                 result.parts && result.parts.length > 0
                   ? result.parts
                   : result.bubbles && result.bubbles.length > 0

@@ -197,6 +197,10 @@ export interface WorkerOptions {
   otaEnabled?: boolean;
   otaAllowInstall?: boolean;
   otaStagingDir?: string;
+  /** Ed25519 public key used to verify OTA release manifests */
+  otaSigningPubkey?: string;
+  /** Graceful restart callback invoked after OTA files are applied */
+  onOtaRestart?: () => void | Promise<void>;
   log?: (msg: string, extra?: unknown) => void;
 }
 
@@ -291,10 +295,18 @@ export class BotWorkerManager {
   private loops = new Map<string, Promise<void>>();
   /** Bumped on stop/rebind so stale loops exit even if Map key was reused. */
   private loopGen = new Map<string, number>();
+  private loopAborts = new Map<string, AbortController>();
   private peerLimiter: RateLimiter;
+  private reconcileInFlight: Promise<void> | null = null;
+  private reconcilePending = false;
 
-  /** In-process job queue (same container; no extra Redis BLPOP connection). */
-  private inbox: LocalInboundJob[] = [];
+  /** Fair per-peer FIFO queues + O(1) ready-peer ring queue. */
+  private peerQueues = new Map<string, LocalInboundJob[]>();
+  private activePeers = new Set<string>();
+  private queuedReadyPeers = new Set<string>();
+  private readyPeers: string[] = [];
+  private readyHead = 0;
+  private totalQueued = 0;
   private inboxWaiters: Array<() => void> = [];
   /** Serialize replies per bot:peer so bubbles stay ordered. */
   private peerChains = new Map<string, Promise<void>>();
@@ -365,17 +377,6 @@ export class BotWorkerManager {
   }
 
   /**
-   * Apply admin-editable settings in place (runtime settings reload).
-   *
-   * The clamps mirror the constructor's — a settings write must not be able to
-   * install a value the constructor would have rejected (e.g. leaseRenewSec=0
-   * spinning the event loop).
-   *
-   * Not covered here, by design: `replyConcurrency` (the consumer pool is
-   * sized once in start() and has no per-consumer cancellation, so shrinking
-   * it needs a restart) and `workerEnabled` (start() runs once at boot).
-   */
-  /**
    * Worker-side hard cap on stickers per reply. Kept in sync with the
    * ChatService budget — a literal here would silently defeat the panel.
    */
@@ -410,7 +411,6 @@ export class BotWorkerManager {
     nodeRegion?: string;
     otaEnabled?: boolean;
     otaAllowInstall?: boolean;
-    otaStagingDir?: string;
   }): void {
     // Read lazily off this.opts on every use — plain assignment is enough.
     if (patch.stickerSendEnabled !== undefined) {
@@ -441,9 +441,6 @@ export class BotWorkerManager {
     if (patch.otaEnabled !== undefined) this.opts.otaEnabled = patch.otaEnabled;
     if (patch.otaAllowInstall !== undefined) {
       this.opts.otaAllowInstall = patch.otaAllowInstall;
-    }
-    if (patch.otaStagingDir !== undefined) {
-      this.opts.otaStagingDir = patch.otaStagingDir;
     }
 
     if (patch.peerRatePerMinute !== undefined) {
@@ -584,7 +581,7 @@ export class BotWorkerManager {
       pollable,
       maxBots: this.maxBots,
       atCapacity,
-      inboxDepth: this.inbox.length,
+      inboxDepth: this.totalQueued,
       inboxMaxLen: this.inboxMaxLen,
       inboxPeak: this.inboxPeak,
       inboxDropped: this.inboxDropped,
@@ -704,13 +701,17 @@ export class BotWorkerManager {
   /** Drop lease sets for workers whose heartbeat meta expired (crash / kill -9). */
   private async reapDeadWorkers(): Promise<void> {
     const reg = (await this.opts.db.redis.smembers(K.workersReg)) as string[];
+    const others = reg.filter((id) => id !== this.workerId);
     let reaped = 0;
-    for (const id of reg) {
-      if (id === this.workerId) continue;
-      const alive = await this.opts.db.redis.exists(K.workerMeta(id));
-      if (!alive) {
-        await unregisterWorker(this.opts.db, id);
-        reaped++;
+    if (others.length) {
+      const aliveFlags = await this.opts.db.existsMany(
+        others.map((id) => K.workerMeta(id)),
+      );
+      for (let i = 0; i < others.length; i++) {
+        if (!aliveFlags[i]) {
+          await unregisterWorker(this.opts.db, others[i]!);
+          reaped++;
+        }
       }
     }
     if (reaped) {
@@ -984,8 +985,19 @@ export class BotWorkerManager {
     for (const id of [...this.loopGen.keys()]) {
       this.nextGen(id);
     }
+    for (const ac of this.loopAborts.values()) {
+      ac.abort();
+    }
+    this.loopAborts.clear();
+    this.loopGen.clear();
     this.loops.clear();
     this.clients.clear();
+    this.peerQueues.clear();
+    this.activePeers.clear();
+    this.queuedReadyPeers.clear();
+    this.readyPeers = [];
+    this.readyHead = 0;
+    this.totalQueued = 0;
     // Wake reply consumers so they can exit
     for (const w of this.inboxWaiters) w();
     this.inboxWaiters = [];
@@ -1390,6 +1402,24 @@ export class BotWorkerManager {
 
   private async reconcileLeases(): Promise<void> {
     if (this.stopped) return;
+    if (this.reconcileInFlight) {
+      this.reconcilePending = true;
+      return this.reconcileInFlight;
+    }
+    const run = (async () => {
+      do {
+        this.reconcilePending = false;
+        await this.reconcileLeasesInner();
+      } while (this.reconcilePending && !this.stopped);
+    })().finally(() => {
+      this.reconcileInFlight = null;
+    });
+    this.reconcileInFlight = run;
+    return run;
+  }
+
+  private async reconcileLeasesInner(): Promise<void> {
+    if (this.stopped) return;
 
     if (await this.applyFenceState()) {
       return;
@@ -1556,7 +1586,8 @@ export class BotWorkerManager {
         repoRoot,
         appVersion: this.opts.appVersion?.trim() || "0.0.0",
         stagingDir: this.opts.otaStagingDir || ".wa-update-staging",
-        allowInstall: this.opts.otaAllowInstall !== false,
+        allowInstall: this.opts.otaAllowInstall === true,
+        signingPubkey: this.opts.otaSigningPubkey,
         log: this.opts.log,
         beforeRestart: async () => {
           // Drain fleet membership so peers pick up bots quickly
@@ -1578,8 +1609,11 @@ export class BotWorkerManager {
         },
       });
       if (result === "applied") {
-        // Docker restart policy restarts same container (writable layer kept)
-        setTimeout(() => process.exit(0), 200);
+        if (this.opts.onOtaRestart) {
+          void Promise.resolve(this.opts.onOtaRestart());
+        } else {
+          setTimeout(() => process.exit(0), 200);
+        }
       }
     } finally {
       this.otaInFlight = false;
@@ -1700,16 +1734,20 @@ export class BotWorkerManager {
 
   private dropLocalLoop(botId: string): void {
     this.nextGen(botId);
+    const ac = this.loopAborts.get(botId);
+    if (ac) {
+      ac.abort();
+      this.loopAborts.delete(botId);
+    }
     this.loops.delete(botId);
   }
 
   private startLoop(botId: string): void {
     if (this.stopped || this.loops.has(botId)) return;
     const gen = this.nextGen(botId);
-    // `.finally()` re-throws, so without this `.catch()` a rejection here is an
-    // unhandled rejection — which kills the process, and the HTTP server with
-    // it (worker and Fastify share one process). Never let a poll loop escape.
-    const p = this.runPollLoop(botId, gen)
+    const ac = new AbortController();
+    this.loopAborts.set(botId, ac);
+    const p = this.runPollLoop(botId, gen, ac.signal)
       .catch((err: unknown) => {
         const message = err instanceof Error ? err.message : String(err);
         this.opts.log?.(`[worker] poll loop crashed bot=${botId}: ${message}`);
@@ -1717,6 +1755,9 @@ export class BotWorkerManager {
       .finally(() => {
         if (this.loopGen.get(botId) === gen) {
           this.loops.delete(botId);
+          this.clients.delete(botId);
+          this.loopAborts.delete(botId);
+          this.loopGen.delete(botId);
         }
       });
     this.loops.set(botId, p);
@@ -1733,12 +1774,14 @@ export class BotWorkerManager {
     return { botToken: fromRedis.botToken, baseUrl: fromRedis.baseUrl };
   }
 
-  private async runPollLoop(botId: string, gen: number): Promise<void> {
-    const alive = () => !this.stopped && this.loopGen.get(botId) === gen;
+  private async runPollLoop(
+    botId: string,
+    gen: number,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const alive = () =>
+      !this.stopped && !signal.aborted && this.loopGen.get(botId) === gen;
 
-    // Bootstrap is outside the while-loop's try/catch, and Redis is remote with
-    // maxRetriesPerRequest=2 — a blip here used to reject the whole loop.
-    // Release the lease best-effort and let the next reconcile re-claim.
     let bot: Awaited<ReturnType<typeof getBotAccount>>;
     let creds: { botToken: string; baseUrl?: string | null } | null;
     try {
@@ -1761,8 +1804,9 @@ export class BotWorkerManager {
 
     if (!creds?.botToken) {
       this.opts.log?.(
-        `[worker] missing token for ${botId} (Redis empty — 用户中心 → 重新扫码绑定)`,
+        `[worker] missing token for ${botId} — pausing polling until re-scan login`,
       );
+      await pauseBotPolling(this.opts.db, botId).catch(() => {});
       await releaseBotLease(this.opts.db, this.workerId, botId).catch(() => {});
       return;
     }
@@ -1775,7 +1819,6 @@ export class BotWorkerManager {
     this.clients.set(botId, client);
 
     let cursor = bot.updates_cursor || "";
-    // Bot row was just loaded above — don't re-read it on the first iteration
     let statusCheckAt = Date.now();
 
     this.opts.log?.(`[worker] polling bot=${botId}`);
@@ -1783,7 +1826,6 @@ export class BotWorkerManager {
     while (alive()) {
       try {
         const now = Date.now();
-        // Status check every ~30s, not every long-poll (cheaper at scale)
         if (now - statusCheckAt > 30_000) {
           statusCheckAt = now;
           const live = await getBotAccount(this.opts.db, botId);
@@ -1795,24 +1837,18 @@ export class BotWorkerManager {
         }
         if (!alive()) return;
 
-        const res = await client.getUpdates(cursor);
+        const res = await client.getUpdates(cursor, signal);
         if (!alive()) return;
-        // Enqueue first so a Redis blip on setBotCursor cannot drop the batch.
-        // Dedup in enqueueFromMessage absorbs any restart replay.
         const msgs = res.msgs ?? [];
         for (const msg of msgs) {
           await this.enqueueFromMessage(botId, client, msg);
         }
-        // Never accept empty string — that is the first-call sentinel and would
-        // rewind the stream, replaying the entire backlog as new jobs.
         const buf = res.get_updates_buf;
         if (typeof buf === "string" && buf !== "" && buf !== cursor) {
           try {
             await setBotCursor(this.opts.db, botId, buf);
             cursor = buf;
           } catch (e) {
-            // Still advance in-memory so we don't hot-loop the same batch;
-            // the dedup gate below stops a restart from re-running the LLM.
             cursor = buf;
             this.opts.log?.(
               `[worker] cursor persist failed bot=${botId}: ${
@@ -1826,14 +1862,23 @@ export class BotWorkerManager {
           );
         }
       } catch (err: unknown) {
+        if (!alive()) return;
         if (err instanceof ILinkError) {
+          if ((err.body as { aborted?: boolean } | undefined)?.aborted) {
+            continue;
+          }
           this.opts.log?.(`[worker] iLink error bot=${botId}: ${err.message}`, {
             ret: err.ret,
             errcode: err.errcode,
           });
           if (err.ret === -14 || err.errcode === -14) {
-            this.opts.log?.(`[worker] session expired, stop bot=${botId}`);
-            await releaseBotLease(this.opts.db, this.workerId, botId);
+            this.opts.log?.(
+              `[worker] session expired (-14), pausing bot=${botId}`,
+            );
+            await pauseBotPolling(this.opts.db, botId).catch(() => {});
+            await releaseBotLease(this.opts.db, this.workerId, botId).catch(
+              () => {},
+            );
             return;
           }
         } else {
@@ -1865,9 +1910,6 @@ export class BotWorkerManager {
       String(msg.create_time_ms ?? 0),
       text,
       mediaSig,
-      // context_token usually changes per delivery of the *same* content when
-      // iLink redelivers; leave it out so redelivery collapses. Include a
-      // short hash of item types as a last-ditch discriminator for empty text.
       String(msg.message_type ?? ""),
     ].join("|");
     return createHash("sha1").update(raw).digest("hex").slice(0, 32);
@@ -1876,7 +1918,6 @@ export class BotWorkerManager {
   /** True when this key was already claimed (local LRU and/or Redis NX). */
   private async claimInboundOnce(dedupKey: string): Promise<boolean> {
     const now = Date.now();
-    // Expire stale local entries cheaply on the hot path.
     const localAt = this.inboundSeen.get(dedupKey);
     if (localAt !== undefined) {
       if (now - localAt < BotWorkerManager.INBOUND_SEEN_TTL_MS) {
@@ -1884,13 +1925,11 @@ export class BotWorkerManager {
       }
       this.inboundSeen.delete(dedupKey);
     }
-    // Bound the map so a long-lived process cannot grow forever.
     if (this.inboundSeen.size >= BotWorkerManager.INBOUND_SEEN_MAX) {
       const cutoff = now - BotWorkerManager.INBOUND_SEEN_TTL_MS;
       for (const [k, t] of this.inboundSeen) {
         if (t < cutoff) this.inboundSeen.delete(k);
       }
-      // Still full? drop oldest half.
       if (this.inboundSeen.size >= BotWorkerManager.INBOUND_SEEN_MAX) {
         const keys = [...this.inboundSeen.keys()].slice(
           0,
@@ -1900,7 +1939,6 @@ export class BotWorkerManager {
       }
     }
 
-    // Multi-replica: Redis NX is the real gate. Local map is a free filter.
     try {
       const ok = await this.opts.db.redis.set(
         K.inboundSeen(dedupKey),
@@ -1910,13 +1948,10 @@ export class BotWorkerManager {
         "NX",
       );
       if (ok !== "OK") {
-        // Another node (or an earlier attempt) already claimed it.
         this.inboundSeen.set(dedupKey, now);
         return false;
       }
     } catch (e) {
-      // Redis blip: fall through to local-only claim so we do not drop the
-      // message entirely. At-most-once across replicas is best-effort then.
       this.opts.log?.(
         `[worker] inbound dedup redis failed: ${
           e instanceof Error ? e.message : String(e)
@@ -1925,6 +1960,55 @@ export class BotWorkerManager {
     }
     this.inboundSeen.set(dedupKey, now);
     return true;
+  }
+
+  private pushReadyPeer(peerKey: string): void {
+    if (this.activePeers.has(peerKey) || this.queuedReadyPeers.has(peerKey)) {
+      return;
+    }
+    this.queuedReadyPeers.add(peerKey);
+    this.readyPeers.push(peerKey);
+  }
+
+  private popReadyJob(): { peerKey: string; job: LocalInboundJob } | null {
+    while (this.readyHead < this.readyPeers.length) {
+      const pk = this.readyPeers[this.readyHead++]!;
+      if (this.readyHead > 1024 && this.readyHead * 2 >= this.readyPeers.length) {
+        this.readyPeers = this.readyPeers.slice(this.readyHead);
+        this.readyHead = 0;
+      }
+      this.queuedReadyPeers.delete(pk);
+      if (this.activePeers.has(pk)) continue;
+      const q = this.peerQueues.get(pk);
+      if (!q?.length) {
+        this.peerQueues.delete(pk);
+        continue;
+      }
+      const job = q.shift()!;
+      this.totalQueued = Math.max(0, this.totalQueued - 1);
+      if (!q.length) {
+        this.peerQueues.delete(pk);
+      }
+      this.activePeers.add(pk);
+      return { peerKey: pk, job };
+    }
+    if (this.readyHead > 0) {
+      this.readyPeers = [];
+      this.readyHead = 0;
+    }
+    return null;
+  }
+
+  private finishPeerJob(peerKey: string): void {
+    this.activePeers.delete(peerKey);
+    const q = this.peerQueues.get(peerKey);
+    if (q?.length) {
+      this.pushReadyPeer(peerKey);
+      const w = this.inboxWaiters.shift();
+      if (w) w();
+    } else if (q) {
+      this.peerQueues.delete(peerKey);
+    }
   }
 
   private async enqueueFromMessage(
@@ -1937,9 +2021,6 @@ export class BotWorkerManager {
     const contextToken = msg.context_token;
     if (!peerId || !contextToken) return;
 
-    // With transcripts on (the default), extractText folds in iLink's own voice
-    // transcript, so a voice note with one counts as text and never lands in the
-    // media path. planInboundMedia is told the same thing so the two agree.
     const text = extractText(msg, {
       includeVoiceTranscript: this.opts.voiceTranscriptEnabled !== false,
     });
@@ -1947,9 +2028,6 @@ export class BotWorkerManager {
     const mediaOnly = !text?.trim();
     const trimmed = text?.trim() ?? "";
 
-    // Claim BEFORE startTyping / inbox push so a redelivered inbound never
-    // burns a typing indicator or an LLM slot. iLink has no msg_id; the key
-    // is synthesized from create_time_ms + content (see inboundDedupKey).
     const dedupKey = this.inboundDedupKey(
       botId,
       peerId,
@@ -1972,13 +2050,9 @@ export class BotWorkerManager {
       return;
     }
 
-    // Typing ASAP; reply path may be delayed by queue. First call per peer also
-    // fetches the typing_ticket, which is then cached for ~20h.
-    void client
-      .startTyping({ toUserId: peerId, contextToken })
-      .catch(() => undefined);
-
-    if (this.inbox.length >= this.inboxMaxLen) {
+    // Check queue capacity BEFORE sending startTyping so overloaded workers
+    // never leave orphan typing indicators behind.
+    if (this.totalQueued >= this.inboxMaxLen) {
       this.inboxDropped++;
       this.lastInboxDropAt = new Date().toISOString();
       this.opts.log?.(
@@ -1999,8 +2073,12 @@ export class BotWorkerManager {
       return;
     }
 
+    void client
+      .startTyping({ toUserId: peerId, contextToken })
+      .catch(() => undefined);
+
     const job: LocalInboundJob = {
-      id: `job_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`,
+      id: `job_${Date.now().toString(36)}_${randomUUID().replace(/-/g, "").slice(0, 8)}`,
       botId,
       peerId,
       contextToken,
@@ -2023,18 +2101,30 @@ export class BotWorkerManager {
         mediaOnly: !!mediaOnly,
       }),
     });
-    this.inbox.push(job);
-    if (this.inbox.length > this.inboxPeak) {
-      this.inboxPeak = this.inbox.length;
+
+    const peerKey = `${botId}|${peerId}`;
+    let q = this.peerQueues.get(peerKey);
+    if (!q) {
+      q = [];
+      this.peerQueues.set(peerKey, q);
     }
+    q.push(job);
+    this.totalQueued++;
+    if (this.totalQueued > this.inboxPeak) {
+      this.inboxPeak = this.totalQueued;
+    }
+    this.pushReadyPeer(peerKey);
     const w = this.inboxWaiters.shift();
     if (w) w();
   }
 
   // ── Reply ────────────────────────────────────────────
 
-  private waitForJob(timeoutMs: number): Promise<LocalInboundJob | null> {
-    if (this.inbox.length > 0) return Promise.resolve(this.inbox.shift()!);
+  private waitForJob(
+    timeoutMs: number,
+  ): Promise<{ peerKey: string; job: LocalInboundJob } | null> {
+    const immediate = this.popReadyJob();
+    if (immediate) return Promise.resolve(immediate);
     if (this.stopped) return Promise.resolve(null);
 
     return new Promise((resolve) => {
@@ -2043,7 +2133,7 @@ export class BotWorkerManager {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        resolve(this.inbox.shift() ?? null);
+        resolve(this.popReadyJob());
       };
       this.inboxWaiters.push(onReady);
       const timer = setTimeout(() => {
@@ -2051,18 +2141,22 @@ export class BotWorkerManager {
         settled = true;
         const idx = this.inboxWaiters.indexOf(onReady);
         if (idx >= 0) this.inboxWaiters.splice(idx, 1);
-        resolve(this.inbox.shift() ?? null);
+        resolve(this.popReadyJob());
       }, timeoutMs);
     });
   }
 
   private async runReplyConsumer(idx: number): Promise<void> {
     while (!this.stopped) {
-      const job = await this.waitForJob(2000);
-      if (!job) continue;
-      await this.enqueuePeerChain(job.botId, job.peerId, () =>
-        this.handleJob(job),
-      );
+      const next = await this.waitForJob(2000);
+      if (!next) continue;
+      try {
+        await this.enqueuePeerChain(next.job.botId, next.job.peerId, () =>
+          this.handleJob(next.job),
+        );
+      } finally {
+        this.finishPeerJob(next.peerKey);
+      }
     }
     void idx;
   }

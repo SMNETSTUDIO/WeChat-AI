@@ -6,6 +6,7 @@ import type {
   FastifyServerOptions,
 } from "fastify";
 import type { AppConfig } from "./config.js";
+import { resolveClientIp } from "./client-ip.js";
 import { describeRequest, logPath } from "./request-log.js";
 
 /**
@@ -102,17 +103,64 @@ export function registerRequestLogging(
   cfg: AppConfig,
 ): void {
   app.addHook("onResponse", async (req, reply) => {
+    const trustedIp = resolveClientIp({
+      headers: req.headers,
+      socketIp: req.ip,
+      proxySecret: cfg.originProxySecret,
+    });
     const line = describeRequest({
       method: req.method,
       url: req.url,
       status: reply.statusCode,
       elapsedMs: reply.elapsedTime,
-      cfConnectingIp: req.headers["cf-connecting-ip"] as string | undefined,
+      cfConnectingIp: trustedIp,
       socketIp: req.ip,
       slowMs: cfg.logSlowRequestMs,
     });
     if (!line) return;
     const { level, ...fields } = line;
     req.log[level](fields, "request");
+  });
+}
+
+const DEFAULT_HTML_CSP =
+  "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; " +
+  "img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self' https:; " +
+  "frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+
+export function registerSecurityHeaders(
+  app: FastifyInstance,
+  cfg: AppConfig,
+): void {
+  app.addHook("onSend", async (_req, reply, payload) => {
+    if (!reply.hasHeader("x-content-type-options")) {
+      reply.header("X-Content-Type-Options", "nosniff");
+    }
+    if (!reply.hasHeader("x-frame-options")) {
+      reply.header("X-Frame-Options", "DENY");
+    }
+    if (!reply.hasHeader("referrer-policy")) {
+      reply.header("Referrer-Policy", "strict-origin-when-cross-origin");
+    }
+    if (!reply.hasHeader("permissions-policy")) {
+      reply.header(
+        "Permissions-Policy",
+        "camera=(), microphone=(), geolocation=()",
+      );
+    }
+    if (cfg.cookieSecure && !reply.hasHeader("strict-transport-security")) {
+      reply.header(
+        "Strict-Transport-Security",
+        "max-age=31536000; includeSubDomains",
+      );
+    }
+    const ct = String(reply.getHeader("content-type") ?? "").toLowerCase();
+    if (
+      ct.startsWith("text/html") &&
+      !reply.hasHeader("content-security-policy")
+    ) {
+      reply.header("Content-Security-Policy", DEFAULT_HTML_CSP);
+    }
+    return payload;
   });
 }

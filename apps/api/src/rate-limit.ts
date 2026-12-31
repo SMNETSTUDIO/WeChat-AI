@@ -36,9 +36,16 @@ export class RateLimiter {
     return list;
   }
 
-  private evictIfFull(): void {
+  private evictIfFull(now = Date.now()): void {
     if (this.hits.size < this.maxKeys) return;
-    // Drop the oldest ~10% by insertion order
+    // Prune expired buckets first so active callers (and denied attackers) stay tracked.
+    const cutoff = now - this.windowMs;
+    for (const [k, list] of this.hits) {
+      this.prune(list, cutoff);
+      if (!list.length) this.hits.delete(k);
+    }
+    if (this.hits.size < this.maxKeys) return;
+    // Drop the oldest ~10% by insertion/refresh order
     const n = Math.ceil(this.maxKeys * 0.1);
     let i = 0;
     for (const k of this.hits.keys()) {
@@ -53,14 +60,16 @@ export class RateLimiter {
     const existing = this.hits.get(key);
     const prev = existing ? this.prune(existing, cutoff) : [];
     if (prev.length >= this.max) {
-      // `prev` is the same array instance already in the map
+      // Refresh recency on denied hits so an active flooder is not evicted early
+      this.hits.delete(key);
+      this.hits.set(key, prev);
       return false;
     }
     if (!prev.length) {
       // Window went empty — forget the key so idle callers stop occupying it,
       // then re-insert at the tail so eviction order stays LRU-ish.
       this.hits.delete(key);
-      this.evictIfFull();
+      this.evictIfFull(now);
     }
     prev.push(now);
     this.hits.set(key, prev);

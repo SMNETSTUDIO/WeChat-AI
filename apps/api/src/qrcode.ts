@@ -623,8 +623,8 @@ export interface SvgOptions {
  */
 export function renderQrSvg(qr: QrCode, opts: SvgOptions = {}): string {
   const border = Math.max(0, Math.floor(opts.border ?? 4));
-  const dark = opts.dark ?? "#000000";
-  const light = opts.light ?? "#ffffff";
+  const dark = escapeXml(opts.dark ?? "#000000");
+  const light = escapeXml(opts.light ?? "#ffffff");
   const dim = qr.size + border * 2;
 
   const segments: string[] = [];

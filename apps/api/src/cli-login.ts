@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { loginWithQrcode, ILinkClient } from "@wechat-ai/ilink";
 import {
   openDatabase,
@@ -50,7 +51,7 @@ async function main(): Promise<void> {
 
   console.log("\n\nLogin confirmed.");
 
-  const botId = `bot_${Date.now().toString(36)}`;
+  const botId = `bot_${randomBytes(8).toString("hex")}`;
   const displayName =
     args.name ?? result.accountId ?? `bot-${botId.slice(-6)}`;
   const ownerUserId = args.owner ?? "cli";

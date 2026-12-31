@@ -99,12 +99,19 @@ export function sniffImageMime(buf: Buffer): string | null {
     buf[0] === 0x89 &&
     buf[1] === 0x50 &&
     buf[2] === 0x4e &&
-    buf[3] === 0x47
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
   ) {
     return "image/png";
   }
-  if (buf.length >= 6 && buf.toString("ascii", 0, 3) === "GIF") {
-    return "image/gif";
+  if (buf.length >= 6) {
+    const gifSig = buf.toString("ascii", 0, 6);
+    if (gifSig === "GIF87a" || gifSig === "GIF89a") {
+      return "image/gif";
+    }
   }
   if (
     buf.length >= 12 &&
@@ -197,14 +204,16 @@ export function assertSafeStickerImage(
     }
   }
 
-  // Polyglot: HTML after image end markers (JPEG EOI / PNG IEND)
+  // Polyglot: HTML / script payloads appended after image end markers
+  const tailRe =
+    /<\s*(?:html|script|svg|iframe|body)\b|<\?php|javascript\s*:|\bon(?:load|error|click)\s*=/i;
   if (sniffed === "image/jpeg") {
     const eoi = buf.lastIndexOf(Buffer.from([0xff, 0xd9]));
     if (eoi >= 0 && eoi < buf.length - 2) {
       const tail = buf.subarray(eoi + 2).toString("latin1");
-      if (/<\s*(?:html|script|svg|iframe|body)\b/i.test(tail)) {
+      if (tailRe.test(tail)) {
         throw new StickerSecurityError(
-          "trailing HTML after JPEG EOI",
+          "trailing payload after JPEG EOI",
           "polyglot_tail",
         );
       }
@@ -214,9 +223,21 @@ export function assertSafeStickerImage(
     const iend = buf.lastIndexOf(Buffer.from("IEND", "ascii"));
     if (iend >= 0 && iend + 8 < buf.length) {
       const tail = buf.subarray(iend + 8).toString("latin1");
-      if (/<\s*(?:html|script|svg|iframe|body)\b/i.test(tail)) {
+      if (tailRe.test(tail)) {
         throw new StickerSecurityError(
-          "trailing HTML after PNG IEND",
+          "trailing payload after PNG IEND",
+          "polyglot_tail",
+        );
+      }
+    }
+  }
+  if (sniffed === "image/gif") {
+    const trailer = buf.lastIndexOf(0x3b);
+    if (trailer >= 0 && trailer < buf.length - 1) {
+      const tail = buf.subarray(trailer + 1).toString("latin1");
+      if (tailRe.test(tail)) {
+        throw new StickerSecurityError(
+          "trailing payload after GIF trailer",
           "polyglot_tail",
         );
       }

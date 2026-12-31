@@ -1,4 +1,4 @@
-import { K, type Db } from "@wechat-ai/db";
+import { atomicReleaseLock, K, type Db } from "@wechat-ai/db";
 import type { AppConfig } from "./config.js";
 import {
   coerceSetting,
@@ -104,6 +104,7 @@ export class RuntimeConfigManager {
   private updatedAt = "";
   private updatedBy = "";
   private timer: ReturnType<typeof setInterval> | null = null;
+  private refreshInFlight: Promise<boolean> | null = null;
   /** Serialized last-seen doc; skips the apply pass when Redis is unchanged. */
   private lastSeen = "";
   /** Dedupes the read-failure log line across poll ticks. */
@@ -175,13 +176,18 @@ export class RuntimeConfigManager {
 
   /**
    * Re-read overrides and push any diff into the live config.
-   * Returns true when something changed.
-   *
-   * On a read failure this keeps the last good state untouched and returns
-   * false — a transient Redis blip must not silently relax settings the panel
-   * had tightened.
+   * Coalesces concurrent calls so polls never overlap.
    */
-  async refresh(): Promise<boolean> {
+  refresh(): Promise<boolean> {
+    if (this.refreshInFlight) return this.refreshInFlight;
+    const p = this.doRefresh().finally(() => {
+      this.refreshInFlight = null;
+    });
+    this.refreshInFlight = p;
+    return p;
+  }
+
+  private async doRefresh(): Promise<boolean> {
     const read = await this.readDoc();
     if (!read.ok) {
       if (this.lastReadError !== read.error) {
@@ -333,17 +339,20 @@ export class RuntimeConfigManager {
     // two nodes each read the same base doc and the second SET drops the
     // first's whole edit — the merge is per-document, not per-field.
     const lock = await this.acquireLock();
+    if (!lock) {
+      throw new RuntimeSettingsUnavailableError("配置正在被其他节点修改或锁不可用，请稍后重试");
+    }
     try {
       return await this.patchLocked(input);
     } finally {
-      if (lock) await this.releaseLock(lock);
+      await this.releaseLock(lock);
     }
   }
 
-  /** Best-effort short lock; on failure we still proceed (see patch()). */
+  /** Fail-closed short lock with bounded retry so concurrent multi-node edits serialize. */
   private async acquireLock(): Promise<string | null> {
-    const token = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    for (let i = 0; i < 5; i++) {
+    const token = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    for (let i = 0; i < 25; i++) {
       try {
         const ok = await this.db.redis.set(
           K.runtimeSettingsLock,
@@ -354,20 +363,16 @@ export class RuntimeConfigManager {
         );
         if (ok === "OK") return token;
       } catch {
-        // Redis is already the source of truth for the write below; if the
-        // lock op itself fails, fall through rather than block the admin.
         return null;
       }
-      await new Promise((r) => setTimeout(r, 120));
+      await new Promise((r) => setTimeout(r, 80));
     }
     return null;
   }
 
   private async releaseLock(token: string): Promise<void> {
     try {
-      // Only drop our own lock — a slow write must not release a successor's.
-      const cur = await this.db.redis.get(K.runtimeSettingsLock);
-      if (cur === token) await this.db.del(K.runtimeSettingsLock);
+      await atomicReleaseLock(this.db, K.runtimeSettingsLock, token);
     } catch {
       /* the 5s EX is the backstop */
     }

@@ -55,6 +55,8 @@ export class BroadcastRunner {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private running = false;
   private wakeRequested = false;
+  private gen = 0;
+  private sleepAbort: AbortController | null = null;
 
   constructor(private opts: BroadcastRunnerOptions) {}
 
@@ -81,18 +83,22 @@ export class BroadcastRunner {
 
   start(): void {
     this.stopped = false;
+    this.gen++;
     this.opts.log?.(
       `[broadcast] runner start interval=${this.opts.intervalMs}ms`,
     );
-    this.scheduleNext(1_500);
+    this.scheduleNext(1_500, this.gen);
   }
 
   stop(): void {
     this.stopped = true;
+    this.gen++;
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = null;
     }
+    this.sleepAbort?.abort();
+    this.sleepAbort = null;
   }
 
   /** Call after creating a job so we don't wait for the next poll. */
@@ -103,12 +109,13 @@ export class BroadcastRunner {
       clearTimeout(this.timer);
       this.timer = null;
     }
-    this.scheduleNext(50);
+    this.scheduleNext(50, this.gen);
   }
 
-  private scheduleNext(ms: number): void {
-    if (this.stopped) return;
+  private scheduleNext(ms: number, gen: number): void {
+    if (this.stopped || gen !== this.gen) return;
     this.timer = setTimeout(() => {
+      if (this.stopped || gen !== this.gen) return;
       void this.tick()
         .catch((err) => {
           this.opts.log?.(
@@ -122,7 +129,7 @@ export class BroadcastRunner {
             ? 200
             : (this.opts.pollIntervalMs ?? 2_000);
           this.wakeRequested = false;
-          this.scheduleNext(next);
+          this.scheduleNext(next, gen);
         });
     }, ms);
   }
@@ -165,6 +172,7 @@ export class BroadcastRunner {
       return;
     }
 
+    let lockLost = false;
     try {
       if (job.status === "pending") {
         job.status = "running";
@@ -173,9 +181,6 @@ export class BroadcastRunner {
       }
       await setBroadcastActive(this.opts.db, job.id);
 
-      // Keep a local working copy. Never replace it wholesale with a Redis
-      // re-read — unflushed stats/cursor would be wiped and the job can
-      // finish as e.g. 1/N after only the last in-batch increment survives.
       job.stats = job.stats ?? { total: 0, sent: 0, skipped: 0, failed: 0 };
       job.failures = job.failures ?? [];
       const recipients = job.recipients ?? [];
@@ -184,14 +189,10 @@ export class BroadcastRunner {
       let sinceFlush = 0;
       let sinceCancelCheck = 0;
       let lastRenew = Date.now();
-      // With remote Redis, a GET every message dominates wall time. Check cancel
-      // every few sends (and always before first / after last).
       const cancelCheckEvery = Math.max(
         1,
         Math.min(5, Math.floor(1000 / Math.max(50, this.opts.intervalMs))),
       );
-      // Flush often enough that the admin UI progress is useful, but not every
-      // single send on a high-latency Redis.
       const flushEvery = Math.max(1, Math.min(5, cancelCheckEvery));
 
       this.opts.log?.(
@@ -201,7 +202,6 @@ export class BroadcastRunner {
       while (cursor < recipients.length) {
         if (this.stopped) break;
 
-        // Periodic cancel poll — do NOT assign job = live (stale stats).
         if (sinceCancelCheck === 0) {
           const live = await getBroadcastJob(this.opts.db, job.id);
           if (!live || live.status === "cancelled") {
@@ -212,8 +212,7 @@ export class BroadcastRunner {
             break;
           }
         }
-        sinceCancelCheck =
-          (sinceCancelCheck + 1) % cancelCheckEvery;
+        sinceCancelCheck = (sinceCancelCheck + 1) % cancelCheckEvery;
 
         const target = recipients[cursor]!;
         const sendOnce = async () => {
@@ -265,12 +264,19 @@ export class BroadcastRunner {
 
         const now = Date.now();
         if (now - lastRenew > 15_000) {
-          await renewBroadcastLock(
+          const ok = await renewBroadcastLock(
             this.opts.db,
             job.id,
             this.opts.workerId,
             lockTtl,
           );
+          if (!ok) {
+            lockLost = true;
+            this.opts.log?.(
+              `[broadcast] job=${job.id} lost lock; aborting loop to avoid duplicates`,
+            );
+            break;
+          }
           lastRenew = now;
         }
 
@@ -280,14 +286,19 @@ export class BroadcastRunner {
         }
 
         if (cursor < recipients.length && this.opts.intervalMs > 0) {
-          await sleep(this.opts.intervalMs);
+          const ac = new AbortController();
+          this.sleepAbort = ac;
+          await sleepAbortable(this.opts.intervalMs, ac.signal);
+          if (this.sleepAbort === ac) this.sleepAbort = null;
         }
       }
 
-      // Finalize if not cancelled mid-way
+      if (lockLost) {
+        return;
+      }
+
       const final = await getBroadcastJob(this.opts.db, job.id);
       if (final && final.status === "running") {
-        // Prefer in-memory progress; Redis copy may lag between flushes.
         final.cursor = cursor;
         final.stats = job.stats;
         final.failures = job.failures;
@@ -295,7 +306,6 @@ export class BroadcastRunner {
           final.status = "completed";
           final.finishedAt = new Date().toISOString();
         } else if (this.stopped) {
-          // leave as running for another worker / restart
           final.status = "running";
         }
         await saveBroadcastJob(this.opts.db, final);
@@ -305,7 +315,6 @@ export class BroadcastRunner {
         final.status === "cancelled" &&
         job.status !== "cancelled"
       ) {
-        // Cancel won the race after the loop; still persist latest counts.
         final.cursor = cursor;
         final.stats = job.stats;
         final.failures = job.failures;
@@ -338,17 +347,30 @@ export class BroadcastRunner {
       });
       this.opts.log?.(`[broadcast] job=${job.id} failed: ${message}`);
     } finally {
-      await releaseBroadcastLock(
-        this.opts.db,
-        initial.id,
-        this.opts.workerId,
-      );
+      if (!lockLost) {
+        await releaseBroadcastLock(
+          this.opts.db,
+          initial.id,
+          this.opts.workerId,
+        );
+      }
     }
   }
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((r) => setTimeout(r, ms));
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const t = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(t);
+      resolve();
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 // re-export for routes that may cancel via runner-less path

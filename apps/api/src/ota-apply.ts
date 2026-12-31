@@ -1,20 +1,27 @@
 /**
- * Local OTA apply: hash scan, download blobs, staging, atomic swap, optional install.
+ * Local OTA apply: hash scan, signature verify, download blobs, staging,
+ * atomic swap with rollback, optional install.
  * Invoked by BotWorkerManager when a Redis update job is pending.
  */
 import { createHash } from "node:crypto";
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import {
   clearWorkerUpdateJob,
+  computePackSha256,
   diffReleaseFiles,
   getBlob,
   getReleaseMeta,
   getWorkerUpdateJob,
   isAllowedOtaPath,
+  isValidReleaseVersion,
   normalizeOtaPath,
+  pathRequiresInstall,
   setWorkerUpdateStatus,
+  sha256Buffer,
+  verifyReleaseMetaSignature,
   type Db,
   type NodeUpdateJob,
   type NodeUpdateStatus,
@@ -29,14 +36,19 @@ export interface OtaApplyOptions {
   appVersion: string;
   stagingDir: string;
   allowInstall: boolean;
+  /** Ed25519 public key (PEM/DER base64/hex) required to verify releases */
+  signingPubkey?: string;
   log?: (msg: string, extra?: unknown) => void;
   /** Called after files applied, before process exit */
   beforeRestart?: () => void | Promise<void>;
 }
 
+const DOWNLOAD_CONCURRENCY = 6;
+const STATUS_THROTTLE_MS = 250;
+
 function sha256File(abs: string): string | null {
   try {
-    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) return null;
+    if (!fs.existsSync(abs) || !fs.lstatSync(abs).isFile()) return null;
     const h = createHash("sha256");
     h.update(fs.readFileSync(abs));
     return h.digest("hex");
@@ -84,6 +96,7 @@ export function scanLocalOtaHashes(repoRoot: string): Map<string, string> {
       ) {
         continue;
       }
+      if (ent.isSymbolicLink()) continue;
       const rel = relPrefix ? `${relPrefix}/${name}` : name;
       const abs = path.join(absDir, name);
       if (ent.isDirectory()) {
@@ -109,30 +122,102 @@ export function scanLocalOtaHashes(repoRoot: string): Map<string, string> {
   return out;
 }
 
-function resolveStagingAbs(repoRoot: string, stagingDir: string): string {
-  if (path.isAbsolute(stagingDir)) return stagingDir;
-  return path.join(path.resolve(repoRoot), stagingDir);
+function isWithinDir(base: string, target: string): boolean {
+  const rel = path.relative(base, target);
+  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
 }
 
-function safeWriteFile(abs: string, data: Buffer): void {
-  fs.mkdirSync(path.dirname(abs), { recursive: true });
-  const tmp = abs + ".tmp." + process.pid;
-  fs.writeFileSync(tmp, data);
-  fs.renameSync(tmp, abs);
+async function assertNoSymlinkAncestors(
+  rootReal: string,
+  targetAbs: string,
+): Promise<void> {
+  const rel = path.relative(rootReal, targetAbs);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+    throw new Error(`path_escape:${targetAbs}`);
+  }
+  let cur = rootReal;
+  for (const seg of rel.split(path.sep)) {
+    if (!seg || seg === ".") continue;
+    cur = path.join(cur, seg);
+    try {
+      const st = await fsp.lstat(cur);
+      if (st.isSymbolicLink()) {
+        throw new Error(`symlink_not_allowed:${rel}`);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+        // Remaining segments do not exist yet — safe to create
+        break;
+      }
+      throw err;
+    }
+  }
 }
 
-async function runPnpmInstall(repoRoot: string, log?: OtaApplyOptions["log"]): Promise<void> {
+async function resolveContainedDir(
+  rootReal: string,
+  dir: string,
+  label: string,
+): Promise<string> {
+  const resolved = path.isAbsolute(dir)
+    ? path.resolve(dir)
+    : path.resolve(rootReal, dir);
+  if (!isWithinDir(rootReal, resolved)) {
+    throw new Error(`${label}_outside_repo`);
+  }
+  await assertNoSymlinkAncestors(rootReal, resolved);
+  return resolved;
+}
+
+async function safeWriteFile(abs: string, data: Buffer): Promise<void> {
+  await fsp.mkdir(path.dirname(abs), { recursive: true });
+  const tmp = `${abs}.tmp.${process.pid}.${Date.now()}`;
+  try {
+    await fsp.writeFile(tmp, data);
+    await fsp.rename(tmp, abs);
+  } catch (err) {
+    await fsp.unlink(tmp).catch(() => {});
+    throw err;
+  }
+}
+
+function buildMinimalPnpmEnv(): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = {};
+  for (const k of [
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "LANG",
+    "LC_ALL",
+    "NODE_ENV",
+    "PNPM_HOME",
+    "XDG_CACHE_HOME",
+    "COREPACK_HOME",
+  ]) {
+    if (process.env[k] !== undefined) out[k] = process.env[k];
+  }
+  for (const [k, v] of Object.entries(process.env)) {
+    if (k.startsWith("NPM_CONFIG_") || k.startsWith("npm_config_")) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+async function runPnpmInstall(
+  repoRoot: string,
+  log?: OtaApplyOptions["log"],
+): Promise<void> {
+  const pnpmBin = process.platform === "win32" ? "pnpm.cmd" : "pnpm";
   await new Promise<void>((resolve, reject) => {
-    const child = spawn(
-      "pnpm",
-      ["install", "--frozen-lockfile"],
-      {
-        cwd: repoRoot,
-        env: process.env,
-        stdio: ["ignore", "pipe", "pipe"],
-        shell: true,
-      },
-    );
+    const child = spawn(pnpmBin, ["install", "--frozen-lockfile"], {
+      cwd: repoRoot,
+      env: buildMinimalPnpmEnv(),
+      stdio: ["ignore", "pipe", "pipe"],
+      shell: false,
+    });
     let err = "";
     child.stderr?.on("data", (c: Buffer) => {
       err += c.toString();
@@ -157,17 +242,36 @@ async function downloadNeeded(
   const map = new Map<string, Buffer>();
   let done = 0;
   let bytesDone = 0;
-  for (const f of needed) {
-    const buf = await getBlob(db, f.sha256);
-    if (!buf) throw new Error(`blob_missing:${f.path}`);
-    if (buf.length !== f.size) {
-      throw new Error(`blob_size_mismatch:${f.path}`);
-    }
-    map.set(f.path, buf);
-    done++;
-    bytesDone += buf.length;
-    await onProgress(done, bytesDone);
-  }
+  let nextIdx = 0;
+  let lastReportAt = 0;
+  const workers = Math.min(DOWNLOAD_CONCURRENCY, needed.length);
+
+  await Promise.all(
+    Array.from({ length: workers }, async () => {
+      while (true) {
+        const i = nextIdx++;
+        if (i >= needed.length) break;
+        const f = needed[i]!;
+        const buf = await getBlob(db, f.sha256);
+        if (!buf) throw new Error(`blob_missing:${f.path}`);
+        if (buf.length !== f.size) {
+          throw new Error(`blob_size_mismatch:${f.path}`);
+        }
+        const gotHash = sha256Buffer(buf);
+        if (gotHash !== f.sha256) {
+          throw new Error(`blob_hash_mismatch:${f.path}`);
+        }
+        map.set(f.path, buf);
+        done++;
+        bytesDone += buf.length;
+        const now = Date.now();
+        if (done === needed.length || now - lastReportAt >= STATUS_THROTTLE_MS) {
+          lastReportAt = now;
+          await onProgress(done, bytesDone);
+        }
+      }
+    }),
+  );
   return map;
 }
 
@@ -194,6 +298,7 @@ export async function applyOtaJob(
   const log = opts.log;
   const workerId = opts.workerId;
   const now = () => new Date().toISOString();
+  const startedAt = now();
 
   const patchStatus = async (
     phase: NodeUpdateStatus["phase"],
@@ -204,7 +309,7 @@ export async function applyOtaJob(
       version: job.version,
       phase,
       error: null,
-      startedAt: extra?.startedAt ?? now(),
+      startedAt: extra?.startedAt ?? startedAt,
       updatedAt: now(),
       progress: extra?.progress,
       changedFiles: extra?.changedFiles,
@@ -214,10 +319,14 @@ export async function applyOtaJob(
   };
 
   try {
+    if (!isValidReleaseVersion(job.version)) {
+      throw new Error(`invalid_release_version:${job.version}`);
+    }
+
     // Idempotent: already running this version
     if (!job.force && opts.appVersion === job.version) {
       await patchStatus("done", {
-        startedAt: now(),
+        startedAt,
         message: "already_on_version",
         progress: { done: 0, total: 0 },
       });
@@ -226,19 +335,31 @@ export async function applyOtaJob(
       return "noop";
     }
 
-    const release =
-      (await getReleaseMeta(opts.db, job.version)) ?? null;
+    const release = (await getReleaseMeta(opts.db, job.version)) ?? null;
     if (!release) {
       throw new Error("release_not_found");
     }
 
+    // Verify manifest digest + Ed25519 signature (mandatory when pubkey configured or missing)
+    const computedPack = computePackSha256(release.files);
+    if (!release.packSha256 || release.packSha256 !== computedPack) {
+      throw new Error("release_pack_sha256_mismatch");
+    }
+    const pubkey = (opts.signingPubkey ?? "").trim();
+    if (!pubkey) {
+      throw new Error("ota_signing_pubkey_missing");
+    }
+    if (!verifyReleaseMetaSignature(release, pubkey)) {
+      throw new Error("release_signature_invalid");
+    }
+
     await patchStatus("downloading", {
-      startedAt: now(),
       message: "scanning_local",
       progress: { done: 0, total: 0 },
     });
 
-    const local = scanLocalOtaHashes(opts.repoRoot);
+    const rootReal = await fsp.realpath(path.resolve(opts.repoRoot));
+    const local = scanLocalOtaHashes(rootReal);
     const needed = diffReleaseFiles(release, local);
     const bytesTotal = needed.reduce((a, f) => a + f.size, 0);
 
@@ -247,7 +368,6 @@ export async function applyOtaJob(
     );
 
     await patchStatus("downloading", {
-      startedAt: now(),
       message: "downloading",
       changedFiles: needed.length,
       progress: {
@@ -261,26 +381,20 @@ export async function applyOtaJob(
     const blobs =
       needed.length === 0
         ? new Map<string, Buffer>()
-        : await downloadNeeded(
-            opts.db,
-            needed,
-            async (done, bytesDone) => {
-              await patchStatus("downloading", {
-                startedAt: now(),
-                message: "downloading",
-                changedFiles: needed.length,
-                progress: {
-                  done,
-                  total: needed.length,
-                  bytesDone,
-                  bytesTotal,
-                },
-              });
-            },
-          );
+        : await downloadNeeded(opts.db, needed, async (done, bytesDone) => {
+            await patchStatus("downloading", {
+              message: "downloading",
+              changedFiles: needed.length,
+              progress: {
+                done,
+                total: needed.length,
+                bytesDone,
+                bytesTotal,
+              },
+            });
+          });
 
     await patchStatus("applying", {
-      startedAt: now(),
       message: "staging",
       changedFiles: needed.length,
       progress: {
@@ -291,16 +405,28 @@ export async function applyOtaJob(
       },
     });
 
-    const staging = resolveStagingAbs(opts.repoRoot, opts.stagingDir);
-    // clean staging
-    fs.rmSync(staging, { recursive: true, force: true });
-    fs.mkdirSync(staging, { recursive: true });
+    const staging = await resolveContainedDir(
+      rootReal,
+      opts.stagingDir,
+      "staging_dir",
+    );
+    const backupBase = await resolveContainedDir(
+      rootReal,
+      ".wa-backup",
+      "backup_dir",
+    );
+    const backupRoot = path.join(backupBase, job.version);
+    if (!isWithinDir(backupBase, backupRoot)) {
+      throw new Error("backup_path_escape");
+    }
 
-    const root = path.resolve(opts.repoRoot);
-    const backupRoot = path.join(root, ".wa-backup", job.version);
-    fs.rmSync(backupRoot, { recursive: true, force: true });
+    await fsp.rm(staging, { recursive: true, force: true });
+    await fsp.mkdir(staging, { recursive: true });
+    await fsp.rm(backupRoot, { recursive: true, force: true });
 
+    const normalizedEntries: Array<{ n: string; data: Buffer }> = [];
     let applied = 0;
+    let lastStageReport = 0;
     for (const f of needed) {
       const n = normalizeOtaPath(f.path);
       if (!n || !isAllowedOtaPath(n)) {
@@ -309,11 +435,16 @@ export async function applyOtaJob(
       const data = blobs.get(f.path);
       if (!data) throw new Error(`blob_missing:${f.path}`);
       const stageAbs = path.join(staging, ...n.split("/"));
-      safeWriteFile(stageAbs, data);
+      if (!isWithinDir(staging, stageAbs)) {
+        throw new Error(`stage_path_escape:${n}`);
+      }
+      await safeWriteFile(stageAbs, data);
+      normalizedEntries.push({ n, data });
       applied++;
-      if (applied % 20 === 0 || applied === needed.length) {
+      const ts = Date.now();
+      if (applied === needed.length || ts - lastStageReport >= STATUS_THROTTLE_MS) {
+        lastStageReport = ts;
         await patchStatus("applying", {
-          startedAt: now(),
           message: "staging",
           changedFiles: needed.length,
           progress: {
@@ -326,39 +457,64 @@ export async function applyOtaJob(
       }
     }
 
-    // Atomic swap: backup then replace
-    for (const f of needed) {
-      const n = f.path;
-      const dest = path.join(root, ...n.split("/"));
-      const stageAbs = path.join(staging, ...n.split("/"));
-      if (fs.existsSync(dest) && fs.statSync(dest).isFile()) {
-        const bak = path.join(backupRoot, ...n.split("/"));
-        fs.mkdirSync(path.dirname(bak), { recursive: true });
+    // Atomic swap with rollback tracking
+    const swapped: Array<{ dest: string; bak: string | null }> = [];
+    try {
+      for (const { n, data } of normalizedEntries) {
+        const dest = path.join(rootReal, ...n.split("/"));
+        if (!isWithinDir(rootReal, dest)) {
+          throw new Error(`dest_path_escape:${n}`);
+        }
+        await assertNoSymlinkAncestors(rootReal, dest);
+
+        let bakPath: string | null = null;
         try {
-          fs.copyFileSync(dest, bak);
+          const st = await fsp.lstat(dest);
+          if (st.isFile()) {
+            const bak = path.join(backupRoot, ...n.split("/"));
+            if (!isWithinDir(backupRoot, bak)) {
+              throw new Error(`backup_path_escape:${n}`);
+            }
+            await fsp.mkdir(path.dirname(bak), { recursive: true });
+            await fsp.copyFile(dest, bak);
+            bakPath = bak;
+          }
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+        }
+
+        await safeWriteFile(dest, data);
+        swapped.push({ dest, bak: bakPath });
+      }
+    } catch (swapErr) {
+      log?.(`[ota] swap failed, rolling back ${swapped.length} file(s)`);
+      for (let i = swapped.length - 1; i >= 0; i--) {
+        const entry = swapped[i]!;
+        try {
+          if (entry.bak) {
+            const old = await fsp.readFile(entry.bak);
+            await safeWriteFile(entry.dest, old);
+          } else {
+            await fsp.unlink(entry.dest).catch(() => {});
+          }
         } catch {
-          /* best effort backup */
+          /* best effort rollback */
         }
       }
-      fs.mkdirSync(path.dirname(dest), { recursive: true });
-      fs.copyFileSync(stageAbs, dest);
+      throw swapErr;
     }
 
     // Write version stamp (read before APP_VERSION env on next boot)
-    safeWriteFile(
-      path.join(root, ".wa-version"),
+    await safeWriteFile(
+      path.join(rootReal, ".wa-version"),
       Buffer.from(`${job.version}\n`, "utf8"),
     );
-
-    // Full-tree files not in local but in release that weren't "needed" are same hash — OK.
-    // Files only local extra: leave in place (no delete of unknown files for safety).
 
     if (release.requiresInstall || needsInstallFromNeeded(needed, release)) {
       if (!opts.allowInstall) {
         throw new Error("install_required_but_ota_allow_install_false");
       }
       await patchStatus("installing", {
-        startedAt: now(),
         message: "pnpm_install",
         changedFiles: needed.length,
         progress: {
@@ -369,11 +525,10 @@ export async function applyOtaJob(
         },
       });
       log?.(`[ota] running pnpm install --frozen-lockfile`);
-      await runPnpmInstall(root, log);
+      await runPnpmInstall(rootReal, log);
     }
 
     await patchStatus("restarting", {
-      startedAt: now(),
       message: "restarting",
       changedFiles: needed.length,
       progress: {
@@ -386,12 +541,7 @@ export async function applyOtaJob(
 
     // Clear job so reboot doesn't re-apply immediately
     await clearWorkerUpdateJob(opts.db, workerId);
-
-    try {
-      fs.rmSync(staging, { recursive: true, force: true });
-    } catch {
-      /* */
-    }
+    await fsp.rm(staging, { recursive: true, force: true }).catch(() => {});
 
     log?.(`[ota] applied ${job.version}, restarting process`);
     await opts.beforeRestart?.();
@@ -405,7 +555,7 @@ export async function applyOtaJob(
         version: job.version,
         phase: "failed",
         error: message.slice(0, 500),
-        startedAt: now(),
+        startedAt,
         updatedAt: now(),
         message: "failed",
       });
@@ -423,13 +573,10 @@ export async function applyOtaJob(
 
 function needsInstallFromNeeded(
   needed: ReleaseFileEntry[],
-  release: ReleaseMeta,
+  _release: ReleaseMeta,
 ): boolean {
-  if (release.requiresInstall) {
-    // only if install-related files actually changed
-    return needed.some((f) =>
-      /package\.json$|pnpm-lock\.yaml$|pnpm-workspace\.yaml$/.test(f.path),
-    );
-  }
-  return false;
+  return needed.some((f) => {
+    const n = normalizeOtaPath(f.path);
+    return n ? pathRequiresInstall(n) : false;
+  });
 }

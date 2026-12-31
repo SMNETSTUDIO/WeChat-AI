@@ -92,9 +92,18 @@ export function previewText(
 export function redactRedisKey(key: string | undefined | null): string {
   if (!key) return "";
   const s = String(key);
-  // session / creds / blob: keep prefix only
-  if (/:creds$/i.test(s) || /:blob$/i.test(s) || /:session:/i.test(s)) {
-    const parts = s.split(":");
+  const parts = s.split(":");
+  // 2-segment sensitive keys: wa:session:*, wa:invite:*, wa:botlogin:*, wa:try:*
+  if (/^wa:(?:session|invite|botlogin|try):/i.test(s)) {
+    return parts.slice(0, Math.min(2, parts.length)).join(":") + ":*";
+  }
+  // 3-segment sensitive keys: wa:oauth:state:*, wa:bind:code:*, wa:bot:<id>:creds|blob
+  if (
+    /^wa:(?:oauth:state|bind:code):/i.test(s) ||
+    /:creds$/i.test(s) ||
+    /:blob$/i.test(s) ||
+    /:session:/i.test(s)
+  ) {
     return parts.slice(0, Math.min(3, parts.length)).join(":") + ":*";
   }
   if (s.length > 96) return s.slice(0, 93) + "…";
@@ -143,8 +152,8 @@ export class ActivityBus {
 
   /**
    * Apply admin-editable settings in place (runtime settings reload).
-   * Turning the stream on lazily opens the Redis subscriber, which start()
-   * would otherwise only ever do at boot.
+   * Turning the stream on lazily opens the Redis subscriber, and turning it
+   * off disconnects the subscriber so idle deployments drop the connection.
    */
   applyRuntimeOptions(patch: {
     enabled?: boolean;
@@ -159,6 +168,20 @@ export class ActivityBus {
     this.enabled = patch.enabled;
     if (this.enabled && !this.started && !this.closed) {
       void this.start().catch(() => undefined);
+    } else if (!this.enabled && this.sub) {
+      const sub = this.sub;
+      this.sub = null;
+      this.started = false;
+      void sub
+        .unsubscribe(K.streamChannel)
+        .catch(() => undefined)
+        .finally(() => {
+          try {
+            sub.disconnect();
+          } catch {
+            /* ignore */
+          }
+        });
     }
   }
 
@@ -356,6 +379,7 @@ export class ActivityBus {
   }
 
   private ingestRemote(ev: StreamEvent): void {
+    if (!this.isEnabled()) return;
     if (this.markSeen(ev.id)) return;
     // Do not re-publish remote events
     this.pushRing(ev);

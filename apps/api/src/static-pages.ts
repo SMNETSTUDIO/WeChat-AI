@@ -1,11 +1,6 @@
 /**
- * In-memory static HTML / OG buffers with content ETags.
- * Loaded once at boot (after SEO absolute-URL rewrite).
- *
- * The shells are large (admin.html ~486 KB). Letting @fastify/compress brotli
- * them per request burns double-digit milliseconds of event-loop time on every
- * page load and stalls concurrent API calls, so compress once here at boot and
- * hand out the finished buffer.
+ * In-memory static HTML / asset / OG buffers with content ETags.
+ * Loaded once at boot (after asset version-hash and SEO URL rewrites).
  */
 
 import crypto from "node:crypto";
@@ -26,13 +21,33 @@ export interface StaticPage {
   body: string | Buffer;
   etag: string;
   contentType: string;
-  /** Pre-compressed variants, best-first. Empty when compression is disabled. */
+  /** Pre-compressed variants, best-first. Empty when compression is disabled or binary. */
   encoded: EncodedBody[];
 }
 
+function parseAcceptEncodingQ(raw: string): Map<string, number> {
+  const map = new Map<string, number>();
+  for (const part of raw.toLowerCase().split(",")) {
+    const segs = part.trim().split(";").map((s) => s.trim());
+    const name = segs[0];
+    if (!name) continue;
+    let q = 1;
+    for (let i = 1; i < segs.length; i++) {
+      const m = segs[i]!.match(/^q\s*=\s*([0-9.]+)$/);
+      if (m) {
+        const parsed = Number(m[1]);
+        q = Number.isFinite(parsed) ? parsed : 0;
+        break;
+      }
+    }
+    map.set(name, q);
+  }
+  return map;
+}
+
 /**
- * Best pre-compressed variant the client accepts, or null for the raw body.
- * Deliberately simple: no q-value ranking, br preferred over gzip.
+ * Best pre-compressed variant the client accepts, respecting q=0 and identity.
+ * Prefers br over gzip when both are allowed.
  */
 export function pickEncoded(
   page: StaticPage,
@@ -43,9 +58,11 @@ export function pickEncoded(
     ? acceptEncoding.join(",")
     : acceptEncoding;
   if (!raw) return null;
-  const accepted = raw.toLowerCase();
+  const qMap = parseAcceptEncodingQ(raw);
+  const starQ = qMap.get("*");
   for (const v of page.encoded) {
-    if (accepted.includes(v.encoding)) return v;
+    const q = qMap.has(v.encoding) ? qMap.get(v.encoding)! : starQ;
+    if (q !== undefined && q > 0) return v;
   }
   return null;
 }
@@ -61,57 +78,65 @@ function brotliOpts(size: number, quality: number): zlib.BrotliOptions {
   };
 }
 
-/**
- * Fast pass so boot stays snappy (~20ms for all shells). `upgradeStaticCompression`
- * re-does it at max quality once the server is listening.
- */
-function precompress(html: string, baseEtag: string): EncodedBody[] {
+function precompress(data: string | Buffer, baseHash: string): EncodedBody[] {
   if (!PRECOMPRESS_ENABLED) return [];
-  const buf = Buffer.from(html, "utf8");
-  const tag = (suffix: string) => `${baseEtag.slice(0, -1)}-${suffix}"`;
+  const buf = typeof data === "string" ? Buffer.from(data, "utf8") : data;
+  // Weak ETags: compressed representation bytes differ from raw entity bytes.
   return [
     {
       encoding: "br",
       body: zlib.brotliCompressSync(buf, brotliOpts(buf.length, 5)),
-      etag: tag("br"),
+      etag: etagFromHash(`${baseHash}-br`, true),
     },
     {
       encoding: "gzip",
       body: zlib.gzipSync(buf, { level: 6 }),
-      etag: tag("gz"),
+      etag: etagFromHash(`${baseHash}-gz`, true),
+    },
+  ];
+}
+
+async function recompressPage(page: StaticPage): Promise<void> {
+  if (!page.encoded.length) return;
+  const buf =
+    typeof page.body === "string" ? Buffer.from(page.body, "utf8") : page.body;
+  const [brBody, gzBody] = await Promise.all([
+    new Promise<Buffer>((res, rej) =>
+      zlib.brotliCompress(buf, brotliOpts(buf.length, 11), (e, out) =>
+        e ? rej(e) : res(out),
+      ),
+    ),
+    new Promise<Buffer>((res, rej) =>
+      zlib.gzip(buf, { level: 9 }, (e, out) => (e ? rej(e) : res(out))),
+    ),
+  ]);
+  const baseHash = page.etag.replace(/^W\//, "").replace(/"/g, "");
+  page.encoded = [
+    {
+      encoding: "br",
+      body: brBody,
+      etag: etagFromHash(`${baseHash}-br`, true),
+    },
+    {
+      encoding: "gzip",
+      body: gzBody,
+      etag: etagFromHash(`${baseHash}-gz`, true),
     },
   ];
 }
 
 /**
- * Recompress the shells at max quality off the hot path (~30% smaller than the
- * boot pass; admin.html 486 KB → ~77 KB). Async zlib, so the event loop keeps
- * serving. Safe to run late: variants are swapped in atomically per page and
- * ETags describe the entity, not the encoding, so cached clients still 304.
+ * Recompress shells and text assets at max quality off the boot path.
  */
 export async function upgradeStaticCompression(
   assets: LoadedStaticAssets,
 ): Promise<void> {
   if (!PRECOMPRESS_ENABLED) return;
-  const br = (b: Buffer) =>
-    new Promise<Buffer>((res, rej) =>
-      zlib.brotliCompress(b, brotliOpts(b.length, 11), (e, out) =>
-        e ? rej(e) : res(out),
-      ),
-    );
-  const gz = (b: Buffer) =>
-    new Promise<Buffer>((res, rej) =>
-      zlib.gzip(b, { level: 9 }, (e, out) => (e ? rej(e) : res(out))),
-    );
-
   for (const page of assets.pages.values()) {
-    if (!page.encoded.length) continue;
-    const buf = Buffer.from(page.body as string, "utf8");
-    const [brBody, gzBody] = await Promise.all([br(buf), gz(buf)]);
-    page.encoded = page.encoded.map((v) => ({
-      ...v,
-      body: v.encoding === "br" ? brBody : gzBody,
-    }));
+    await recompressPage(page);
+  }
+  for (const asset of assets.assets.values()) {
+    await recompressPage(asset);
   }
 }
 
@@ -144,15 +169,105 @@ export function withAbsoluteSeo(
     .replace(/(<link\s+rel="canonical"\s+href=")[^"]*(")/i, `$1${pageUrl}$2`);
 }
 
+/** Append ?v=<sha16> to known /assets/... URLs for immutable caching. */
+export function withAssetVersions(
+  content: string,
+  hashes: Map<string, string>,
+): string {
+  if (!hashes.size) return content;
+  return content.replace(
+    /\/assets\/[A-Za-z0-9._/-]+(?:\?v=[a-f0-9]+)?/g,
+    (match) => {
+      const bare = match.split("?")[0]!;
+      const h = hashes.get(bare);
+      return h ? `${bare}?v=${h}` : match;
+    },
+  );
+}
+
+const ASSET_MIME: Record<string, string> = {
+  ".css": "text/css; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".json": "application/json; charset=utf-8",
+  ".woff2": "font/woff2",
+  ".woff": "font/woff",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".ico": "image/x-icon",
+};
+
+const COMPRESSIBLE_EXT = new Set([".css", ".js", ".mjs", ".svg", ".json"]);
+
 export interface LoadedStaticAssets {
   pages: Map<string, StaticPage>;
+  assets: Map<string, StaticPage>;
+  assetHashes: Map<string, string>;
   og: StaticPage | null;
+}
+
+function walkAssetFiles(dir: string, urlPrefix: string, out: Array<{ abs: string; urlPath: string; ext: string }>): void {
+  if (!fs.existsSync(dir)) return;
+  const entries = fs.readdirSync(dir, { withFileTypes: true });
+  entries.sort((a, b) => a.name.localeCompare(b.name));
+  for (const ent of entries) {
+    const abs = path.join(dir, ent.name);
+    const urlPath = `${urlPrefix}/${ent.name}`;
+    if (ent.isDirectory()) {
+      walkAssetFiles(abs, urlPath, out);
+    } else if (ent.isFile()) {
+      out.push({ abs, urlPath, ext: path.extname(ent.name).toLowerCase() });
+    }
+  }
 }
 
 export function loadStaticAssets(
   publicDir: string,
   publicBase: string,
 ): LoadedStaticAssets {
+  const assets = new Map<string, StaticPage>();
+  const assetHashes = new Map<string, string>();
+  const discovered: Array<{ abs: string; urlPath: string; ext: string }> = [];
+  walkAssetFiles(path.join(publicDir, "assets"), "/assets", discovered);
+
+  // Pass 1: binary & non-CSS assets first so CSS url("/assets/fonts/...") gets versioned before hashing CSS.
+  const binaryFirst = [
+    ...discovered.filter((f) => f.ext !== ".css"),
+    ...discovered.filter((f) => f.ext === ".css"),
+  ];
+  for (const file of binaryFirst) {
+    const contentType = ASSET_MIME[file.ext] ?? "application/octet-stream";
+    if (COMPRESSIBLE_EXT.has(file.ext)) {
+      let text = fs.readFileSync(file.abs, "utf8");
+      if (file.ext === ".css") {
+        text = withAssetVersions(text, assetHashes);
+      }
+      const hash = sha16(text);
+      const etag = etagFromHash(hash);
+      assetHashes.set(file.urlPath, hash);
+      assets.set(file.urlPath, {
+        body: text,
+        etag,
+        contentType,
+        encoded: precompress(text, hash),
+      });
+    } else {
+      const buf = fs.readFileSync(file.abs);
+      const hash = sha16(buf);
+      const etag = etagFromHash(hash);
+      assetHashes.set(file.urlPath, hash);
+      assets.set(file.urlPath, {
+        body: buf,
+        etag,
+        contentType,
+        encoded: [],
+      });
+    }
+  }
+
   const pages = new Map<string, StaticPage>();
   const entries: Array<{ file: string; route: string }> = [
     { file: "index.html", route: "/" },
@@ -166,14 +281,17 @@ export function loadStaticAssets(
     const p = path.join(publicDir, file);
     if (!fs.existsSync(p)) continue;
     const raw = fs.readFileSync(p, "utf8");
-    const html = withAbsoluteSeo(raw, publicBase, route);
+    const html = withAssetVersions(
+      withAbsoluteSeo(raw, publicBase, route),
+      assetHashes,
+    );
     const hash = sha16(html);
     const etag = etagFromHash(hash);
     pages.set(route, {
       body: html,
       etag,
       contentType: "text/html; charset=utf-8",
-      encoded: precompress(html, etag),
+      encoded: precompress(html, hash),
     });
   }
 
@@ -185,10 +303,9 @@ export function loadStaticAssets(
       body: buf,
       etag: etagFromHash(sha16(buf)),
       contentType: "image/jpeg",
-      // JPEG is already compressed — never re-encode it
       encoded: [],
     };
   }
 
-  return { pages, og };
+  return { pages, assets, assetHashes, og };
 }
