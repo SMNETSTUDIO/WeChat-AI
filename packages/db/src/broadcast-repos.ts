@@ -1,11 +1,8 @@
 import type { RedisStore } from "./client.js";
 import { newId, nowIso } from "./client.js";
 import { K } from "./keys.js";
-import {
-  getBotAccount,
-  listPeers,
-  listPeersForBots,
-} from "./repos.js";
+import { toIso, toIsoOrNull, toJsonVal, toNum } from "./pg-client.js";
+import { getBotAccount, listPeers } from "./repos.js";
 
 export type BroadcastScope = "all_bots" | "bots" | "targets";
 
@@ -44,22 +41,18 @@ export interface BroadcastJob {
   scope: BroadcastScope;
   botIds: string[];
   targets: BroadcastTarget[];
-  /** Snapshot of deliverable (bot, peer) pairs at create time */
   recipients: BroadcastTarget[];
   stats: BroadcastStats;
   error?: string | null;
   startedAt?: string | null;
   finishedAt?: string | null;
   failures?: BroadcastFailure[];
-  /** Cursor into recipients for resume after crash (optional) */
   cursor?: number;
 }
 
 export interface ExpandResult {
   recipients: BroadcastTarget[];
-  /** Peers considered but missing context_token (not enqueued) */
   skippedNoToken: number;
-  /** Requested bots that do not exist */
   missingBots: string[];
 }
 
@@ -70,10 +63,27 @@ function emptyStats(total = 0): BroadcastStats {
   return { total, sent: 0, skipped: 0, failed: 0 };
 }
 
-/**
- * Expand a broadcast request into (botId, peerId) pairs that currently have
- * a context_token. Does not filter by approved — only token reachability.
- */
+function mapJobRow(r: Record<string, unknown>, includeRecipients: boolean): BroadcastJob {
+  return {
+    id: String(r.id),
+    createdBy: String(r.created_by),
+    createdAt: toIso(r.created_at),
+    updatedAt: toIso(r.updated_at),
+    status: String(r.status) as BroadcastStatus,
+    text: String(r.text),
+    scope: String(r.scope) as BroadcastScope,
+    botIds: toJsonVal<string[]>(r.bot_ids_json, []),
+    targets: toJsonVal<BroadcastTarget[]>(r.targets_json, []),
+    recipients: includeRecipients ? toJsonVal<BroadcastTarget[]>(r.recipients_json, []) : [],
+    stats: toJsonVal<BroadcastStats>(r.stats_json, emptyStats()),
+    error: r.error != null ? String(r.error) : null,
+    startedAt: toIsoOrNull(r.started_at),
+    finishedAt: toIsoOrNull(r.finished_at),
+    failures: toJsonVal<BroadcastFailure[]>(r.failures_json, []),
+    cursor: toNum(r.cursor_idx, 0),
+  };
+}
+
 export async function expandBroadcastRecipients(
   db: RedisStore,
   input: {
@@ -82,6 +92,7 @@ export async function expandBroadcastRecipients(
     targets?: BroadcastTarget[];
   },
 ): Promise<ExpandResult> {
+  await db.ensureMigrated();
   const missingBots: string[] = [];
   let skippedNoToken = 0;
   const recipients: BroadcastTarget[] = [];
@@ -100,33 +111,46 @@ export async function expandBroadcastRecipients(
       seen.add(key);
       pairs.push({ botId, peerId });
     }
-    const toks = await db.mgetStrings(
-      pairs.map((t) => K.contextToken(t.botId, t.peerId)),
+    if (!pairs.length) return { recipients, skippedNoToken, missingBots };
+    const botIds = pairs.map((p) => p.botId);
+    const peerIds = pairs.map((p) => p.peerId);
+    const res = await db.pg.query<{ bot_account_id: string; peer_id: string; context_token: string }>(
+      `SELECT t.bot_account_id, t.peer_id, t.context_token
+         FROM peer_context_tokens t
+         JOIN UNNEST($1::text[], $2::text[]) AS p(bot_id, peer_id)
+           ON t.bot_account_id = p.bot_id AND t.peer_id = p.peer_id`,
+      [botIds, peerIds],
     );
-    pairs.forEach((t, i) => {
-      if (!toks[i]) {
-        skippedNoToken++;
-        return;
-      }
-      recipients.push(t);
-    });
+    const present = new Set(
+      res.rows
+        .filter((r) => String(r.context_token || "").trim())
+        .map((r) => `${r.bot_account_id}|${r.peer_id}`),
+    );
+    for (const p of pairs) {
+      if (present.has(`${p.botId}|${p.peerId}`)) recipients.push(p);
+      else skippedNoToken++;
+    }
     return { recipients, skippedNoToken, missingBots };
   }
 
   let botIds: string[];
   if (input.scope === "all_bots") {
-    botIds = (await db.redis.smembers(K.botsAll)) as string[];
+    const res = await db.pg.query<{ id: string }>("SELECT id FROM bot_accounts");
+    botIds = res.rows.map((r) => String(r.id));
   } else {
     const requested = [
       ...new Set((input.botIds ?? []).map((id) => id.trim()).filter(Boolean)),
     ];
-    const flags = requested.length
-      ? await db.existsMany(requested.map((id) => K.bot(id)))
-      : [];
+    if (!requested.length) return { recipients, skippedNoToken, missingBots };
+    const res = await db.pg.query<{ id: string }>(
+      "SELECT id FROM bot_accounts WHERE id = ANY($1::text[])",
+      [requested],
+    );
+    const found = new Set(res.rows.map((r) => String(r.id)));
     botIds = [];
-    for (let i = 0; i < requested.length; i++) {
-      if (flags[i]) botIds.push(requested[i]!);
-      else missingBots.push(requested[i]!);
+    for (const id of requested) {
+      if (found.has(id)) botIds.push(id);
+      else missingBots.push(id);
     }
   }
 
@@ -134,29 +158,31 @@ export async function expandBroadcastRecipients(
     return { recipients, skippedNoToken, missingBots };
   }
 
-  const peers = await listPeersForBots(db, botIds);
-  if (!peers.length) {
-    return { recipients, skippedNoToken, missingBots };
-  }
-
-  const ctxKeys = peers.map((p) =>
-    K.contextToken(p.bot_account_id, p.peer_id),
+  const res = await db.pg.query<{
+    bot_account_id: string;
+    peer_id: string;
+    context_token: string | null;
+  }>(
+    `SELECT p.bot_account_id, p.peer_id, c.context_token
+       FROM peers p
+       LEFT JOIN peer_context_tokens c
+         ON c.bot_account_id = p.bot_account_id AND c.peer_id = p.peer_id
+      WHERE p.bot_account_id = ANY($1::text[])`,
+    [botIds],
   );
-  const tokens = await db.mgetStrings(ctxKeys);
-  for (let i = 0; i < peers.length; i++) {
-    const p = peers[i]!;
-    const tok = tokens[i];
-    if (!tok?.trim()) {
+  for (const r of res.rows) {
+    if (!r.context_token || !String(r.context_token).trim()) {
       skippedNoToken++;
       continue;
     }
-    recipients.push({ botId: p.bot_account_id, peerId: p.peer_id });
+    recipients.push({
+      botId: String(r.bot_account_id),
+      peerId: String(r.peer_id),
+    });
   }
 
   return { recipients, skippedNoToken, missingBots };
 }
-
-const BROADCAST_TTL_SEC = 30 * 24 * 3600;
 
 export async function createBroadcastJob(
   db: RedisStore,
@@ -169,6 +195,7 @@ export async function createBroadcastJob(
     historyLimit?: number;
   },
 ): Promise<BroadcastJob> {
+  await db.ensureMigrated();
   const text = input.text.trim();
   if (!text) throw new Error("text required");
 
@@ -204,8 +231,7 @@ export async function createBroadcastJob(
               peerId: t.peerId.trim(),
             }))
         : [],
-    // Stored separately in K.broadcastRecipients(id) so listing/polling jobs stays tiny.
-    recipients: [],
+    recipients: expanded.recipients,
     stats: emptyStats(expanded.recipients.length),
     error: null,
     startedAt: null,
@@ -220,38 +246,42 @@ export async function createBroadcastJob(
   }
 
   const history = Math.max(10, input.historyLimit ?? DEFAULT_HISTORY);
-  await Promise.all([
-    db.setJson(K.broadcast(job.id), job, BROADCAST_TTL_SEC),
-    db.setJson(
-      K.broadcastRecipients(job.id),
-      expanded.recipients,
-      BROADCAST_TTL_SEC,
-    ),
-  ]);
-  const pipe = db.redis.pipeline();
-  pipe.lpush(K.broadcastsAll, job.id);
-  pipe.rpush(K.broadcastsPending, job.id);
-  await pipe.exec();
-
-  // Delete evicted historical jobs instead of leaving them orphaned in Redis.
-  const len = await db.redis.llen(K.broadcastsAll);
-  if (len > history) {
-    const evicted = (await db.redis.lrange(
-      K.broadcastsAll,
-      history,
-      -1,
-    )) as string[];
-    await db.redis.ltrim(K.broadcastsAll, 0, history - 1);
-    if (evicted.length) {
-      await db.del(
-        ...evicted.flatMap((id) => [
-          K.broadcast(id),
-          K.broadcastRecipients(id),
-        ]),
-      );
-    }
-  }
-  return { ...job, recipients: expanded.recipients };
+  await db.pg.withTransaction(async (tx) => {
+    await tx.query(
+      `INSERT INTO broadcast_jobs
+         (id, created_by, created_at, updated_at, status, text, scope, bot_ids_json, targets_json, recipients_json, stats_json, failures_json, cursor_idx, error, started_at, finished_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9::jsonb,$10::jsonb,$11::jsonb,$12::jsonb,$13,$14,$15,$16)`,
+      [
+        job.id,
+        job.createdBy,
+        job.createdAt,
+        job.updatedAt,
+        job.status,
+        job.text,
+        job.scope,
+        JSON.stringify(job.botIds),
+        JSON.stringify(job.targets),
+        JSON.stringify(job.recipients),
+        JSON.stringify(job.stats),
+        JSON.stringify(job.failures ?? []),
+        job.cursor ?? 0,
+        job.error ?? null,
+        job.startedAt ?? null,
+        job.finishedAt ?? null,
+      ],
+    );
+    await tx.query(
+      `DELETE FROM broadcast_jobs
+        WHERE id IN (
+          SELECT id FROM broadcast_jobs
+           WHERE status NOT IN ('pending','running')
+           ORDER BY created_at DESC
+           OFFSET $1
+        )`,
+      [history],
+    );
+  });
+  return job;
 }
 
 export async function getBroadcastJob(
@@ -259,49 +289,68 @@ export async function getBroadcastJob(
   id: string,
   includeRecipients = true,
 ): Promise<BroadcastJob | null> {
-  const job = await db.getJson<BroadcastJob>(K.broadcast(id));
-  if (!job) return null;
-  if (includeRecipients && (!job.recipients || job.recipients.length === 0)) {
-    const recs = await db.getJson<BroadcastTarget[]>(K.broadcastRecipients(id));
-    if (Array.isArray(recs)) job.recipients = recs;
-  }
-  return job;
+  await db.ensureMigrated();
+  const cols = includeRecipients
+    ? "*"
+    : "id, created_by, created_at, updated_at, status, text, scope, bot_ids_json, targets_json, stats_json, failures_json, cursor_idx, error, started_at, finished_at";
+  const res = await db.pg.query(
+    `SELECT ${cols} FROM broadcast_jobs WHERE id = $1`,
+    [id],
+  );
+  return res.rows[0] ? mapJobRow(res.rows[0], includeRecipients) : null;
 }
 
 export async function saveBroadcastJob(
   db: RedisStore,
   job: BroadcastJob,
 ): Promise<void> {
+  await db.ensureMigrated();
   job.updatedAt = nowIso();
-  const hasSeparateRecs =
-    Array.isArray(job.recipients) && job.recipients.length > 0;
-  const metaToSave = hasSeparateRecs ? { ...job, recipients: [] } : job;
-  await db.setJson(K.broadcast(job.id), metaToSave, BROADCAST_TTL_SEC);
-  if (job.status !== "pending") {
-    await db.redis.lrem(K.broadcastsPending, 0, job.id);
-  }
+  await db.pg.query(
+    `UPDATE broadcast_jobs
+        SET updated_at = $2,
+            status = $3,
+            stats_json = $4::jsonb,
+            failures_json = $5::jsonb,
+            cursor_idx = $6,
+            error = $7,
+            started_at = $8,
+            finished_at = $9
+      WHERE id = $1`,
+    [
+      job.id,
+      job.updatedAt,
+      job.status,
+      JSON.stringify(job.stats),
+      JSON.stringify(job.failures ?? []),
+      job.cursor ?? 0,
+      job.error ?? null,
+      job.startedAt ?? null,
+      job.finishedAt ?? null,
+    ],
+  );
 }
 
 export async function listBroadcastJobs(
   db: RedisStore,
   limit = 50,
 ): Promise<BroadcastJob[]> {
+  await db.ensureMigrated();
   const n = Math.max(1, Math.min(200, limit));
-  const ids = (await db.redis.lrange(K.broadcastsAll, 0, n - 1)) as string[];
-  if (!ids.length) return [];
-  const rows = await db.mgetJson<BroadcastJob>(
-    ids.map((id) => K.broadcast(id)),
+  const res = await db.pg.query(
+    `SELECT id, created_by, created_at, updated_at, status, text, scope, bot_ids_json, targets_json, stats_json, failures_json, cursor_idx, error, started_at, finished_at
+       FROM broadcast_jobs
+      ORDER BY created_at DESC
+      LIMIT $1`,
+    [n],
   );
-  return rows.filter((j): j is BroadcastJob => Boolean(j));
+  return res.rows.map((r) => mapJobRow(r, false));
 }
 
-/**
- * Lightweight poll: only reads active pointer + pending queue (2 tiny commands when idle),
- * never downloading 100 historical recipient snapshots every 2s.
- */
 export async function findNextPendingBroadcast(
   db: RedisStore,
 ): Promise<BroadcastJob | null> {
+  await db.ensureMigrated();
   const activeId = (await db.redis.get(K.broadcastActive)) as string | null;
   if (activeId) {
     const active = await getBroadcastJob(db, activeId, true);
@@ -316,28 +365,21 @@ export async function findNextPendingBroadcast(
       await db.del(K.broadcastActive);
     }
   }
-
-  for (let i = 0; i < 10; i++) {
-    const nextId = (await db.redis.lindex(
-      K.broadcastsPending,
-      0,
-    )) as string | null;
-    if (!nextId) return null;
-    const job = await getBroadcastJob(db, nextId, true);
-    if (!job || job.status !== "pending") {
-      await db.redis.lrem(K.broadcastsPending, 0, nextId);
-      continue;
-    }
-    return job;
-  }
-  return null;
+  const res = await db.pg.query(
+    `SELECT * FROM broadcast_jobs
+      WHERE status IN ('running', 'pending')
+      ORDER BY CASE WHEN status = 'running' THEN 0 ELSE 1 END, created_at ASC
+      LIMIT 1`,
+  );
+  return res.rows[0] ? mapJobRow(res.rows[0], true) : null;
 }
 
 export async function hasRunningBroadcast(db: RedisStore): Promise<boolean> {
-  const activeId = (await db.redis.get(K.broadcastActive)) as string | null;
-  if (!activeId) return false;
-  const active = await db.getJson<BroadcastJob>(K.broadcast(activeId));
-  return active?.status === "running";
+  await db.ensureMigrated();
+  const res = await db.pg.query(
+    "SELECT 1 FROM broadcast_jobs WHERE status = 'running' LIMIT 1",
+  );
+  return res.rowCount > 0;
 }
 
 export async function tryAcquireBroadcastLock(
@@ -427,7 +469,6 @@ export function pushBroadcastFailure(
   }
 }
 
-/** Peers for a bot with hasContextToken flag (admin send-targets UI). */
 export async function listBotSendTargets(
   db: RedisStore,
   botId: string,
@@ -440,23 +481,29 @@ export async function listBotSendTargets(
     lastActivityAt: string | null;
   }>
 > {
+  await db.ensureMigrated();
   const bot = await getBotAccount(db, botId);
   if (!bot) return [];
   const peers = await listPeers(db, botId);
   if (!peers.length) return [];
-  const tokens = await db.mgetStrings(
-    peers.map((p) => K.contextToken(botId, p.peer_id)),
+  const res = await db.pg.query<{ peer_id: string; context_token: string }>(
+    "SELECT peer_id, context_token FROM peer_context_tokens WHERE bot_account_id = $1",
+    [botId],
   );
-  return peers.map((p, i) => ({
+  const tokSet = new Set(
+    res.rows
+      .filter((r) => String(r.context_token || "").trim())
+      .map((r) => String(r.peer_id)),
+  );
+  return peers.map((p) => ({
     peerId: p.peer_id,
     displayName: p.display_name,
     approved: Boolean(p.approved),
-    hasContextToken: Boolean(tokens[i]?.trim()),
+    hasContextToken: tokSet.has(p.peer_id),
     lastActivityAt: p.last_activity_at ?? null,
   }));
 }
 
-/** Public preview for UI before create (does not write). */
 export async function previewBroadcast(
   db: RedisStore,
   input: {

@@ -1,17 +1,16 @@
 import { createHash, createPublicKey, sign, verify } from "node:crypto";
 import type { RedisStore } from "./client.js";
 import { nowIso } from "./client.js";
-import { K } from "./keys.js";
 import {
   isAllowedOtaPath,
   isValidReleaseVersion,
   normalizeOtaPath,
   pathRequiresInstall,
 } from "./ota-paths.js";
+import { toBuf, toIso, toJsonVal } from "./pg-client.js";
 
-/** ~384 KiB raw per chunk — safe for Upstash / pipeline sizes. */
+/** Kept exported for callers; PostgreSQL stores whole blobs natively in BYTEA. */
 export const OTA_BLOB_CHUNK_BYTES = 384 * 1024;
-const OTA_BLOB_PIPE_BATCH = 4;
 
 /** Keep last N release versions in index. */
 export const OTA_RELEASE_HISTORY = 20;
@@ -20,6 +19,7 @@ export const OTA_RELEASE_HISTORY = 20;
 export const OTA_JOB_TTL_SEC = 30 * 60;
 
 const SHA256_RE = /^[a-f0-9]{64}$/;
+const CURRENT_CACHE_KEY = "ota:current";
 
 export interface ReleaseFileEntry {
   path: string;
@@ -34,10 +34,8 @@ export interface ReleaseMeta {
   files: ReleaseFileEntry[];
   requiresInstall: boolean;
   totalBytes: number;
-  /** Hash of sorted "path:sha256" lines for integrity */
   packSha256: string;
   fileCount: number;
-  /** Optional base64url Ed25519 signature over computeReleaseSigningPayload(meta) */
   signature?: string;
 }
 
@@ -199,50 +197,58 @@ export function buildReleaseMeta(input: {
 export async function getCurrentRelease(
   db: RedisStore,
 ): Promise<ReleaseMeta | null> {
-  return db.getJson<ReleaseMeta>(K.releaseCurrent);
+  await db.ensureMigrated();
+  return db.cache.getOrLoad<ReleaseMeta | null>(
+    CURRENT_CACHE_KEY,
+    30,
+    async () => {
+      const res = await db.pg.query<{ meta_json: unknown }>(
+        "SELECT meta_json FROM ota_releases WHERE is_current = TRUE ORDER BY created_at DESC LIMIT 1",
+      );
+      return res.rows[0] ? toJsonVal<ReleaseMeta | null>(res.rows[0].meta_json, null) : null;
+    },
+  );
 }
 
 export async function getReleaseMeta(
   db: RedisStore,
   version: string,
 ): Promise<ReleaseMeta | null> {
+  await db.ensureMigrated();
   const v = version.trim();
   if (!v || !isValidReleaseVersion(v)) return null;
-  return db.getJson<ReleaseMeta>(K.releaseMeta(v));
+  const res = await db.pg.query<{ meta_json: unknown }>(
+    "SELECT meta_json FROM ota_releases WHERE version = $1",
+    [v],
+  );
+  return res.rows[0] ? toJsonVal<ReleaseMeta | null>(res.rows[0].meta_json, null) : null;
 }
 
 export async function listReleaseVersions(
   db: RedisStore,
   limit = 20,
 ): Promise<Array<{ version: string; createdAt: string }>> {
+  await db.ensureMigrated();
   const lim = Math.max(1, Math.min(100, limit));
-  const members = (await db.redis.zrevrange(
-    K.releaseVersions,
-    0,
-    lim - 1,
-  )) as string[];
-  if (!members.length) return [];
-  const metas = await db.mgetJson<ReleaseMeta>(
-    members.map((v) => K.releaseMeta(v)),
+  const res = await db.pg.query<{ version: string; created_at: unknown }>(
+    "SELECT version, created_at FROM ota_releases ORDER BY created_at DESC LIMIT $1",
+    [lim],
   );
-  const out: Array<{ version: string; createdAt: string }> = [];
-  members.forEach((v, i) => {
-    const m = metas[i];
-    out.push({
-      version: v,
-      createdAt: m?.createdAt ?? "",
-    });
-  });
-  return out;
+  return res.rows.map((r) => ({
+    version: String(r.version),
+    createdAt: toIso(r.created_at),
+  }));
 }
 
 export async function blobExists(
   db: RedisStore,
   sha256: string,
 ): Promise<boolean> {
+  await db.ensureMigrated();
   const h = (sha256 || "").trim().toLowerCase();
   if (!SHA256_RE.test(h)) return false;
-  return (await db.redis.exists(K.releaseBlobMeta(h))) === 1;
+  const res = await db.pg.query("SELECT 1 FROM ota_blobs WHERE sha256 = $1", [h]);
+  return res.rowCount > 0;
 }
 
 export async function putBlobChunks(
@@ -250,68 +256,39 @@ export async function putBlobChunks(
   sha256: string,
   data: Buffer,
 ): Promise<ReleaseBlobMeta> {
+  await db.ensureMigrated();
   const hash = assertSha256(sha256);
   if (sha256Buffer(data) !== hash) {
     throw new Error("blob_sha256_mismatch");
   }
-  if (await blobExists(db, hash)) {
-    const existing = await db.getJson<ReleaseBlobMeta>(K.releaseBlobMeta(hash));
-    if (existing) return existing;
-  }
-  const n =
-    data.length === 0
-      ? 1
-      : Math.ceil(data.length / OTA_BLOB_CHUNK_BYTES);
-  // Write chunks in small bounded pipeline batches to stay well within Upstash payload limits.
-  for (let startIdx = 0; startIdx < n; startIdx += OTA_BLOB_PIPE_BATCH) {
-    const pipe = db.redis.pipeline();
-    const endIdx = Math.min(n, startIdx + OTA_BLOB_PIPE_BATCH);
-    for (let i = startIdx; i < endIdx; i++) {
-      const start = i * OTA_BLOB_CHUNK_BYTES;
-      const slice =
-        data.length === 0
-          ? Buffer.alloc(0)
-          : data.subarray(start, start + OTA_BLOB_CHUNK_BYTES);
-      pipe.set(K.releaseBlobChunk(hash, i), slice);
-    }
-    await pipe.exec();
-  }
-  const meta: ReleaseBlobMeta = {
+  await db.pg.query(
+    `INSERT INTO ota_blobs (sha256, size_bytes, data, created_at)
+     VALUES ($1,$2,$3,NOW())
+     ON CONFLICT (sha256) DO NOTHING`,
+    [hash, data.length, data],
+  );
+  return {
     sha256: hash,
     size: data.length,
-    chunks: n,
+    chunks: 1,
   };
-  await db.setJson(K.releaseBlobMeta(hash), meta);
-  return meta;
 }
 
 export async function getBlob(
   db: RedisStore,
   sha256: string,
 ): Promise<Buffer | null> {
+  await db.ensureMigrated();
   const hash = (sha256 || "").trim().toLowerCase();
   if (!SHA256_RE.test(hash)) return null;
-  const meta = await db.getJson<ReleaseBlobMeta>(K.releaseBlobMeta(hash));
-  if (!meta || meta.chunks < 1) return null;
-  const parts: Buffer[] = new Array(meta.chunks);
-  for (let startIdx = 0; startIdx < meta.chunks; startIdx += OTA_BLOB_PIPE_BATCH) {
-    const pipe = db.redis.pipeline();
-    const endIdx = Math.min(meta.chunks, startIdx + OTA_BLOB_PIPE_BATCH);
-    for (let i = startIdx; i < endIdx; i++) {
-      pipe.getBuffer(K.releaseBlobChunk(hash, i));
-    }
-    const res = await pipe.exec();
-    for (let i = 0; i < endIdx - startIdx; i++) {
-      const row = res?.[i];
-      if (!row || row[0] || row[1] == null) return null;
-      const buf = row[1];
-      parts[startIdx + i] = Buffer.isBuffer(buf) ? buf : Buffer.from(buf as ArrayBuffer);
-    }
-  }
-  const data = Buffer.concat(parts, meta.size);
-  if (data.length !== meta.size) return null;
-  if (sha256Buffer(data) !== hash) return null;
-  return data;
+  const res = await db.pg.query<{ data: unknown; size_bytes: unknown }>(
+    "SELECT data, size_bytes FROM ota_blobs WHERE sha256 = $1",
+    [hash],
+  );
+  if (!res.rows[0]) return null;
+  const buf = toBuf(res.rows[0].data);
+  if (sha256Buffer(buf) !== hash) return null;
+  return buf;
 }
 
 export async function publishRelease(
@@ -319,78 +296,90 @@ export async function publishRelease(
   meta: ReleaseMeta,
   opts?: { setCurrent?: boolean },
 ): Promise<void> {
+  await db.ensureMigrated();
   if (!isValidReleaseVersion(meta.version)) {
     throw new Error("invalid_version");
   }
   const setCurrent = opts?.setCurrent !== false;
-  // Batch existence verification in 1-2 RTTs instead of N sequential calls.
-  const flags = await db.existsMany(
-    meta.files.map((f) => K.releaseBlobMeta(assertSha256(f.sha256))),
-  );
-  const missing: string[] = [];
-  for (let i = 0; i < meta.files.length; i++) {
-    if (!flags[i]) {
-      missing.push(meta.files[i]!.path);
-      if (missing.length >= 10) break;
+  const hashes = [...new Set(meta.files.map((f) => assertSha256(f.sha256)))];
+  if (hashes.length) {
+    const res = await db.pg.query<{ sha256: string }>(
+      "SELECT sha256 FROM ota_blobs WHERE sha256 = ANY($1::text[])",
+      [hashes],
+    );
+    const present = new Set(res.rows.map((r) => String(r.sha256)));
+    const missing = meta.files
+      .filter((f) => !present.has(f.sha256.toLowerCase()))
+      .slice(0, 10)
+      .map((f) => f.path);
+    if (missing.length) {
+      throw new Error(`missing_blobs:${missing.join(",")}`);
     }
   }
-  if (missing.length) {
-    throw new Error(`missing_blobs:${missing.join(",")}`);
-  }
-  await db.setJson(K.releaseMeta(meta.version), meta);
-  const score = Date.parse(meta.createdAt) || Date.now();
-  await db.redis.zadd(K.releaseVersions, score, meta.version);
-  if (setCurrent) {
-    await db.setJson(K.releaseCurrent, meta);
-  }
-  // Trim history and GC evicted release metas + unreferenced blob chunks.
-  const card = await db.redis.zcard(K.releaseVersions);
-  if (card > OTA_RELEASE_HISTORY) {
-    const trimEnd = card - OTA_RELEASE_HISTORY - 1;
-    const evicted = (await db.redis.zrange(K.releaseVersions, 0, trimEnd)) as string[];
-    await db.redis.zremrangebyrank(K.releaseVersions, 0, trimEnd);
-    if (evicted.length) {
-      const keptVersions = (await db.redis.zrange(K.releaseVersions, 0, -1)) as string[];
-      const [evictedMetas, keptMetas] = await Promise.all([
-        db.mgetJson<ReleaseMeta>(evicted.map((v) => K.releaseMeta(v))),
-        db.mgetJson<ReleaseMeta>(keptVersions.map((v) => K.releaseMeta(v))),
-      ]);
-      const referenced = new Set<string>();
-      for (const km of keptMetas) {
-        if (!km) continue;
-        for (const f of km.files) referenced.add(f.sha256.toLowerCase());
+
+  await db.pg.withTransaction(async (tx) => {
+    if (setCurrent) {
+      await tx.query("UPDATE ota_releases SET is_current = FALSE WHERE is_current = TRUE");
+    }
+    await tx.query(
+      `INSERT INTO ota_releases (version, is_current, meta_json, created_at)
+       VALUES ($1,$2,$3::jsonb,$4)
+       ON CONFLICT (version) DO UPDATE
+         SET is_current = CASE WHEN $2 THEN TRUE ELSE ota_releases.is_current END,
+             meta_json = EXCLUDED.meta_json,
+             created_at = EXCLUDED.created_at`,
+      [meta.version, setCurrent, JSON.stringify(meta), meta.createdAt],
+    );
+
+    const allRes = await tx.query<{ version: string; meta_json: unknown }>(
+      "SELECT version, meta_json FROM ota_releases ORDER BY created_at DESC",
+    );
+    if (allRes.rows.length > OTA_RELEASE_HISTORY) {
+      const kept = allRes.rows.slice(0, OTA_RELEASE_HISTORY);
+      const evicted = allRes.rows.slice(OTA_RELEASE_HISTORY);
+      const keptHashes = new Set<string>();
+      for (const row of kept) {
+        const m = toJsonVal<ReleaseMeta | null>(row.meta_json, null);
+        if (!m) continue;
+        for (const f of m.files) keptHashes.add(f.sha256.toLowerCase());
       }
-      const orphanHashes = new Set<string>();
-      for (const em of evictedMetas) {
-        if (!em) continue;
-        for (const f of em.files) {
+      const evictedVersions = evicted.map((r) => String(r.version));
+      await tx.query("DELETE FROM ota_releases WHERE version = ANY($1::text[])", [
+        evictedVersions,
+      ]);
+      const orphanHashes: string[] = [];
+      for (const row of evicted) {
+        const m = toJsonVal<ReleaseMeta | null>(row.meta_json, null);
+        if (!m) continue;
+        for (const f of m.files) {
           const h = f.sha256.toLowerCase();
-          if (!referenced.has(h) && SHA256_RE.test(h)) orphanHashes.add(h);
+          if (!keptHashes.has(h) && SHA256_RE.test(h)) orphanHashes.push(h);
         }
       }
-      await db.del(...evicted.map((v) => K.releaseMeta(v)));
-      if (orphanHashes.size) {
-        const list = [...orphanHashes];
-        const bmetas = await db.mgetJson<ReleaseBlobMeta>(list.map((h) => K.releaseBlobMeta(h)));
-        const keysToDel: string[] = [];
-        list.forEach((h, i) => {
-          keysToDel.push(K.releaseBlobMeta(h));
-          const chunks = bmetas[i]?.chunks ?? 0;
-          for (let c = 0; c < chunks; c++) keysToDel.push(K.releaseBlobChunk(h, c));
-        });
-        await db.del(...keysToDel);
+      if (orphanHashes.length) {
+        await tx.query("DELETE FROM ota_blobs WHERE sha256 = ANY($1::text[])", [
+          [...new Set(orphanHashes)],
+        ]);
       }
     }
-  }
+  });
+  await db.cache.del(CURRENT_CACHE_KEY);
 }
 
 export async function setCurrentRelease(
   db: RedisStore,
   version: string,
 ): Promise<ReleaseMeta> {
+  await db.ensureMigrated();
   const meta = await getReleaseMeta(db, version);
   if (!meta) throw new Error("release_not_found");
-  await db.setJson(K.releaseCurrent, meta);
+  await db.pg.withTransaction(async (tx) => {
+    await tx.query("UPDATE ota_releases SET is_current = FALSE WHERE is_current = TRUE");
+    await tx.query("UPDATE ota_releases SET is_current = TRUE WHERE version = $1", [
+      version.trim(),
+    ]);
+  });
+  await db.cache.del(CURRENT_CACHE_KEY);
   return meta;
 }
 
@@ -398,14 +387,26 @@ export async function getWorkerUpdateJob(
   db: RedisStore,
   workerId: string,
 ): Promise<NodeUpdateJob | null> {
-  return db.getJson<NodeUpdateJob>(K.workerUpdate(workerId));
+  await db.ensureMigrated();
+  const res = await db.pg.query<{ job_json: unknown }>(
+    "SELECT job_json FROM ota_worker_jobs WHERE worker_id = $1 AND job_json IS NOT NULL AND job_expires_at > $2",
+    [workerId, nowIso()],
+  );
+  return res.rows[0] ? toJsonVal<NodeUpdateJob | null>(res.rows[0].job_json, null) : null;
 }
 
 export async function getWorkerUpdateStatus(
   db: RedisStore,
   workerId: string,
 ): Promise<NodeUpdateStatus | null> {
-  return db.getJson<NodeUpdateStatus>(K.workerUpdateStatus(workerId));
+  await db.ensureMigrated();
+  const res = await db.pg.query<{ status_json: unknown }>(
+    "SELECT status_json FROM ota_worker_jobs WHERE worker_id = $1 AND status_json IS NOT NULL AND status_expires_at > $2",
+    [workerId, nowIso()],
+  );
+  return res.rows[0]
+    ? toJsonVal<NodeUpdateStatus | null>(res.rows[0].status_json, null)
+    : null;
 }
 
 export async function getWorkerUpdateStatuses(
@@ -414,13 +415,15 @@ export async function getWorkerUpdateStatuses(
 ): Promise<Map<string, NodeUpdateStatus>> {
   const map = new Map<string, NodeUpdateStatus>();
   if (!workerIds.length) return map;
-  const rows = await db.mgetJson<NodeUpdateStatus>(
-    workerIds.map((id) => K.workerUpdateStatus(id)),
+  await db.ensureMigrated();
+  const res = await db.pg.query<{ worker_id: string; status_json: unknown }>(
+    "SELECT worker_id, status_json FROM ota_worker_jobs WHERE worker_id = ANY($1::text[]) AND status_json IS NOT NULL AND status_expires_at > $2",
+    [workerIds, nowIso()],
   );
-  workerIds.forEach((id, i) => {
-    const row = rows[i];
-    if (row) map.set(id, row);
-  });
+  for (const row of res.rows) {
+    const status = toJsonVal<NodeUpdateStatus | null>(row.status_json, null);
+    if (status) map.set(String(row.worker_id), status);
+  }
   return map;
 }
 
@@ -429,18 +432,19 @@ export async function enqueueWorkerUpdate(
   workerId: string,
   job: NodeUpdateJob,
 ): Promise<NodeUpdateStatus> {
+  await db.ensureMigrated();
   const id = workerId.trim();
   if (!id) throw new Error("workerId required");
   if (!isValidReleaseVersion(job.version)) throw new Error("invalid_version");
   const meta = await getReleaseMeta(db, job.version);
   if (!meta) {
-    // also accept current pointer version only if meta stored
     const cur = await getCurrentRelease(db);
     if (!cur || cur.version !== job.version) {
       throw new Error("release_not_found");
     }
   }
   const now = nowIso();
+  const exp = new Date(Date.now() + OTA_JOB_TTL_SEC * 1000).toISOString();
   const status: NodeUpdateStatus = {
     workerId: id,
     version: job.version,
@@ -451,8 +455,17 @@ export async function enqueueWorkerUpdate(
     progress: { done: 0, total: 0 },
     message: "queued",
   };
-  await db.setJson(K.workerUpdate(id), job, OTA_JOB_TTL_SEC);
-  await db.setJson(K.workerUpdateStatus(id), status, OTA_JOB_TTL_SEC);
+  await db.pg.query(
+    `INSERT INTO ota_worker_jobs (worker_id, job_json, status_json, job_expires_at, status_expires_at, updated_at)
+     VALUES ($1,$2::jsonb,$3::jsonb,$4,$4,NOW())
+     ON CONFLICT (worker_id) DO UPDATE
+       SET job_json = EXCLUDED.job_json,
+           status_json = EXCLUDED.status_json,
+           job_expires_at = EXCLUDED.job_expires_at,
+           status_expires_at = EXCLUDED.status_expires_at,
+           updated_at = NOW()`,
+    [id, JSON.stringify(job), JSON.stringify(status), exp],
+  );
   return status;
 }
 
@@ -461,11 +474,17 @@ export async function setWorkerUpdateStatus(
   status: NodeUpdateStatus,
   ttlSec: number = OTA_JOB_TTL_SEC,
 ): Promise<void> {
+  await db.ensureMigrated();
   const next = { ...status, updatedAt: nowIso() };
-  await db.setJson(
-    K.workerUpdateStatus(status.workerId),
-    next,
-    Math.max(60, ttlSec),
+  const exp = new Date(Date.now() + Math.max(60, ttlSec) * 1000).toISOString();
+  await db.pg.query(
+    `INSERT INTO ota_worker_jobs (worker_id, status_json, status_expires_at, updated_at)
+     VALUES ($1,$2::jsonb,$3,NOW())
+     ON CONFLICT (worker_id) DO UPDATE
+       SET status_json = EXCLUDED.status_json,
+           status_expires_at = EXCLUDED.status_expires_at,
+           updated_at = NOW()`,
+    [status.workerId, JSON.stringify(next), exp],
   );
 }
 
@@ -473,10 +492,13 @@ export async function clearWorkerUpdateJob(
   db: RedisStore,
   workerId: string,
 ): Promise<void> {
-  await db.del(K.workerUpdate(workerId));
+  await db.ensureMigrated();
+  await db.pg.query(
+    "UPDATE ota_worker_jobs SET job_json = NULL, job_expires_at = NULL, updated_at = NOW() WHERE worker_id = $1",
+    [workerId],
+  );
 }
 
-/** Diff local hashes against release; returns files that need download. */
 export function diffReleaseFiles(
   release: ReleaseMeta,
   localHashes: Map<string, string>,

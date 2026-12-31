@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import type { RedisStore } from "./client.js";
 import { newId, nowIso } from "./client.js";
-import { K } from "./keys.js";
+import { toIso, toIsoOrNull, toJsonVal, toNum } from "./pg-client.js";
 
 const INVITE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // no O/0/I/1
 
@@ -45,6 +45,92 @@ export function normalizeInviteCode(code: string): string {
   return code.trim().toUpperCase();
 }
 
+// ── Shared system_settings helpers (used by invites & runtime-config) ──
+
+const SETTING_CACHE_TTL_SEC = 30;
+const settingCacheKey = (key: string) => `setting:${key}`;
+
+export async function getSystemSetting<T>(
+  db: RedisStore,
+  key: string,
+): Promise<T | null> {
+  await db.ensureMigrated();
+  return db.cache.getOrLoad<T | null>(
+    settingCacheKey(key),
+    SETTING_CACHE_TTL_SEC,
+    async () => {
+      const res = await db.pg.query<{ value_json: unknown }>(
+        "SELECT value_json FROM system_settings WHERE key = $1",
+        [key],
+      );
+      if (!res.rows[0]) return null;
+      return toJsonVal<T | null>(res.rows[0].value_json, null);
+    },
+  );
+}
+
+/** Uncached read directly from PostgreSQL (for read-modify-write paths). */
+export async function getSystemSettingRaw<T>(
+  db: RedisStore,
+  key: string,
+): Promise<T | null> {
+  await db.ensureMigrated();
+  const res = await db.pg.query<{ value_json: unknown }>(
+    "SELECT value_json FROM system_settings WHERE key = $1",
+    [key],
+  );
+  if (!res.rows[0]) return null;
+  return toJsonVal<T | null>(res.rows[0].value_json, null);
+}
+
+export async function setSystemSetting(
+  db: RedisStore,
+  key: string,
+  value: unknown,
+  updatedBy = "system",
+): Promise<void> {
+  await db.ensureMigrated();
+  await db.pg.query(
+    `INSERT INTO system_settings (key, value_json, updated_by, updated_at)
+     VALUES ($1, $2::jsonb, $3, NOW())
+     ON CONFLICT (key) DO UPDATE
+       SET value_json = EXCLUDED.value_json,
+           updated_by = EXCLUDED.updated_by,
+           updated_at = NOW()`,
+    [key, JSON.stringify(value), updatedBy],
+  );
+  await db.cache.del(settingCacheKey(key));
+}
+
+export async function deleteSystemSetting(
+  db: RedisStore,
+  key: string,
+): Promise<void> {
+  await db.ensureMigrated();
+  await db.pg.query("DELETE FROM system_settings WHERE key = $1", [key]);
+  await db.cache.del(settingCacheKey(key));
+}
+
+function mapInviteRow(r: Record<string, unknown>): InviteCode {
+  const usedAt = toIsoOrNull(r.used_at);
+  const revokedAt = toIsoOrNull(r.revoked_at);
+  const status: InviteCode["status"] = usedAt
+    ? "used"
+    : revokedAt
+      ? "revoked"
+      : "pending";
+  return {
+    code: String(r.code),
+    inviterUserId: String(r.inviter_user_id),
+    inviterUsername: String(r.inviter_username),
+    createdAt: toIso(r.created_at),
+    expiresAt: toIso(r.expires_at),
+    status,
+    ...(r.used_by_user_id ? { usedByUserId: String(r.used_by_user_id) } : {}),
+    ...(usedAt ? { usedAt } : {}),
+  };
+}
+
 export async function getInviteSettings(
   db: RedisStore,
   defaults: Partial<InviteSettings> = {},
@@ -53,7 +139,7 @@ export async function getInviteSettings(
     ...DEFAULT_INVITE_SETTINGS,
     ...defaults,
   };
-  const stored = await db.getJson<Partial<InviteSettings>>(K.inviteSettings);
+  const stored = await getSystemSetting<Partial<InviteSettings>>(db, "invites");
   if (!stored) return base;
   return {
     quotaWindowHours:
@@ -108,7 +194,7 @@ export async function setInviteSettings(
         ? Math.min(32, Math.max(6, Math.floor(Number(patch.codeLength) || 10)))
         : cur.codeLength,
   };
-  await db.setJson(K.inviteSettings, next);
+  await setSystemSetting(db, "invites", next, "admin");
   return next;
 }
 
@@ -125,6 +211,7 @@ export async function getInviteQuotaStatus(
   userId: string,
   settings: InviteSettings,
 ): Promise<InviteQuotaStatus> {
+  await db.ensureMigrated();
   const windowMs = Math.max(0, settings.quotaWindowHours) * 3600 * 1000;
   const max = settings.quotaMax;
   if (max <= 0 || windowMs <= 0) {
@@ -136,19 +223,26 @@ export async function getInviteQuotaStatus(
       retryAfterSec: 0,
     };
   }
-  const key = K.inviteGenLog(userId);
   const now = Date.now();
-  const cutoff = now - windowMs;
-  await db.redis.zremrangebyscore(key, 0, cutoff);
-  const used = await db.redis.zcard(key);
+  const cutoffIso = new Date(now - windowMs).toISOString();
+  await db.pg.query(
+    "DELETE FROM invite_gen_events WHERE user_id = $1 AND created_at <= $2",
+    [userId, cutoffIso],
+  );
+  const res = await db.pg.query<{ cnt: string; oldest: unknown }>(
+    `SELECT COUNT(*)::text AS cnt, MIN(created_at) AS oldest
+       FROM invite_gen_events
+      WHERE user_id = $1 AND created_at > $2`,
+    [userId, cutoffIso],
+  );
+  const used = toNum(res.rows[0]?.cnt);
   let retryAfterSec = 0;
   if (used >= max) {
-    const oldest = await db.redis.zrange(key, 0, 0, "WITHSCORES");
-    if (oldest.length >= 2) {
-      const oldestMs = Number(oldest[1]);
+    const oldestIso = toIsoOrNull(res.rows[0]?.oldest);
+    if (oldestIso) {
       retryAfterSec = Math.max(
         1,
-        Math.ceil((oldestMs + windowMs - now) / 1000),
+        Math.ceil((Date.parse(oldestIso) + windowMs - now) / 1000),
       );
     } else {
       retryAfterSec = Math.ceil(windowMs / 1000);
@@ -167,57 +261,61 @@ export async function countPendingInvites(
   db: RedisStore,
   userId: string,
 ): Promise<number> {
-  return db.redis.scard(K.invitesByUser(userId));
+  await db.ensureMigrated();
+  const res = await db.pg.query<{ cnt: string }>(
+    `SELECT COUNT(*)::text AS cnt
+       FROM invites
+      WHERE inviter_user_id = $1
+        AND used_by_user_id IS NULL
+        AND revoked_at IS NULL
+        AND expires_at > $2`,
+    [userId, nowIso()],
+  );
+  return toNum(res.rows[0]?.cnt);
 }
 
 export async function peekInviteCode(
   db: RedisStore,
   code: string,
 ): Promise<InviteCode | null> {
+  await db.ensureMigrated();
   const c = normalizeInviteCode(code);
   if (!c) return null;
-  const rec = await db.getJson<InviteCode>(K.invite(c));
-  if (!rec || rec.status !== "pending") return null;
-  if (rec.expiresAt && Date.parse(rec.expiresAt) < Date.now()) return null;
-  return rec;
+  const res = await db.pg.query(
+    `SELECT * FROM invites
+      WHERE code = $1
+        AND used_by_user_id IS NULL
+        AND revoked_at IS NULL
+        AND expires_at > $2`,
+    [c, nowIso()],
+  );
+  return res.rows[0] ? mapInviteRow(res.rows[0]) : null;
 }
 
-import { atomicConsumeInvite, atomicCreateInvite } from "./lua.js";
-
 /**
- * Atomically consume a pending invite via Lua GET+DEL+SREM.
+ * Atomically consume a pending invite in PostgreSQL with a single UPDATE ... RETURNING.
  */
 export async function consumeInviteCode(
   db: RedisStore,
   code: string,
   usedByUserId: string,
 ): Promise<InviteCode | null> {
+  await db.ensureMigrated();
   const c = normalizeInviteCode(code);
   if (!c) return null;
-  const raw = await atomicConsumeInvite(db, K.invite(c), c);
-  if (!raw) return null;
-  let rec: InviteCode;
-  try {
-    rec = JSON.parse(raw) as InviteCode;
-  } catch {
-    return null;
-  }
-  if (rec.status !== "pending") return null;
-  if (rec.expiresAt && Date.parse(rec.expiresAt) < Date.now()) {
-    if (rec.inviterUserId) {
-      await db.redis.srem(K.invitesByUser(rec.inviterUserId), c);
-    }
-    return null;
-  }
-  if (rec.inviterUserId) {
-    await db.redis.srem(K.invitesByUser(rec.inviterUserId), c);
-  }
-  return {
-    ...rec,
-    status: "used",
-    usedByUserId,
-    usedAt: nowIso(),
-  };
+  const now = nowIso();
+  const res = await db.pg.query(
+    `UPDATE invites
+        SET used_by_user_id = $2,
+            used_at = $3
+      WHERE code = $1
+        AND used_by_user_id IS NULL
+        AND revoked_at IS NULL
+        AND expires_at > $3
+      RETURNING *`,
+    [c, usedByUserId, now],
+  );
+  return res.rows[0] ? mapInviteRow(res.rows[0]) : null;
 }
 
 export async function createInviteCode(
@@ -236,12 +334,9 @@ export async function createInviteCode(
       maxPending?: number;
     }
 > {
+  await db.ensureMigrated();
   const { inviterUserId, inviterUsername, settings } = input;
-  // Prune expired pending invites first so stale entries never block creation.
-  await listPendingInvites(db, inviterUserId);
-
   const ttl = Math.max(60, settings.codeTtlSec);
-  const expiresAt = new Date(Date.now() + ttl * 1000).toISOString();
   const len = settings.codeLength || 10;
   const windowMs =
     settings.quotaMax > 0 && settings.quotaWindowHours > 0
@@ -250,45 +345,82 @@ export async function createInviteCode(
 
   for (let i = 0; i < 12; i++) {
     const code = generateInviteCode(len);
-    const nowMs = Date.now();
-    const rec: InviteCode = {
-      code,
-      inviterUserId,
-      inviterUsername,
-      createdAt: nowIso(),
-      expiresAt,
-      status: "pending",
-    };
-    const status = await atomicCreateInvite(db, {
-      inviteKey: K.invite(code),
-      byUserKey: K.invitesByUser(inviterUserId),
-      genLogKey: K.inviteGenLog(inviterUserId),
-      recJson: JSON.stringify(rec),
-      ttlSec: ttl,
-      code,
-      maxPending: settings.maxPendingPerUser,
-      quotaMax: settings.quotaMax,
-      windowMs,
-      nowMs,
-      member: `${nowMs}:${code}:${newId("ig")}`,
+    const now = new Date();
+    const nowStr = now.toISOString();
+    const expiresAt = new Date(now.getTime() + ttl * 1000).toISOString();
+
+    const outcome = await db.pg.withTransaction(async (tx) => {
+      await tx.query(
+        "DELETE FROM invites WHERE inviter_user_id = $1 AND used_by_user_id IS NULL AND expires_at <= $2",
+        [inviterUserId, nowStr],
+      );
+      if (settings.maxPendingPerUser > 0) {
+        const pRes = await tx.query<{ cnt: string }>(
+          `SELECT COUNT(*)::text AS cnt FROM invites
+            WHERE inviter_user_id = $1 AND used_by_user_id IS NULL AND revoked_at IS NULL AND expires_at > $2`,
+          [inviterUserId, nowStr],
+        );
+        if (toNum(pRes.rows[0]?.cnt) >= settings.maxPendingPerUser) {
+          return { kind: "ERR_PENDING" as const };
+        }
+      }
+      if (windowMs > 0 && settings.quotaMax > 0) {
+        const cutoffIso = new Date(now.getTime() - windowMs).toISOString();
+        await tx.query(
+          "DELETE FROM invite_gen_events WHERE user_id = $1 AND created_at <= $2",
+          [inviterUserId, cutoffIso],
+        );
+        const qRes = await tx.query<{ cnt: string }>(
+          "SELECT COUNT(*)::text AS cnt FROM invite_gen_events WHERE user_id = $1 AND created_at > $2",
+          [inviterUserId, cutoffIso],
+        );
+        if (toNum(qRes.rows[0]?.cnt) >= settings.quotaMax) {
+          return { kind: "ERR_QUOTA" as const };
+        }
+      }
+      const ins = await tx.query(
+        `INSERT INTO invites (code, inviter_user_id, inviter_username, created_at, expires_at)
+         VALUES ($1,$2,$3,$4,$5)
+         ON CONFLICT (code) DO NOTHING`,
+        [code, inviterUserId, inviterUsername, nowStr, expiresAt],
+      );
+      if (ins.rowCount === 0) {
+        return { kind: "ERR_COLLISION" as const };
+      }
+      if (windowMs > 0 && settings.quotaMax > 0) {
+        await tx.query(
+          "INSERT INTO invite_gen_events (id, user_id, created_at) VALUES ($1,$2,$3)",
+          [newId("ig"), inviterUserId, nowStr],
+        );
+      }
+      return {
+        kind: "OK" as const,
+        invite: {
+          code,
+          inviterUserId,
+          inviterUsername,
+          createdAt: nowStr,
+          expiresAt,
+          status: "pending" as const,
+        },
+      };
     });
-    if (status === "ERR_PENDING") {
+
+    if (outcome.kind === "ERR_PENDING") {
       return {
         ok: false,
         error: "invite_pending_limit",
         maxPending: settings.maxPendingPerUser,
       };
     }
-    if (status === "ERR_QUOTA") {
+    if (outcome.kind === "ERR_QUOTA") {
       const quota = await getInviteQuotaStatus(db, inviterUserId, settings);
       return { ok: false, error: "invite_quota", quota };
     }
-    if (status === "ERR_COLLISION") continue;
+    if (outcome.kind === "ERR_COLLISION") continue;
 
-    // Keep sliding TTL on the pending-index set slightly past code expiry.
-    await db.redis.expire(K.invitesByUser(inviterUserId), ttl + 86_400);
     const nextQuota = await getInviteQuotaStatus(db, inviterUserId, settings);
-    return { ok: true, invite: rec, quota: nextQuota };
+    return { ok: true, invite: outcome.invite, quota: nextQuota };
   }
   throw new Error("failed to allocate invite code");
 }
@@ -297,30 +429,22 @@ export async function listPendingInvites(
   db: RedisStore,
   userId: string,
 ): Promise<InviteCode[]> {
-  const codes = (await db.redis.smembers(K.invitesByUser(userId))) as string[];
-  if (!codes.length) return [];
-  const rows = await db.mgetJson<InviteCode>(codes.map((c) => K.invite(c)));
-  const out: InviteCode[] = [];
-  const stale: string[] = [];
-  const expiredKeys: string[] = [];
-  const now = Date.now();
-  for (let i = 0; i < codes.length; i++) {
-    const rec = rows[i];
-    const code = codes[i]!;
-    if (!rec || rec.status !== "pending") {
-      stale.push(code);
-      continue;
-    }
-    if (rec.expiresAt && Date.parse(rec.expiresAt) < now) {
-      stale.push(code);
-      expiredKeys.push(K.invite(code));
-      continue;
-    }
-    out.push(rec);
-  }
-  if (expiredKeys.length) await db.del(...expiredKeys);
-  if (stale.length) await db.redis.srem(K.invitesByUser(userId), ...stale);
-  return out.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  await db.ensureMigrated();
+  const now = nowIso();
+  await db.pg.query(
+    "DELETE FROM invites WHERE inviter_user_id = $1 AND used_by_user_id IS NULL AND expires_at <= $2",
+    [userId, now],
+  );
+  const res = await db.pg.query(
+    `SELECT * FROM invites
+      WHERE inviter_user_id = $1
+        AND used_by_user_id IS NULL
+        AND revoked_at IS NULL
+        AND expires_at > $2
+      ORDER BY created_at DESC`,
+    [userId, now],
+  );
+  return res.rows.map(mapInviteRow);
 }
 
 export async function revokeInviteCode(
@@ -328,25 +452,24 @@ export async function revokeInviteCode(
   userId: string,
   code: string,
 ): Promise<boolean> {
+  await db.ensureMigrated();
   const c = normalizeInviteCode(code);
   if (!c) return false;
-  const rec = await db.getJson<InviteCode>(K.invite(c));
-  if (!rec) {
-    await db.redis.srem(K.invitesByUser(userId), c);
-    return false;
-  }
-  if (rec.inviterUserId !== userId) return false;
-  await db.del(K.invite(c));
-  await db.redis.srem(K.invitesByUser(userId), c);
-  return true;
+  const res = await db.pg.query(
+    "DELETE FROM invites WHERE code = $1 AND inviter_user_id = $2",
+    [c, userId],
+  );
+  return res.rowCount > 0;
 }
 
 export async function revokeAllInvitesForUser(
   db: RedisStore,
   userId: string,
 ): Promise<number> {
-  const codes = (await db.redis.smembers(K.invitesByUser(userId))) as string[];
-  if (!codes.length) return 0;
-  await db.del(...codes.map((c) => K.invite(c)), K.invitesByUser(userId));
-  return codes.length;
+  await db.ensureMigrated();
+  const res = await db.pg.query(
+    "DELETE FROM invites WHERE inviter_user_id = $1 AND used_by_user_id IS NULL",
+    [userId],
+  );
+  return res.rowCount;
 }

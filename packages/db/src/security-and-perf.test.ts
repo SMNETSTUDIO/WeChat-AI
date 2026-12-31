@@ -1,147 +1,51 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
 import { describe, it } from "node:test";
-import type { RedisStore } from "./client.js";
+import type { Redis } from "ioredis";
+import { openDatabase, purgeExpiredRows } from "./client.js";
+import { CacheLayer } from "./cache.js";
 import { SnapshotCache, TtlCache } from "./hot-cache.js";
-import { K, assertKeyPart, encodePeerKeyPart } from "./keys.js";
+import { assertKeyPart, encodePeerKeyPart } from "./keys.js";
+import { MemoryRedis } from "./memory-redis.js";
 import {
   buildReleaseMeta,
   signReleaseMeta,
   verifyReleaseMetaSignature,
 } from "./ota-repos.js";
-import { blockUser } from "./p2p-repos.js";
+import {
+  acceptConnectRequest,
+  blockUser,
+  createConnectRequest,
+  createP2PSession,
+  getP2PSession,
+  incrP2PRequestDay,
+  setPrimaryBind,
+} from "./p2p-repos.js";
 import { MAX_PASSWORD_LEN, verifyPassword } from "./password.js";
 import {
+  countAdmins,
   createAppSession,
+  createPersona,
+  createSticker,
   destroyAppSession,
   getAppSession,
+  getBotAccount,
   getBotCredentials,
+  getBotCursor,
+  getStickerBlob,
+  insertMessage,
+  listProactivePeersForBots,
+  listRecentMessages,
   saveBotCredentials,
+  setBotCursor,
+  setPeerProactiveEnabled,
+  approvePeer,
+  ensurePeer,
+  upsertBotAccount,
+  upsertUser,
+  deleteUserAccount,
 } from "./repos.js";
 import { decryptSecret, encryptSecret } from "./secret-crypto.js";
-
-function createMockDb(): { db: RedisStore; kv: Map<string, string>; sets: Map<string, Set<string>> } {
-  const kv = new Map<string, string>();
-  const sets = new Map<string, Set<string>>();
-  const lists = new Map<string, string[]>();
-
-  const execCmd = (op: string, args: unknown[]) => {
-    switch (op) {
-      case "get":
-        return kv.get(String(args[0])) ?? null;
-      case "set": {
-        const key = String(args[0]);
-        const val = String(args[1]);
-        const hasNx = args.includes("NX");
-        if (hasNx && kv.has(key)) return null;
-        kv.set(key, val);
-        return "OK";
-      }
-      case "del": {
-        let n = 0;
-        for (const a of args) {
-          const k = String(a);
-          if (kv.delete(k)) n++;
-          if (sets.delete(k)) n++;
-          if (lists.delete(k)) n++;
-        }
-        return n;
-      }
-      case "mget":
-        return args.map((a) => kv.get(String(a)) ?? null);
-      case "sadd": {
-        const k = String(args[0]);
-        let s = sets.get(k);
-        if (!s) {
-          s = new Set();
-          sets.set(k, s);
-        }
-        let n = 0;
-        for (const m of args.slice(1)) {
-          const ms = String(m);
-          if (!s.has(ms)) {
-            s.add(ms);
-            n++;
-          }
-        }
-        return n;
-      }
-      case "srem": {
-        const s = sets.get(String(args[0]));
-        if (!s) return 0;
-        let n = 0;
-        for (const m of args.slice(1)) {
-          if (s.delete(String(m))) n++;
-        }
-        return n;
-      }
-      case "smembers":
-        return [...(sets.get(String(args[0])) ?? [])];
-      case "exists": {
-        const k = String(args[0]);
-        return kv.has(k) || sets.has(k) || lists.has(k) ? 1 : 0;
-      }
-      case "expire":
-        return 1;
-      case "incr": {
-        const k = String(args[0]);
-        const n = Number(kv.get(k) ?? "0") + 1;
-        kv.set(k, String(n));
-        return n;
-      }
-      default:
-        return null;
-    }
-  };
-
-  const redis = {
-    get: async (k: string) => execCmd("get", [k]),
-    set: async (...args: unknown[]) => execCmd("set", args),
-    del: async (...args: unknown[]) => execCmd("del", args),
-    mget: async (...args: unknown[]) => execCmd("mget", args),
-    sadd: async (...args: unknown[]) => execCmd("sadd", args),
-    srem: async (...args: unknown[]) => execCmd("srem", args),
-    smembers: async (k: string) => execCmd("smembers", [k]),
-    exists: async (k: string) => execCmd("exists", [k]),
-    expire: async (...args: unknown[]) => execCmd("expire", args),
-    incr: async (k: string) => execCmd("incr", [k]),
-    pipeline() {
-      const ops: Array<[string, unknown[]]> = [];
-      const p: Record<string, (...a: unknown[]) => unknown> = {
-        exec: async () => ops.map(([op, a]) => [null, execCmd(op, a)]),
-      };
-      for (const op of ["get", "set", "del", "sadd", "srem", "expire", "exists", "smembers", "scard"]) {
-        p[op] = (...a: unknown[]) => {
-          ops.push([op, a]);
-          return p;
-        };
-      }
-      return p;
-    },
-  };
-
-  const db = {
-    redis,
-    getJson: async <T>(k: string): Promise<T | null> => {
-      const raw = kv.get(k);
-      return raw ? (JSON.parse(raw) as T) : null;
-    },
-    setJson: async (k: string, v: unknown) => {
-      kv.set(k, JSON.stringify(v));
-    },
-    del: async (...keys: string[]) => {
-      execCmd("del", keys);
-    },
-    mgetStrings: async (keys: string[]) => keys.map((k) => kv.get(k) ?? null),
-    mgetJson: async <T>(keys: string[]) =>
-      keys.map((k) => {
-        const raw = kv.get(k);
-        return raw ? (JSON.parse(raw) as T) : null;
-      }),
-  } as unknown as RedisStore;
-
-  return { db, kv, sets };
-}
 
 describe("keys collision guards", () => {
   it("rejects delimiters and glob/control chars in assertKeyPart", () => {
@@ -163,7 +67,6 @@ describe("hot-cache safety", () => {
   it("guards NaN TTL and performs LRU eviction", () => {
     const cache = new TtlCache<number>(Number.NaN, 32);
     for (let i = 0; i < 32; i++) cache.set(`k${i}`, i);
-    // Refresh k0 so k1 becomes oldest.
     assert.equal(cache.get("k0"), 0);
     cache.set("k32", 32);
     assert.equal(cache.get("k0"), 0);
@@ -238,70 +141,216 @@ describe("ota-repos Ed25519 signing", () => {
   });
 });
 
-describe("repos hashed sessions and encrypted bot credentials", () => {
-  it("hashes session IDs in Redis while returning raw sid", async () => {
-    const { db, kv } = createMockDb();
-    const sid = await createAppSession(db, "u1", 3600);
-    assert.equal(kv.has(K.session(sid)), false);
-    const sess = await getAppSession(db, sid);
-    assert.equal(sess?.userId, "u1");
-    await destroyAppSession(db, sid);
-    assert.equal(await getAppSession(db, sid), null);
-  });
-
-  it("encrypts botToken at rest when BOT_TOKEN_SECRET is configured", async () => {
+describe("PostgreSQL storage without Redis (MemoryRedis fallback)", () => {
+  it("hashes session IDs, encrypts bot credentials, persists cursors, messages, stickers, and proactive peers", async () => {
     const prev = process.env.BOT_TOKEN_SECRET;
     process.env.BOT_TOKEN_SECRET = "test-bot-token-master-key";
+    const db = openDatabase({ databaseUrl: "pglite://memory", redisUrl: "" });
     try {
-      const { db, kv } = createMockDb();
+      assert.equal(db.hasRedis, false);
+      const health = await db.pingHealth();
+      assert.equal(health.dbOk, true);
+      assert.equal(health.redisConfigured, false);
+      assert.equal(health.redisOk, true);
+
+      // Users & single admin count
+      const u1 = await upsertUser(
+        db,
+        { id: "u1", username: "alice", name: "Alice" },
+        new Set(),
+        { firstUserIsAdmin: true },
+      );
+      assert.equal(u1.is_admin, 1);
+      assert.equal(await countAdmins(db, { excludeBanned: true }), 1);
+
+      // Sessions stored hashed in PG
+      const sid = await createAppSession(db, "u1", 3600);
+      const rawSess = await db.pg.query<{ id_hash: string }>("SELECT id_hash FROM sessions");
+      assert.equal(rawSess.rows.length, 1);
+      assert.ok(rawSess.rows[0]!.id_hash.startsWith("h_"));
+      assert.notEqual(rawSess.rows[0]!.id_hash, sid);
+      assert.equal((await getAppSession(db, sid))?.userId, "u1");
+      await destroyAppSession(db, sid);
+      assert.equal(await getAppSession(db, sid), null);
+
+      // Bot credentials encrypted at rest in PG
+      const bot = await upsertBotAccount(db, {
+        id: "b1",
+        ownerUserId: "u1",
+        displayName: "Test Bot",
+      });
+      assert.equal(bot.id, "b1");
       await saveBotCredentials(db, {
         botId: "b1",
         botToken: "plain-ilink-token-xyz",
         savedAt: new Date().toISOString(),
       });
-      const raw = kv.get(K.botCreds("b1")) ?? "";
-      assert.equal(raw.includes("plain-ilink-token-xyz"), false);
-      assert.equal(raw.includes("botTokenEnc"), true);
-      const loaded = await getBotCredentials(db, "b1");
-      assert.equal(loaded?.botToken, "plain-ilink-token-xyz");
+      const rawCred = await db.pg.query<{ bot_token_enc: string }>(
+        "SELECT bot_token_enc FROM bot_credentials WHERE bot_id = 'b1'",
+      );
+      assert.equal(rawCred.rows[0]!.bot_token_enc.includes("plain-ilink-token-xyz"), false);
+      assert.equal(rawCred.rows[0]!.bot_token_enc.startsWith("enc:v2."), true);
+      assert.equal((await getBotCredentials(db, "b1"))?.botToken, "plain-ilink-token-xyz");
+
+      // Cursor flush persists to PG
+      await setBotCursor(db, "b1", "cur_42");
+      assert.equal(await getBotCursor(db, "b1"), "cur_42");
+      await db.cursors.flush();
+      db.cursors.forget("b1");
+      assert.equal((await getBotAccount(db, "b1"))?.updates_cursor, "cur_42");
+
+      // Peers & proactive query
+      await ensurePeer(db, "b1", "p1", "Friend");
+      await approvePeer(db, "b1", "p1");
+      await setPeerProactiveEnabled(db, "b1", "p1", true);
+      const proactiveMap = await listProactivePeersForBots(db, ["b1"]);
+      assert.equal(proactiveMap.get("b1")?.length, 1);
+
+      // Messages & monotonic user_count
+      const m1 = await insertMessage(db, {
+        botAccountId: "b1",
+        peerId: "p1",
+        role: "user",
+        content: "hello",
+      });
+      assert.equal(m1.user_count, 1);
+      const recent = await listRecentMessages(db, "b1", "p1", 10);
+      assert.equal(recent.length, 1);
+      assert.equal(recent[0]!.content, "hello");
+
+      // Sticker binary BYTEA round-trip
+      const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+      const sticker = await createSticker(db, {
+        slug: "test-png",
+        displayName: "Test PNG",
+        mime: "image/png",
+        ownerUserId: "u1",
+        data: bytes,
+      });
+      const gotBlob = await getStickerBlob(db, sticker.id);
+      assert.ok(gotBlob);
+      assert.deepEqual(gotBlob, bytes);
+
+      // Persona + cascade delete
+      const persona = await createPersona(db, {
+        slug: "p-u1-test",
+        displayName: "P1",
+        systemPrompt: "You are helpful.",
+        ownerUserId: "u1",
+        visibility: "private",
+      });
+      assert.ok(persona.published_version_id);
+      assert.equal(await deleteUserAccount(db, "u1"), true);
+      const remainingVers = await db.pg.query(
+        "SELECT COUNT(*)::text AS cnt FROM persona_versions WHERE persona_id = $1",
+        [persona.id],
+      );
+      assert.equal(Number(remainingVers.rows[0]!.cnt), 0);
+
+      // purgeExpiredRows executes cleanly
+      await purgeExpiredRows(db);
     } finally {
+      await db.close();
       if (prev === undefined) delete process.env.BOT_TOKEN_SECRET;
       else process.env.BOT_TOKEN_SECRET = prev;
     }
   });
 });
 
-describe("p2p blockUser third-party safety", () => {
+describe("p2p PostgreSQL transactions and blockUser third-party safety", () => {
   it("ends only relations between A and B without touching third-party sessions", async () => {
-    const { db, kv } = createMockDb();
-    await db.setJson(K.bindUser("uA"), {
-      userId: "uA",
-      botId: "bot1",
-      peerId: "peerA",
-      boundAt: "2026-01-01T00:00:00Z",
-    });
-    await db.setJson(K.bindUser("uB"), {
-      userId: "uB",
-      botId: "bot1",
-      peerId: "peerB",
-      boundAt: "2026-01-01T00:00:00Z",
-    });
-    // Session between uA and uC (third party) must NOT be deleted!
-    await db.setJson(K.p2pSession("sessAC"), {
-      id: "sessAC",
-      a: { botId: "bot1", peerId: "peerA", userId: "uA" },
-      b: { botId: "bot1", peerId: "peerC", userId: "uC" },
-      status: "active",
-      createdAt: "2026-01-01T00:00:00Z",
-      lastMessageAt: "2026-01-01T00:00:00Z",
-    });
-    kv.set(K.p2pPeer("bot1", "peerA"), "sessAC");
-    kv.set(K.p2pPeer("bot1", "peerC"), "sessAC");
+    const db = openDatabase({ databaseUrl: "pglite://memory", redisUrl: "" });
+    try {
+      await setPrimaryBind(db, {
+        userId: "uA",
+        username: "alice",
+        botId: "bot1",
+        peerId: "peerA",
+        boundAt: "2026-01-01T00:00:00.000Z",
+      });
+      await setPrimaryBind(db, {
+        userId: "uB",
+        username: "bob",
+        botId: "bot1",
+        peerId: "peerB",
+        boundAt: "2026-01-01T00:00:00.000Z",
+      });
+      const sessAC = await createP2PSession(
+        db,
+        { botId: "bot1", peerId: "peerA", userId: "uA", username: "alice" },
+        { botId: "bot1", peerId: "peerC", userId: "uC", username: "carol" },
+        3600,
+      );
+      const sessAB = await createP2PSession(
+        db,
+        { botId: "bot1", peerId: "peerA", userId: "uA", username: "alice" },
+        { botId: "bot1", peerId: "peerB", userId: "uB", username: "bob" },
+        3600,
+      );
 
-    await blockUser(db, "uA", "uB");
+      const res = await blockUser(db, "uA", "uB");
+      assert.deepEqual(res, { ok: true });
+      assert.ok(await getP2PSession(db, sessAC.id));
+      assert.equal(await getP2PSession(db, sessAB.id), null);
 
-    const stillActive = await db.getJson<{ status: string }>(K.p2pSession("sessAC"));
-    assert.equal(stillActive?.status, "active");
-    assert.equal(kv.get(K.p2pPeer("bot1", "peerA")), "sessAC");
+      // Atomic connect request + accept + daily counter
+      const req = await createConnectRequest(
+        db,
+        { botId: "bot2", peerId: "p1", userId: "u1", username: "one" },
+        { botId: "bot2", peerId: "p2", userId: "u2", username: "two" },
+        600,
+      );
+      assert.equal(req.ok, true);
+      const acc = await acceptConnectRequest(db, "bot2", "p2", 3600);
+      assert.equal(acc.ok, true);
+      assert.equal(await incrP2PRequestDay(db, "bot2", "p1"), 1);
+      assert.equal(await incrP2PRequestDay(db, "bot2", "p1"), 2);
+    } finally {
+      await db.close();
+    }
+  });
+});
+
+describe("CacheLayer L2 behavior and fail-open", () => {
+  it("supports JSON/negative/binary cache and fails open when Redis throws", async () => {
+    const mem = new MemoryRedis() as unknown as Redis;
+    const cache = new CacheLayer(mem, true);
+
+    let loads = 0;
+    const first = await cache.getOrLoad("k:1", 60, async () => ({ n: ++loads }));
+    const second = await cache.getOrLoad("k:1", 60, async () => ({ n: ++loads }));
+    assert.deepEqual(first, { n: 1 });
+    assert.deepEqual(second, { n: 1 });
+    assert.equal(loads, 1);
+
+    // Negative cache sentinel
+    assert.equal(await cache.getOrLoad("k:null", 60, async () => null), null);
+    assert.equal((await cache.getJson("k:null")).hit, true);
+
+    // Binary Buffer round-trip
+    const bin = Buffer.from([0, 1, 2, 255, 128]);
+    await cache.setBuffer("bin:1", bin, 60);
+    assert.deepEqual(await cache.getBuffer("bin:1"), bin);
+
+    // Fail-open when Redis throws
+    const broken = {
+      get: async () => {
+        throw new Error("ECONNREFUSED");
+      },
+      set: async () => {
+        throw new Error("ECONNREFUSED");
+      },
+      del: async () => {
+        throw new Error("ECONNREFUSED");
+      },
+      getBuffer: async () => {
+        throw new Error("ECONNREFUSED");
+      },
+    } as unknown as Redis;
+    const failOpen = new CacheLayer(broken, true);
+    assert.equal(await failOpen.getOrLoad("x", 60, async () => "pg-value"), "pg-value");
+    assert.equal(await failOpen.getBuffer("x"), null);
+    await failOpen.setJson("x", { a: 1 }, 60);
+    await failOpen.del("x");
   });
 });

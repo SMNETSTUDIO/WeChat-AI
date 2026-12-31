@@ -105,6 +105,20 @@ end
 return {"OK", ARGV[3]}
 `;
 
+interface MemoryAtomicRedis {
+  isMemoryRedis: true;
+  atomicCompareExpire(key: string, owner: string, ttlSec: number): boolean;
+  atomicCompareDel(key: string, owner: string): boolean;
+  atomicIncrWithTtl(key: string, ttlSec: number): number;
+}
+
+function asMemoryAtomic(db: RedisStore): MemoryAtomicRedis | null {
+  const r = db.redis as unknown as Partial<MemoryAtomicRedis>;
+  return r && r.isMemoryRedis === true && typeof r.atomicCompareDel === "function"
+    ? (r as MemoryAtomicRedis)
+    : null;
+}
+
 function hasEval(db: RedisStore): boolean {
   return typeof (db.redis as unknown as { eval?: unknown }).eval === "function";
 }
@@ -131,6 +145,8 @@ export async function atomicRenewLock(
   ttlSec: number,
 ): Promise<boolean> {
   const ttl = Math.max(1, Math.floor(ttlSec));
+  const mem = asMemoryAtomic(db);
+  if (mem) return mem.atomicCompareExpire(key, owner, ttl);
   if (hasEval(db)) {
     const res = await db.redis.eval(LUA_RENEW_LOCK, 1, key, owner, String(ttl));
     return Number(res) === 1;
@@ -146,6 +162,8 @@ export async function atomicReleaseLock(
   key: string,
   owner: string,
 ): Promise<boolean> {
+  const mem = asMemoryAtomic(db);
+  if (mem) return mem.atomicCompareDel(key, owner);
   if (hasEval(db)) {
     const res = await db.redis.eval(LUA_RELEASE_LOCK, 1, key, owner);
     return Number(res) === 1;
@@ -162,6 +180,8 @@ export async function atomicIncrWithTtl(
   ttlSec: number,
 ): Promise<number> {
   const ttl = Math.max(1, Math.floor(ttlSec));
+  const mem = asMemoryAtomic(db);
+  if (mem) return mem.atomicIncrWithTtl(key, ttl);
   if (hasEval(db)) {
     const res = await db.redis.eval(LUA_INCR_WITH_TTL, 1, key, String(ttl));
     return Number(res);
@@ -179,6 +199,8 @@ export async function atomicRenewLeasesBatch(
 ): Promise<boolean[]> {
   if (!keys.length) return [];
   const ttl = Math.max(1, Math.floor(ttlSec));
+  const mem = asMemoryAtomic(db);
+  if (mem) return keys.map((k) => mem.atomicCompareExpire(k, owner, ttl));
   if (hasEval(db)) {
     const res = (await db.redis.eval(
       LUA_RENEW_LEASES,
@@ -212,6 +234,8 @@ export async function atomicReleaseLeasesBatch(
   owner: string,
 ): Promise<boolean[]> {
   if (!keys.length) return [];
+  const mem = asMemoryAtomic(db);
+  if (mem) return keys.map((k) => mem.atomicCompareDel(k, owner));
   if (hasEval(db)) {
     const res = (await db.redis.eval(
       LUA_RELEASE_LEASES,

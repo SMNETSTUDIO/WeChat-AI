@@ -1,3 +1,8 @@
+export * from "./pg-client.js";
+export * from "./memory-redis.js";
+export * from "./cache.js";
+export * from "./schema.js";
+export * from "./migrations.js";
 export * from "./client.js";
 export * from "./keys.js";
 export * from "./hot-cache.js";
@@ -15,3 +20,4 @@ export * from "./worker-fleet.js";
 export * from "./ota-paths.js";
 export * from "./ota-repos.js";
 export * from "./lua.js";
+export * from "./redis-to-pg.js";

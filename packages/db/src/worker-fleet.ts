@@ -126,10 +126,40 @@ export function hasWorkerWeightOverrides(
 export async function listWorkerWeights(
   db: RedisStore,
 ): Promise<Record<string, WorkerWeight>> {
-  // Deliberately propagates Redis failures. An empty object means "no node is
+  // Deliberately propagates DB/Redis failures. An empty object means "no node is
   // weighted", which is a real instruction — returning it for a failed read
   // would silently un-drain a 0% node and un-weight the whole fleet. Callers
   // that can tolerate a gap catch this themselves.
+  if ("pg" in db && db.pg) {
+    await db.ensureMigrated();
+    const res = await db.pg.query<{
+      worker_id: string;
+      percent: number;
+      updated_at: unknown;
+      by_user_id: string | null;
+      by_username: string | null;
+    }>(
+      "SELECT worker_id, percent, updated_at, by_user_id, by_username FROM worker_weights",
+    );
+    const out: Record<string, WorkerWeight> = {};
+    for (const r of res.rows) {
+      const workerId = String(r.worker_id);
+      out[workerId] = {
+        workerId,
+        percent: normalizeWorkerWeight(r.percent),
+        updatedAt:
+          r.updated_at instanceof Date
+            ? r.updated_at.toISOString()
+            : typeof r.updated_at === "string" && r.updated_at
+              ? r.updated_at
+              : nowIso(),
+        byUserId: r.by_user_id ?? null,
+        byUsername: r.by_username ?? null,
+      };
+    }
+    return out;
+  }
+
   const raw = ((await db.redis.hgetall(K.workerWeights)) ?? {}) as Record<
     string,
     string
@@ -172,6 +202,27 @@ export async function listWorkerWeightSeen(
 ): Promise<Record<string, string>> {
   // Propagates like listWorkerWeights: the GC deletes based on these
   // timestamps, so an empty result from a failed read would expire nodes early.
+  if ("pg" in db && db.pg) {
+    await db.ensureMigrated();
+    const res = await db.pg.query<{
+      worker_id: string;
+      last_seen_at: unknown;
+    }>(
+      "SELECT worker_id, last_seen_at FROM worker_weights WHERE last_seen_at IS NOT NULL",
+    );
+    const out: Record<string, string> = {};
+    for (const r of res.rows) {
+      const v =
+        r.last_seen_at instanceof Date
+          ? r.last_seen_at.toISOString()
+          : typeof r.last_seen_at === "string"
+            ? r.last_seen_at
+            : "";
+      if (v) out[String(r.worker_id)] = v;
+    }
+    return out;
+  }
+
   const raw = ((await db.redis.hgetall(K.workerWeightsSeen)) ?? {}) as Record<
     string,
     string
@@ -189,6 +240,15 @@ export async function getWorkerWeight(
   workerId: string,
 ): Promise<number> {
   try {
+    if ("pg" in db && db.pg) {
+      await db.ensureMigrated();
+      const res = await db.pg.query<{ percent: number }>(
+        "SELECT percent FROM worker_weights WHERE worker_id = $1",
+        [workerId],
+      );
+      if (!res.rows[0]) return DEFAULT_WORKER_WEIGHT;
+      return normalizeWorkerWeight(res.rows[0].percent);
+    }
     const raw = (await db.redis.hget(K.workerWeights, workerId)) as
       | string
       | null;
@@ -206,7 +266,7 @@ export async function getWorkerWeight(
 
 /**
  * Set a node's load weight. Writing the default clears the override so the
- * hash only ever holds nodes the admin actually tuned.
+ * store only ever holds nodes the admin actually tuned.
  */
 export async function setWorkerWeight(
   db: RedisStore,
@@ -229,6 +289,27 @@ export async function setWorkerWeight(
     byUserId: opts?.byUserId ?? null,
     byUsername: opts?.byUsername ?? null,
   };
+  if ("pg" in db && db.pg) {
+    await db.ensureMigrated();
+    await db.pg.query(
+      `INSERT INTO worker_weights (worker_id, percent, updated_at, by_user_id, by_username, last_seen_at)
+       VALUES ($1, $2, $3, $4, $5, $3)
+       ON CONFLICT (worker_id) DO UPDATE
+         SET percent = EXCLUDED.percent,
+             updated_at = EXCLUDED.updated_at,
+             by_user_id = EXCLUDED.by_user_id,
+             by_username = EXCLUDED.by_username,
+             last_seen_at = EXCLUDED.last_seen_at`,
+      [id, value, now, record.byUserId, record.byUsername],
+    );
+    await db.redis
+      .pipeline()
+      .hset(K.workerWeights, id, JSON.stringify(record))
+      .hset(K.workerWeightsSeen, id, now)
+      .exec()
+      .catch(() => undefined);
+    return record;
+  }
   await db.redis
     .pipeline()
     .hset(K.workerWeights, id, JSON.stringify(record))
@@ -244,6 +325,20 @@ export async function clearWorkerWeight(
   db: RedisStore,
   workerId: string,
 ): Promise<boolean> {
+  if ("pg" in db && db.pg) {
+    await db.ensureMigrated();
+    const res = await db.pg.query(
+      "DELETE FROM worker_weights WHERE worker_id = $1",
+      [workerId],
+    );
+    await db.redis
+      .pipeline()
+      .hdel(K.workerWeights, workerId)
+      .hdel(K.workerWeightsSeen, workerId)
+      .exec()
+      .catch(() => undefined);
+    return res.rowCount > 0;
+  }
   const res = await db.redis
     .pipeline()
     .hdel(K.workerWeights, workerId)
@@ -324,16 +419,41 @@ export async function gcWorkerWeights(
 
   if (touched.length) {
     const stamp = new Date(now).toISOString();
-    const pipe = db.redis.pipeline();
-    for (const id of touched) pipe.hset(K.workerWeightsSeen, id, stamp);
-    await pipe.exec();
+    if ("pg" in db && db.pg) {
+      await db.ensureMigrated();
+      await db.pg.query(
+        "UPDATE worker_weights SET last_seen_at = $2 WHERE worker_id = ANY($1::text[])",
+        [touched, stamp],
+      );
+      const pipe = db.redis.pipeline();
+      for (const id of touched) pipe.hset(K.workerWeightsSeen, id, stamp);
+      await pipe.exec().catch(() => undefined);
+    } else {
+      const pipe = db.redis.pipeline();
+      for (const id of touched) pipe.hset(K.workerWeightsSeen, id, stamp);
+      await pipe.exec();
+    }
   }
   if (removed.length) {
-    await db.redis
-      .pipeline()
-      .hdel(K.workerWeights, ...removed)
-      .hdel(K.workerWeightsSeen, ...removed)
-      .exec();
+    if ("pg" in db && db.pg) {
+      await db.ensureMigrated();
+      await db.pg.query(
+        "DELETE FROM worker_weights WHERE worker_id = ANY($1::text[])",
+        [removed],
+      );
+      await db.redis
+        .pipeline()
+        .hdel(K.workerWeights, ...removed)
+        .hdel(K.workerWeightsSeen, ...removed)
+        .exec()
+        .catch(() => undefined);
+    } else {
+      await db.redis
+        .pipeline()
+        .hdel(K.workerWeights, ...removed)
+        .hdel(K.workerWeightsSeen, ...removed)
+        .exec();
+    }
   }
   // Orphaned timestamps for weights that were cleared elsewhere
   const stale = Object.keys(seenMap).filter((id) => !(id in weights));

@@ -1,6 +1,6 @@
 import type { RedisStore } from "./client.js";
 import { newId, nowIso } from "./client.js";
-import { K } from "./keys.js";
+import { toIso } from "./pg-client.js";
 import {
   decryptSecret,
   encryptSecret,
@@ -29,6 +29,23 @@ export interface UserLlmProviderPublic {
   apiKeyMasked: string;
   createdAt: string;
   updatedAt: string;
+}
+
+const CACHE_TTL_SEC = 300;
+const cacheKey = (id: string) => `llmp:${id}`;
+
+function mapRow(r: Record<string, unknown>): UserLlmProvider {
+  return {
+    id: String(r.id),
+    owner_user_id: String(r.owner_user_id),
+    name: String(r.name),
+    base_url: String(r.base_url),
+    api_key_enc: String(r.api_key_enc),
+    default_model: String(r.model),
+    enabled: r.enabled === true || r.enabled === 1 ? 1 : 0,
+    created_at: toIso(r.created_at),
+    updated_at: toIso(r.updated_at),
+  };
 }
 
 function normalizeBaseUrl(url: string): string {
@@ -126,21 +143,30 @@ export async function getLlmProvider(
   db: RedisStore,
   id: string,
 ): Promise<UserLlmProvider | null> {
-  return db.getJson<UserLlmProvider>(K.llmProvider(id));
+  await db.ensureMigrated();
+  return db.cache.getOrLoad<UserLlmProvider | null>(
+    cacheKey(id),
+    CACHE_TTL_SEC,
+    async () => {
+      const res = await db.pg.query(
+        "SELECT * FROM user_llm_providers WHERE id = $1",
+        [id],
+      );
+      return res.rows[0] ? mapRow(res.rows[0]) : null;
+    },
+  );
 }
 
 export async function listLlmProvidersByOwner(
   db: RedisStore,
   ownerUserId: string,
 ): Promise<UserLlmProvider[]> {
-  const ids = await db.redis.smembers(K.llmProvidersByOwner(ownerUserId));
-  if (!ids.length) return [];
-  const rows = await db.mgetJson<UserLlmProvider>(
-    ids.map((id) => K.llmProvider(id)),
+  await db.ensureMigrated();
+  const res = await db.pg.query(
+    "SELECT * FROM user_llm_providers WHERE owner_user_id = $1 ORDER BY created_at DESC",
+    [ownerUserId],
   );
-  return rows
-    .filter((r): r is UserLlmProvider => Boolean(r))
-    .sort((a, b) => (a.created_at < b.created_at ? 1 : -1));
+  return res.rows.map(mapRow);
 }
 
 export async function createLlmProvider(
@@ -154,6 +180,7 @@ export async function createLlmProvider(
     secret: string;
   },
 ): Promise<UserLlmProvider> {
+  await db.ensureMigrated();
   const name = input.name.trim().slice(0, 64);
   if (!name) throw new Error("name required");
   const baseUrl = assertSafeBaseUrl(input.baseUrl);
@@ -164,21 +191,27 @@ export async function createLlmProvider(
 
   const id = newId("llmp");
   const now = nowIso();
+  const apiKeyEnc = encryptSecret(apiKey, input.secret, {
+    aad: providerAad(input.ownerUserId, id),
+  });
+  await db.pg.query(
+    `INSERT INTO user_llm_providers
+       (id, owner_user_id, name, base_url, api_key_enc, model, enabled, created_at, updated_at)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+    [id, input.ownerUserId, name, baseUrl, apiKeyEnc, model, true, now, now],
+  );
   const row: UserLlmProvider = {
     id,
     owner_user_id: input.ownerUserId,
     name,
     base_url: baseUrl,
-    api_key_enc: encryptSecret(apiKey, input.secret, {
-      aad: providerAad(input.ownerUserId, id),
-    }),
+    api_key_enc: apiKeyEnc,
     default_model: model,
     enabled: 1,
     created_at: now,
     updated_at: now,
   };
-  await db.setJson(K.llmProvider(id), row);
-  await db.redis.sadd(K.llmProvidersByOwner(input.ownerUserId), id);
+  await db.cache.del(cacheKey(id));
   return row;
 }
 
@@ -195,10 +228,13 @@ export async function updateLlmProvider(
     secret: string;
   },
 ): Promise<UserLlmProvider> {
-  const row = await getLlmProvider(db, id);
-  if (!row || row.owner_user_id !== ownerUserId) {
-    throw new Error("not_found");
-  }
+  await db.ensureMigrated();
+  const res = await db.pg.query(
+    "SELECT * FROM user_llm_providers WHERE id = $1 AND owner_user_id = $2",
+    [id, ownerUserId],
+  );
+  if (!res.rows[0]) throw new Error("not_found");
+  const row = mapRow(res.rows[0]);
   if (patch.name !== undefined) {
     const name = patch.name.trim().slice(0, 64);
     if (!name) throw new Error("name required");
@@ -221,7 +257,22 @@ export async function updateLlmProvider(
     row.enabled = patch.enabled ? 1 : 0;
   }
   row.updated_at = nowIso();
-  await db.setJson(K.llmProvider(id), row);
+  await db.pg.query(
+    `UPDATE user_llm_providers
+        SET name = $1, base_url = $2, api_key_enc = $3, model = $4, enabled = $5, updated_at = $6
+      WHERE id = $7 AND owner_user_id = $8`,
+    [
+      row.name,
+      row.base_url,
+      row.api_key_enc,
+      row.default_model,
+      Boolean(row.enabled),
+      row.updated_at,
+      id,
+      ownerUserId,
+    ],
+  );
+  await db.cache.del(cacheKey(id));
   return row;
 }
 
@@ -230,11 +281,13 @@ export async function deleteLlmProvider(
   id: string,
   ownerUserId: string,
 ): Promise<boolean> {
-  const row = await getLlmProvider(db, id);
-  if (!row || row.owner_user_id !== ownerUserId) return false;
-  await db.redis.del(K.llmProvider(id));
-  await db.redis.srem(K.llmProvidersByOwner(ownerUserId), id);
-  return true;
+  await db.ensureMigrated();
+  const res = await db.pg.query(
+    "DELETE FROM user_llm_providers WHERE id = $1 AND owner_user_id = $2",
+    [id, ownerUserId],
+  );
+  await db.cache.del(cacheKey(id));
+  return res.rowCount > 0;
 }
 
 export interface ResolvedUpstream {

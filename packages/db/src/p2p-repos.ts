@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import type { RedisStore } from "./client.js";
 import { dayKey, newId, nowIso } from "./client.js";
-import { K } from "./keys.js";
+import { toIso, toNum, type SqlExecutor } from "./pg-client.js";
 import { getBotCredentials, getContextToken, getUser } from "./repos.js";
 
 // ── Types ──────────────────────────────────────────────
@@ -71,6 +71,74 @@ function sameEndpoint(a: PeerEndpoint, b: PeerEndpoint): boolean {
   return a.botId === b.botId && a.peerId === b.peerId;
 }
 
+function mapBindRow(r: Record<string, unknown>): UserWechatBind {
+  return {
+    userId: String(r.user_id),
+    username: String(r.username),
+    botId: String(r.bot_id),
+    peerId: String(r.peer_id),
+    boundAt: toIso(r.bound_at),
+  };
+}
+
+function mapConnectRequestRow(r: Record<string, unknown>): ConnectRequest {
+  return {
+    id: String(r.id),
+    from: {
+      botId: String(r.from_bot_id),
+      peerId: String(r.from_peer_id),
+      userId: String(r.from_user_id),
+      username: String(r.from_username),
+    },
+    to: {
+      botId: String(r.to_bot_id),
+      peerId: String(r.to_peer_id),
+      userId: String(r.to_user_id),
+      username: String(r.to_username),
+    },
+    createdAt: toIso(r.created_at),
+  };
+}
+
+function mapSessionRow(r: Record<string, unknown>): P2PSession {
+  return {
+    id: String(r.id),
+    a: {
+      botId: String(r.a_bot_id),
+      peerId: String(r.a_peer_id),
+      userId: String(r.a_user_id),
+      username: String(r.a_username),
+    },
+    b: {
+      botId: String(r.b_bot_id),
+      peerId: String(r.b_peer_id),
+      userId: String(r.b_user_id),
+      username: String(r.b_username),
+    },
+    createdAt: toIso(r.created_at),
+    lastActivityAt: toIso(r.last_activity_at),
+  };
+}
+
+async function endSessionsAndRequestsForPeerTx(
+  tx: SqlExecutor,
+  botId: string,
+  peerId: string,
+): Promise<void> {
+  await tx.query(
+    `DELETE FROM p2p_sessions
+      WHERE (a_bot_id = $1 AND a_peer_id = $2)
+         OR (b_bot_id = $1 AND b_peer_id = $2)`,
+    [botId, peerId],
+  );
+  await tx.query(
+    `DELETE FROM p2p_connect_requests
+      WHERE (from_bot_id = $1 AND from_peer_id = $2)
+         OR (to_bot_id = $1 AND to_peer_id = $2)`,
+    [botId, peerId],
+  );
+}
+
 // ── Bind codes ─────────────────────────────────────────
 
 export async function createBindCode(
@@ -79,44 +147,56 @@ export async function createBindCode(
   username: string,
   ttlSec: number,
 ): Promise<BindCodeRecord> {
-  // Best-effort: try a few times to avoid collision
+  await db.ensureMigrated();
+  const ttl = Math.max(30, ttlSec);
   for (let i = 0; i < 8; i++) {
     const code = generateBindCode(6);
-    const rec: BindCodeRecord = {
-      code,
-      userId,
-      username,
-      createdAt: nowIso(),
-    };
-    const ok = await db.redis.set(
-      K.bindCode(code),
-      JSON.stringify(rec),
-      "EX",
-      Math.max(30, ttlSec),
-      "NX",
+    const now = new Date();
+    const createdAt = now.toISOString();
+    const expiresAt = new Date(now.getTime() + ttl * 1000).toISOString();
+    const res = await db.pg.query(
+      `INSERT INTO wechat_bind_codes (code, user_id, username, created_at, expires_at)
+       VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT (code) DO UPDATE
+         SET user_id = EXCLUDED.user_id,
+             username = EXCLUDED.username,
+             created_at = EXCLUDED.created_at,
+             expires_at = EXCLUDED.expires_at
+         WHERE wechat_bind_codes.expires_at <= $4
+       RETURNING code`,
+      [code, userId, username, createdAt, expiresAt],
     );
-    if (ok === "OK") return rec;
+    if (res.rowCount > 0) {
+      return { code, userId, username, createdAt };
+    }
   }
   throw new Error("failed to allocate bind code");
 }
 
 /**
- * Atomically consume a bind code (GET + DEL). Returns null if missing/expired.
+ * Atomically consume a bind code (DELETE ... RETURNING). Returns null if missing/expired.
  */
 export async function consumeBindCode(
   db: RedisStore,
   code: string,
 ): Promise<BindCodeRecord | null> {
+  await db.ensureMigrated();
   const rawCode = code.trim().toUpperCase();
   if (!rawCode) return null;
-  const { atomicGetDel } = await import("./lua.js");
-  const raw = await atomicGetDel(db, K.bindCode(rawCode));
-  if (!raw) return null;
-  try {
-    return JSON.parse(raw) as BindCodeRecord;
-  } catch {
-    return null;
-  }
+  const res = await db.pg.query(
+    `DELETE FROM wechat_bind_codes
+      WHERE code = $1 AND expires_at > $2
+      RETURNING code, user_id, username, created_at`,
+    [rawCode, nowIso()],
+  );
+  const r = res.rows[0];
+  if (!r) return null;
+  return {
+    code: String(r.code),
+    userId: String(r.user_id),
+    username: String(r.username),
+    createdAt: toIso(r.created_at),
+  };
 }
 
 // ── Primary bind ───────────────────────────────────────
@@ -125,7 +205,12 @@ export async function getBindByUser(
   db: RedisStore,
   userId: string,
 ): Promise<UserWechatBind | null> {
-  return db.getJson<UserWechatBind>(K.bindUser(userId));
+  await db.ensureMigrated();
+  const res = await db.pg.query(
+    "SELECT user_id, username, bot_id, peer_id, bound_at FROM wechat_binds WHERE user_id = $1",
+    [userId],
+  );
+  return res.rows[0] ? mapBindRow(res.rows[0]) : null;
 }
 
 export async function getBindByPeer(
@@ -133,71 +218,75 @@ export async function getBindByPeer(
   botId: string,
   peerId: string,
 ): Promise<UserWechatBind | null> {
-  const userId = await db.redis.get(K.bindPeer(botId, peerId));
-  if (!userId) return null;
-  return getBindByUser(db, userId);
+  await db.ensureMigrated();
+  const res = await db.pg.query(
+    "SELECT user_id, username, bot_id, peer_id, bound_at FROM wechat_binds WHERE bot_id = $1 AND peer_id = $2",
+    [botId, peerId],
+  );
+  return res.rows[0] ? mapBindRow(res.rows[0]) : null;
 }
 
 /**
- * Set primary WeChat bind for a LINUX DO user.
- * Replaces previous bind for that user and clears reverse pointer of old peer.
+ * Set primary WeChat bind for a user atomically in a PostgreSQL transaction.
+ * Replaces previous bind for that user and any previous owner of the target peer.
  * Also ends any connect request / p2p session for both old and new endpoints.
  */
 export async function setPrimaryBind(
   db: RedisStore,
   bind: UserWechatBind,
 ): Promise<{ previous: UserWechatBind | null }> {
-  const previous = await getBindByUser(db, bind.userId);
+  await db.ensureMigrated();
+  return db.pg.withTransaction(async (tx) => {
+    const prevRes = await tx.query(
+      "SELECT user_id, username, bot_id, peer_id, bound_at FROM wechat_binds WHERE user_id = $1",
+      [bind.userId],
+    );
+    const previous = prevRes.rows[0] ? mapBindRow(prevRes.rows[0]) : null;
 
-  // If this peer was bound to someone else, clear that user's bind
-  const existingPeerOwner = await db.redis.get(
-    K.bindPeer(bind.botId, bind.peerId),
-  );
-  if (existingPeerOwner && existingPeerOwner !== bind.userId) {
-    const other = await getBindByUser(db, existingPeerOwner);
-    if (
-      other &&
-      other.botId === bind.botId &&
-      other.peerId === bind.peerId
-    ) {
-      await clearBindPointers(db, other);
-      await endSessionsAndRequestsForPeer(db, other.botId, other.peerId);
+    const peerRes = await tx.query(
+      "SELECT user_id, username, bot_id, peer_id, bound_at FROM wechat_binds WHERE bot_id = $1 AND peer_id = $2",
+      [bind.botId, bind.peerId],
+    );
+    const other = peerRes.rows[0] ? mapBindRow(peerRes.rows[0]) : null;
+
+    if (other && other.userId !== bind.userId) {
+      await tx.query("DELETE FROM wechat_binds WHERE user_id = $1", [other.userId]);
+      await endSessionsAndRequestsForPeerTx(tx, other.botId, other.peerId);
     }
-  }
 
-  if (previous) {
-    await clearBindPointers(db, previous);
-    await endSessionsAndRequestsForPeer(db, previous.botId, previous.peerId);
-  }
+    if (previous) {
+      await tx.query("DELETE FROM wechat_binds WHERE user_id = $1", [previous.userId]);
+      await endSessionsAndRequestsForPeerTx(tx, previous.botId, previous.peerId);
+    }
 
-  // End state on the new peer endpoint too
-  await endSessionsAndRequestsForPeer(db, bind.botId, bind.peerId);
+    await endSessionsAndRequestsForPeerTx(tx, bind.botId, bind.peerId);
 
-  await db.setJson(K.bindUser(bind.userId), bind);
-  await db.redis.set(K.bindPeer(bind.botId, bind.peerId), bind.userId);
-  return { previous };
+    await tx.query(
+      `INSERT INTO wechat_binds (user_id, username, bot_id, peer_id, bound_at)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [bind.userId, bind.username, bind.botId, bind.peerId, bind.boundAt || nowIso()],
+    );
+    return { previous };
+  });
 }
 
 export async function clearPrimaryBind(
   db: RedisStore,
   userId: string,
 ): Promise<UserWechatBind | null> {
-  const bind = await getBindByUser(db, userId);
-  if (!bind) return null;
-  await endSessionsAndRequestsForPeer(db, bind.botId, bind.peerId);
-  await clearBindPointers(db, bind);
-  return bind;
-}
-
-async function clearBindPointers(
-  db: RedisStore,
-  bind: UserWechatBind,
-): Promise<void> {
-  await db.del(K.bindUser(bind.userId));
-  const mapped = await db.redis.get(K.bindPeer(bind.botId, bind.peerId));
-  if (mapped === bind.userId) {
-    await db.del(K.bindPeer(bind.botId, bind.peerId));
-  }
+  await db.ensureMigrated();
+  return db.pg.withTransaction(async (tx) => {
+    const res = await tx.query(
+      `DELETE FROM wechat_binds
+        WHERE user_id = $1
+        RETURNING user_id, username, bot_id, peer_id, bound_at`,
+      [userId],
+    );
+    if (!res.rows[0]) return null;
+    const bind = mapBindRow(res.rows[0]);
+    await endSessionsAndRequestsForPeerTx(tx, bind.botId, bind.peerId);
+    return bind;
+  });
 }
 
 // ── Reachability ───────────────────────────────────────
@@ -221,7 +310,12 @@ export async function getConnectRequest(
   db: RedisStore,
   requestId: string,
 ): Promise<ConnectRequest | null> {
-  return db.getJson<ConnectRequest>(K.connectReq(requestId));
+  await db.ensureMigrated();
+  const res = await db.pg.query(
+    "SELECT * FROM p2p_connect_requests WHERE id = $1 AND expires_at > $2",
+    [requestId, nowIso()],
+  );
+  return res.rows[0] ? mapConnectRequestRow(res.rows[0]) : null;
 }
 
 export async function getOutboundRequestId(
@@ -229,7 +323,8 @@ export async function getOutboundRequestId(
   botId: string,
   peerId: string,
 ): Promise<string | null> {
-  return db.redis.get(K.connectFrom(botId, peerId));
+  const req = await getOutboundRequest(db, botId, peerId);
+  return req?.id ?? null;
 }
 
 export async function getInboundRequestId(
@@ -237,7 +332,8 @@ export async function getInboundRequestId(
   botId: string,
   peerId: string,
 ): Promise<string | null> {
-  return db.redis.get(K.connectTo(botId, peerId));
+  const req = await getInboundRequest(db, botId, peerId);
+  return req?.id ?? null;
 }
 
 export async function getOutboundRequest(
@@ -245,14 +341,15 @@ export async function getOutboundRequest(
   botId: string,
   peerId: string,
 ): Promise<ConnectRequest | null> {
-  const id = await getOutboundRequestId(db, botId, peerId);
-  if (!id) return null;
-  const req = await getConnectRequest(db, id);
-  if (!req) {
-    await db.del(K.connectFrom(botId, peerId));
-    return null;
-  }
-  return req;
+  await db.ensureMigrated();
+  const res = await db.pg.query(
+    `SELECT * FROM p2p_connect_requests
+      WHERE from_bot_id = $1 AND from_peer_id = $2 AND expires_at > $3
+      ORDER BY created_at DESC
+      LIMIT 1`,
+    [botId, peerId, nowIso()],
+  );
+  return res.rows[0] ? mapConnectRequestRow(res.rows[0]) : null;
 }
 
 export async function getInboundRequest(
@@ -260,19 +357,20 @@ export async function getInboundRequest(
   botId: string,
   peerId: string,
 ): Promise<ConnectRequest | null> {
-  const id = await getInboundRequestId(db, botId, peerId);
-  if (!id) return null;
-  const req = await getConnectRequest(db, id);
-  if (!req) {
-    await db.del(K.connectTo(botId, peerId));
-    return null;
-  }
-  return req;
+  await db.ensureMigrated();
+  const res = await db.pg.query(
+    `SELECT * FROM p2p_connect_requests
+      WHERE to_bot_id = $1 AND to_peer_id = $2 AND expires_at > $3
+      ORDER BY created_at DESC
+      LIMIT 1`,
+    [botId, peerId, nowIso()],
+  );
+  return res.rows[0] ? mapConnectRequestRow(res.rows[0]) : null;
 }
 
 /**
- * Create a connect request. Fails (returns null + reason) if either side busy
- * or keys cannot be claimed with NX.
+ * Create a connect request atomically inside a transaction.
+ * Fails if either side already has a pending request or active session.
  */
 export async function createConnectRequest(
   db: RedisStore,
@@ -283,64 +381,79 @@ export async function createConnectRequest(
   | { ok: true; request: ConnectRequest }
   | { ok: false; reason: "from_busy" | "to_busy" | "race" }
 > {
-  // Pre-check
-  const [fromOut, fromIn, toOut, toIn, fromSess, toSess] = await Promise.all([
-    getOutboundRequestId(db, from.botId, from.peerId),
-    getInboundRequestId(db, from.botId, from.peerId),
-    getOutboundRequestId(db, to.botId, to.peerId),
-    getInboundRequestId(db, to.botId, to.peerId),
-    getP2PSessionId(db, from.botId, from.peerId),
-    getP2PSessionId(db, to.botId, to.peerId),
-  ]);
-  if (fromOut || fromIn || fromSess) return { ok: false, reason: "from_busy" };
-  if (toOut || toIn || toSess) return { ok: false, reason: "to_busy" };
-
-  const request: ConnectRequest = {
-    id: newId("creq"),
-    from,
-    to,
-    createdAt: nowIso(),
-  };
+  await db.ensureMigrated();
   const ttl = Math.max(30, ttlSec);
-  // Write payload first so a concurrent reader never sees a dangling pointer and deletes it.
-  await db.setJson(K.connectReq(request.id), request, ttl);
+  const now = new Date();
+  const createdAt = now.toISOString();
+  const expiresAt = new Date(now.getTime() + ttl * 1000).toISOString();
 
-  const fromOk = await db.redis.set(
-    K.connectFrom(from.botId, from.peerId),
-    request.id,
-    "EX",
-    ttl,
-    "NX",
-  );
-  if (fromOk !== "OK") {
-    await db.del(K.connectReq(request.id));
-    return { ok: false, reason: "race" };
-  }
+  return db.pg.withTransaction(async (tx) => {
+    // Drop expired requests/sessions for either endpoint before checking busy state.
+    await tx.query("DELETE FROM p2p_connect_requests WHERE expires_at <= $1", [createdAt]);
+    await tx.query("DELETE FROM p2p_sessions WHERE expires_at <= $1", [createdAt]);
 
-  const toOk = await db.redis.set(
-    K.connectTo(to.botId, to.peerId),
-    request.id,
-    "EX",
-    ttl,
-    "NX",
-  );
-  if (toOk !== "OK") {
-    await db.del(K.connectReq(request.id), K.connectFrom(from.botId, from.peerId));
-    return { ok: false, reason: "race" };
-  }
+    const fromBusy = await tx.query(
+      `SELECT 1 FROM p2p_connect_requests
+        WHERE (from_bot_id = $1 AND from_peer_id = $2)
+           OR (to_bot_id = $1 AND to_peer_id = $2)
+       UNION ALL
+       SELECT 1 FROM p2p_sessions
+        WHERE (a_bot_id = $1 AND a_peer_id = $2)
+           OR (b_bot_id = $1 AND b_peer_id = $2)
+       LIMIT 1`,
+      [from.botId, from.peerId],
+    );
+    if (fromBusy.rows.length > 0) return { ok: false as const, reason: "from_busy" as const };
 
-  return { ok: true, request };
+    const toBusy = await tx.query(
+      `SELECT 1 FROM p2p_connect_requests
+        WHERE (from_bot_id = $1 AND from_peer_id = $2)
+           OR (to_bot_id = $1 AND to_peer_id = $2)
+       UNION ALL
+       SELECT 1 FROM p2p_sessions
+        WHERE (a_bot_id = $1 AND a_peer_id = $2)
+           OR (b_bot_id = $1 AND b_peer_id = $2)
+       LIMIT 1`,
+      [to.botId, to.peerId],
+    );
+    if (toBusy.rows.length > 0) return { ok: false as const, reason: "to_busy" as const };
+
+    const request: ConnectRequest = {
+      id: newId("creq"),
+      from,
+      to,
+      createdAt,
+    };
+    await tx.query(
+      `INSERT INTO p2p_connect_requests (
+         id, from_bot_id, from_peer_id, from_user_id, from_username,
+         to_bot_id, to_peer_id, to_user_id, to_username,
+         created_at, expires_at
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+      [
+        request.id,
+        from.botId,
+        from.peerId,
+        from.userId,
+        from.username,
+        to.botId,
+        to.peerId,
+        to.userId,
+        to.username,
+        createdAt,
+        expiresAt,
+      ],
+    );
+    return { ok: true as const, request };
+  });
 }
 
 export async function deleteConnectRequest(
   db: RedisStore,
   request: ConnectRequest,
 ): Promise<void> {
-  await db.del(
-    K.connectReq(request.id),
-    K.connectFrom(request.from.botId, request.from.peerId),
-    K.connectTo(request.to.botId, request.to.peerId),
-  );
+  await db.ensureMigrated();
+  await db.pg.query("DELETE FROM p2p_connect_requests WHERE id = $1", [request.id]);
 }
 
 // ── Sessions ───────────────────────────────────────────
@@ -350,14 +463,20 @@ export async function getP2PSessionId(
   botId: string,
   peerId: string,
 ): Promise<string | null> {
-  return db.redis.get(K.p2pPeer(botId, peerId));
+  const sess = await getP2PSessionForPeer(db, botId, peerId);
+  return sess?.id ?? null;
 }
 
 export async function getP2PSession(
   db: RedisStore,
   sessionId: string,
 ): Promise<P2PSession | null> {
-  return db.getJson<P2PSession>(K.p2pSession(sessionId));
+  await db.ensureMigrated();
+  const res = await db.pg.query(
+    "SELECT * FROM p2p_sessions WHERE id = $1 AND expires_at > $2",
+    [sessionId, nowIso()],
+  );
+  return res.rows[0] ? mapSessionRow(res.rows[0]) : null;
 }
 
 export async function getP2PSessionForPeer(
@@ -365,14 +484,17 @@ export async function getP2PSessionForPeer(
   botId: string,
   peerId: string,
 ): Promise<P2PSession | null> {
-  const id = await getP2PSessionId(db, botId, peerId);
-  if (!id) return null;
-  const sess = await getP2PSession(db, id);
-  if (!sess) {
-    await db.del(K.p2pPeer(botId, peerId));
-    return null;
-  }
-  return sess;
+  await db.ensureMigrated();
+  const res = await db.pg.query(
+    `SELECT * FROM p2p_sessions
+      WHERE ((a_bot_id = $1 AND a_peer_id = $2)
+          OR (b_bot_id = $1 AND b_peer_id = $2))
+        AND expires_at > $3
+      ORDER BY last_activity_at DESC
+      LIMIT 1`,
+    [botId, peerId, nowIso()],
+  );
+  return res.rows[0] ? mapSessionRow(res.rows[0]) : null;
 }
 
 export async function createP2PSession(
@@ -381,18 +503,38 @@ export async function createP2PSession(
   b: PeerIdentity,
   idleTtlSec: number,
 ): Promise<P2PSession> {
-  const now = nowIso();
+  await db.ensureMigrated();
+  const now = new Date();
+  const nowStr = now.toISOString();
+  const ttl = Math.max(60, idleTtlSec);
+  const expiresAt = new Date(now.getTime() + ttl * 1000).toISOString();
   const session: P2PSession = {
     id: newId("p2p"),
     a,
     b,
-    createdAt: now,
-    lastActivityAt: now,
+    createdAt: nowStr,
+    lastActivityAt: nowStr,
   };
-  const ttl = Math.max(60, idleTtlSec);
-  await db.setJson(K.p2pSession(session.id), session, ttl);
-  await db.redis.set(K.p2pPeer(a.botId, a.peerId), session.id, "EX", ttl);
-  await db.redis.set(K.p2pPeer(b.botId, b.peerId), session.id, "EX", ttl);
+  await db.pg.query(
+    `INSERT INTO p2p_sessions (
+       id, a_bot_id, a_peer_id, a_user_id, a_username,
+       b_bot_id, b_peer_id, b_user_id, b_username,
+       created_at, last_activity_at, expires_at
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$10,$11)`,
+    [
+      session.id,
+      a.botId,
+      a.peerId,
+      a.userId,
+      a.username,
+      b.botId,
+      b.peerId,
+      b.userId,
+      b.username,
+      nowStr,
+      expiresAt,
+    ],
+  );
   return session;
 }
 
@@ -401,30 +543,30 @@ export async function touchP2PSession(
   session: P2PSession,
   idleTtlSec: number,
 ): Promise<P2PSession> {
+  await db.ensureMigrated();
   const ttl = Math.max(60, idleTtlSec);
-  const next: P2PSession = {
+  const now = new Date();
+  const lastActivityAt = now.toISOString();
+  const expiresAt = new Date(now.getTime() + ttl * 1000).toISOString();
+  await db.pg.query(
+    `UPDATE p2p_sessions
+        SET last_activity_at = $2,
+            expires_at = $3
+      WHERE id = $1`,
+    [session.id, lastActivityAt, expiresAt],
+  );
+  return {
     ...session,
-    lastActivityAt: nowIso(),
+    lastActivityAt,
   };
-  // Runs on every relayed message — one round trip, not three
-  await db.redis
-    .pipeline()
-    .set(K.p2pSession(session.id), JSON.stringify(next), "EX", ttl)
-    .set(K.p2pPeer(session.a.botId, session.a.peerId), session.id, "EX", ttl)
-    .set(K.p2pPeer(session.b.botId, session.b.peerId), session.id, "EX", ttl)
-    .exec();
-  return next;
 }
 
 export async function deleteP2PSession(
   db: RedisStore,
   session: P2PSession,
 ): Promise<void> {
-  await db.del(
-    K.p2pSession(session.id),
-    K.p2pPeer(session.a.botId, session.a.peerId),
-    K.p2pPeer(session.b.botId, session.b.peerId),
-  );
+  await db.ensureMigrated();
+  await db.pg.query("DELETE FROM p2p_sessions WHERE id = $1", [session.id]);
 }
 
 export function otherParty(
@@ -447,32 +589,32 @@ export function selfParty(
   return null;
 }
 
-// ── Cleanup helpers ────────────────────────────────────
-
-async function endSessionsAndRequestsForPeer(
-  db: RedisStore,
-  botId: string,
-  peerId: string,
-): Promise<void> {
-  const sess = await getP2PSessionForPeer(db, botId, peerId);
-  if (sess) await deleteP2PSession(db, sess);
-
-  const out = await getOutboundRequest(db, botId, peerId);
-  if (out) await deleteConnectRequest(db, out);
-
-  const inn = await getInboundRequest(db, botId, peerId);
-  if (inn) await deleteConnectRequest(db, inn);
-}
-
 // ── Daily request rate ─────────────────────────────────
+
+function p2pRequestDayKey(botId: string, peerId: string, day: string): string {
+  return `p2p:reqday:${botId}|${peerId}|${day}`;
+}
 
 export async function incrP2PRequestDay(
   db: RedisStore,
   botId: string,
   peerId: string,
 ): Promise<number> {
-  const { atomicIncrWithTtl } = await import("./lua.js");
-  return atomicIncrWithTtl(db, K.p2pRequestDay(botId, peerId, dayKey()), 48 * 3600);
+  await db.ensureMigrated();
+  const now = new Date();
+  const nowStr = now.toISOString();
+  const expiresAt = new Date(now.getTime() + 48 * 3600 * 1000).toISOString();
+  const key = p2pRequestDayKey(botId, peerId, dayKey(now));
+  const res = await db.pg.query<{ val: string | number | bigint }>(
+    `INSERT INTO ephemeral_counters (key, val, expires_at)
+     VALUES ($1, 1, $2)
+     ON CONFLICT (key) DO UPDATE
+       SET val = CASE WHEN ephemeral_counters.expires_at <= $3 THEN 1 ELSE ephemeral_counters.val + 1 END,
+           expires_at = CASE WHEN ephemeral_counters.expires_at <= $3 THEN EXCLUDED.expires_at ELSE ephemeral_counters.expires_at END
+     RETURNING val`,
+    [key, expiresAt, nowStr],
+  );
+  return toNum(res.rows[0]?.val);
 }
 
 export async function getP2PRequestDayCount(
@@ -480,12 +622,16 @@ export async function getP2PRequestDayCount(
   botId: string,
   peerId: string,
 ): Promise<number> {
-  const day = dayKey();
-  const raw = await db.redis.get(K.p2pRequestDay(botId, peerId, day));
-  return Number(raw || 0);
+  await db.ensureMigrated();
+  const now = new Date();
+  const res = await db.pg.query<{ val: string | number | bigint }>(
+    "SELECT val FROM ephemeral_counters WHERE key = $1 AND expires_at > $2",
+    [p2pRequestDayKey(botId, peerId, dayKey(now)), now.toISOString()],
+  );
+  return toNum(res.rows[0]?.val);
 }
 
-// ── Block list (LINUX DO userId → SET of blocked userIds) ─
+// ── Block list (userId → blocked userIds) ──────────────
 
 /** True if either side has blocked the other. */
 export async function isBlockedEitherWay(
@@ -494,11 +640,15 @@ export async function isBlockedEitherWay(
   userIdB: string,
 ): Promise<boolean> {
   if (!userIdA || !userIdB || userIdA === userIdB) return false;
-  const [ab, ba] = await Promise.all([
-    db.redis.sismember(K.blockSet(userIdA), userIdB),
-    db.redis.sismember(K.blockSet(userIdB), userIdA),
-  ]);
-  return ab === 1 || ba === 1;
+  await db.ensureMigrated();
+  const res = await db.pg.query(
+    `SELECT 1 FROM user_blocks
+      WHERE (blocker_user_id = $1 AND blocked_user_id = $2)
+         OR (blocker_user_id = $2 AND blocked_user_id = $1)
+      LIMIT 1`,
+    [userIdA, userIdB],
+  );
+  return res.rows.length > 0;
 }
 
 export async function blockUser(
@@ -506,17 +656,21 @@ export async function blockUser(
   blockerUserId: string,
   blockedUserId: string,
 ): Promise<{ ok: true } | { ok: false; reason: "self" | "already" }> {
-  if (!blockerUserId || !blockedUserId) {
+  if (!blockerUserId || !blockedUserId || blockerUserId === blockedUserId) {
     return { ok: false, reason: "self" };
   }
-  if (blockerUserId === blockedUserId) {
-    return { ok: false, reason: "self" };
-  }
-  const added = await db.redis.sadd(K.blockSet(blockerUserId), blockedUserId);
-  // End any in-flight connect / session between their WeChat endpoints
-  await endRelationsBetweenUsers(db, blockerUserId, blockedUserId);
-  if (added === 0) return { ok: false, reason: "already" };
-  return { ok: true };
+  await db.ensureMigrated();
+  return db.pg.withTransaction(async (tx) => {
+    const ins = await tx.query(
+      `INSERT INTO user_blocks (blocker_user_id, blocked_user_id, created_at)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (blocker_user_id, blocked_user_id) DO NOTHING`,
+      [blockerUserId, blockedUserId, nowIso()],
+    );
+    await endRelationsBetweenUsersTx(tx, blockerUserId, blockedUserId);
+    if (ins.rowCount === 0) return { ok: false as const, reason: "already" as const };
+    return { ok: true as const };
+  });
 }
 
 export async function unblockUser(
@@ -524,63 +678,67 @@ export async function unblockUser(
   blockerUserId: string,
   blockedUserId: string,
 ): Promise<boolean> {
-  const n = await db.redis.srem(K.blockSet(blockerUserId), blockedUserId);
-  return n > 0;
+  await db.ensureMigrated();
+  const res = await db.pg.query(
+    "DELETE FROM user_blocks WHERE blocker_user_id = $1 AND blocked_user_id = $2",
+    [blockerUserId, blockedUserId],
+  );
+  return res.rowCount > 0;
 }
 
 export async function listBlockedUserIds(
   db: RedisStore,
   userId: string,
 ): Promise<string[]> {
-  return (await db.redis.smembers(K.blockSet(userId))) as string[];
+  await db.ensureMigrated();
+  const res = await db.pg.query<{ blocked_user_id: string }>(
+    "SELECT blocked_user_id FROM user_blocks WHERE blocker_user_id = $1 ORDER BY created_at ASC",
+    [userId],
+  );
+  return res.rows.map((r) => String(r.blocked_user_id));
 }
 
 /**
  * End P2P sessions / requests ONLY between userIdA and userIdB — never touch
  * either user's active chats or requests with unrelated third parties.
  */
-async function endRelationsBetweenUsers(
-  db: RedisStore,
+async function endRelationsBetweenUsersTx(
+  tx: SqlExecutor,
   userIdA: string,
   userIdB: string,
 ): Promise<void> {
-  const [bindA, bindB] = await Promise.all([
-    getBindByUser(db, userIdA),
-    getBindByUser(db, userIdB),
-  ]);
-  if (!bindA && !bindB) return;
-  const isPair = (x: PeerIdentity, y: PeerIdentity) => {
-    const match = (p: PeerIdentity, q: PeerIdentity) =>
-      (p.userId === userIdA && q.userId === userIdB) ||
-      (p.userId === userIdB && q.userId === userIdA);
-    if (match(x, y)) return true;
-    if (!bindA || !bindB) return false;
-    const isA = (p: PeerIdentity) => p.botId === bindA.botId && p.peerId === bindA.peerId;
-    const isB = (p: PeerIdentity) => p.botId === bindB.botId && p.peerId === bindB.peerId;
-    return (isA(x) && isB(y)) || (isB(x) && isA(y));
-  };
+  const bindsRes = await tx.query(
+    "SELECT user_id, username, bot_id, peer_id, bound_at FROM wechat_binds WHERE user_id = $1 OR user_id = $2",
+    [userIdA, userIdB],
+  );
+  const bindA = bindsRes.rows.find((r) => r.user_id === userIdA);
+  const bindB = bindsRes.rows.find((r) => r.user_id === userIdB);
 
-  const candidates = [bindA, bindB].filter((b): b is UserWechatBind => Boolean(b));
-  const seenSess = new Set<string>();
-  const seenReq = new Set<string>();
-  for (const b of candidates) {
-    const [sess, outReq, inReq] = await Promise.all([
-      getP2PSessionForPeer(db, b.botId, b.peerId),
-      getOutboundRequest(db, b.botId, b.peerId),
-      getInboundRequest(db, b.botId, b.peerId),
-    ]);
-    if (sess && !seenSess.has(sess.id) && isPair(sess.a, sess.b)) {
-      seenSess.add(sess.id);
-      await deleteP2PSession(db, sess);
-    }
-    if (outReq && !seenReq.has(outReq.id) && isPair(outReq.from, outReq.to)) {
-      seenReq.add(outReq.id);
-      await deleteConnectRequest(db, outReq);
-    }
-    if (inReq && !seenReq.has(inReq.id) && isPair(inReq.from, inReq.to)) {
-      seenReq.add(inReq.id);
-      await deleteConnectRequest(db, inReq);
-    }
+  await tx.query(
+    `DELETE FROM p2p_sessions
+      WHERE (a_user_id = $1 AND b_user_id = $2)
+         OR (a_user_id = $2 AND b_user_id = $1)`,
+    [userIdA, userIdB],
+  );
+  await tx.query(
+    `DELETE FROM p2p_connect_requests
+      WHERE (from_user_id = $1 AND to_user_id = $2)
+         OR (from_user_id = $2 AND to_user_id = $1)`,
+    [userIdA, userIdB],
+  );
+  if (bindA && bindB) {
+    await tx.query(
+      `DELETE FROM p2p_sessions
+        WHERE (a_bot_id = $1 AND a_peer_id = $2 AND b_bot_id = $3 AND b_peer_id = $4)
+           OR (a_bot_id = $3 AND a_peer_id = $4 AND b_bot_id = $1 AND b_peer_id = $2)`,
+      [String(bindA.bot_id), String(bindA.peer_id), String(bindB.bot_id), String(bindB.peer_id)],
+    );
+    await tx.query(
+      `DELETE FROM p2p_connect_requests
+        WHERE (from_bot_id = $1 AND from_peer_id = $2 AND to_bot_id = $3 AND to_peer_id = $4)
+           OR (from_bot_id = $3 AND from_peer_id = $4 AND to_bot_id = $1 AND to_peer_id = $2)`,
+      [String(bindA.bot_id), String(bindA.peer_id), String(bindB.bot_id), String(bindB.peer_id)],
+    );
   }
 }
 
@@ -598,36 +756,62 @@ export async function acceptConnectRequest(
   | { ok: true; session: P2PSession; request: ConnectRequest }
   | { ok: false; reason: "no_request" | "not_target" }
 > {
-  const { atomicGetDel } = await import("./lua.js");
-  const reqId = await atomicGetDel(db, K.connectTo(botId, peerId));
-  if (!reqId) return { ok: false, reason: "no_request" };
-  const rawReq = await atomicGetDel(db, K.connectReq(reqId));
-  if (!rawReq) return { ok: false, reason: "no_request" };
-  let request: ConnectRequest;
-  try {
-    request = JSON.parse(rawReq) as ConnectRequest;
-  } catch {
-    return { ok: false, reason: "no_request" };
-  }
-  await db.del(K.connectFrom(request.from.botId, request.from.peerId));
-  if (request.to.botId !== botId || request.to.peerId !== peerId) {
-    return { ok: false, reason: "not_target" };
-  }
+  await db.ensureMigrated();
+  const now = new Date();
+  const nowStr = now.toISOString();
+  const ttl = Math.max(60, idleTtlSec);
+  const expiresAt = new Date(now.getTime() + ttl * 1000).toISOString();
 
-  const [sa, sb] = await Promise.all([
-    getP2PSessionForPeer(db, request.from.botId, request.from.peerId),
-    getP2PSessionForPeer(db, request.to.botId, request.to.peerId),
-  ]);
-  if (sa) await deleteP2PSession(db, sa);
-  if (sb && sb.id !== sa?.id) await deleteP2PSession(db, sb);
+  return db.pg.withTransaction(async (tx) => {
+    const reqRes = await tx.query(
+      `DELETE FROM p2p_connect_requests
+        WHERE id IN (
+          SELECT id FROM p2p_connect_requests
+           WHERE to_bot_id = $1 AND to_peer_id = $2 AND expires_at > $3
+           ORDER BY created_at DESC
+           LIMIT 1
+        )
+        RETURNING *`,
+      [botId, peerId, nowStr],
+    );
+    if (!reqRes.rows[0]) return { ok: false as const, reason: "no_request" as const };
+    const request = mapConnectRequestRow(reqRes.rows[0]);
+    if (request.to.botId !== botId || request.to.peerId !== peerId) {
+      return { ok: false as const, reason: "not_target" as const };
+    }
 
-  const session = await createP2PSession(
-    db,
-    request.from,
-    request.to,
-    idleTtlSec,
-  );
-  return { ok: true, session, request };
+    await endSessionsAndRequestsForPeerTx(tx, request.from.botId, request.from.peerId);
+    await endSessionsAndRequestsForPeerTx(tx, request.to.botId, request.to.peerId);
+
+    const session: P2PSession = {
+      id: newId("p2p"),
+      a: request.from,
+      b: request.to,
+      createdAt: nowStr,
+      lastActivityAt: nowStr,
+    };
+    await tx.query(
+      `INSERT INTO p2p_sessions (
+         id, a_bot_id, a_peer_id, a_user_id, a_username,
+         b_bot_id, b_peer_id, b_user_id, b_username,
+         created_at, last_activity_at, expires_at
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$10,$11)`,
+      [
+        session.id,
+        session.a.botId,
+        session.a.peerId,
+        session.a.userId,
+        session.a.username,
+        session.b.botId,
+        session.b.peerId,
+        session.b.userId,
+        session.b.username,
+        nowStr,
+        expiresAt,
+      ],
+    );
+    return { ok: true as const, session, request };
+  });
 }
 
 /** Resolve bind + username for display if user still exists. */

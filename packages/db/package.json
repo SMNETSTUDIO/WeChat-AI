@@ -16,13 +16,18 @@
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "seed": "tsx src/cli-seed.ts",
+    "migrate": "tsx src/cli-migrate.ts",
+    "from-redis": "tsx src/cli-redis-to-pg.ts",
     "test": "node --import tsx --test src/**/*.test.ts"
   },
   "dependencies": {
-    "ioredis": "^5.6.0"
+    "ioredis": "^5.6.0",
+    "pg": "^8.16.0"
   },
   "devDependencies": {
+    "@electric-sql/pglite": "^0.6.4",
     "@types/node": "^22.13.10",
+    "@types/pg": "^8.15.0",
     "tsx": "^4.19.3",
     "typescript": "^5.8.2"
   }
