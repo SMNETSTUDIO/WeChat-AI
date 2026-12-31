@@ -15,23 +15,15 @@
     type="image/svg+xml"
     href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%235e5ce6'/%3E%3Cstop offset='100%25' stop-color='%23bf5af2'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='14' fill='url(%23g)'/%3E%3Cg fill='none' stroke='%23fff' stroke-width='3.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='14' y='22' width='36' height='28' rx='8'/%3E%3Ccircle cx='26' cy='36' r='2.4' fill='%23fff' stroke='none'/%3E%3Ccircle cx='38' cy='36' r='2.4' fill='%23fff' stroke='none'/%3E%3Cpath d='M32 14v8M24 50v4M40 50v4M14 34h-4M54 34h-4'/%3E%3C/g%3E%3C/svg%3E"
   />
-  <!-- Icon font: render-blocking cross-origin CSS that then chain-loads a woff2.
-       preconnect collapses the DNS+TLS round trips; media=print + onload takes it
-       off the critical path so first paint never waits on jsdelivr. -->
-  <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin />
-  <link rel="dns-prefetch" href="https://cdn.jsdelivr.net" />
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css"
-        media="print" onload="this.media='all';this.onload=null" />
-  <noscript><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css" /></noscript>
+  <link rel="stylesheet" href="/assets/wa-icons.css" />
+  <link rel="stylesheet" href="/assets/wa-shared.css" />
   <script>
     (function () {
       try {
         var k = "wa_theme";
         var t = localStorage.getItem(k);
         if (t === "system" || (t !== "light" && t !== "dark")) {
-          if (localStorage.getItem(k) === "system") {
-            document.documentElement.setAttribute("data-theme-pref", "system");
-          }
+          document.documentElement.setAttribute("data-theme-pref", "system");
           t = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
         }
         document.documentElement.setAttribute("data-theme", t);
@@ -40,6 +32,7 @@
       }
     })();
   </script>
+  <script src="/assets/wa-shared.js"></script>
   <style>
     :root {
       --bg: #f5f5f7;
@@ -48,7 +41,7 @@
       --surface-2: #f5f5f7;
       --text: #1d1d1f;
       --text-secondary: #6e6e73;
-      --text-tertiary: #86868b;
+      --text-tertiary: #636369;
       --separator: rgba(0, 0, 0, 0.08);
       --blue: #0071e3;
       --blue-hover: #0077ed;
@@ -132,7 +125,7 @@
       --surface-2: #2c2c2e;
       --text: #f5f5f7;
       --text-secondary: #a1a1a6;
-      --text-tertiary: #6e6e73;
+      --text-tertiary: #98989f;
       --separator: rgba(255, 255, 255, 0.1);
       --blue: #0a84ff;
       --blue-hover: #409cff;
@@ -1241,8 +1234,14 @@
       </select>
       <span class="state-pill" id="statePill" hidden></span>
       <span class="spacer"></span>
+      <button type="button" class="btn btn-secondary" id="btnUndo" disabled title="撤销 (Ctrl/Cmd+Z)" aria-label="撤销">
+        <i class="bi bi-arrow-counterclockwise" aria-hidden="true"></i>
+      </button>
+      <button type="button" class="btn btn-secondary" id="btnRedo" disabled title="重做 (Ctrl/Cmd+Shift+Z)" aria-label="重做">
+        <i class="bi bi-arrow-clockwise" aria-hidden="true"></i>
+      </button>
       <button type="button" class="btn btn-secondary" id="btnReload" title="重载">
-        <i class="bi bi-arrow-clockwise"></i><span class="btn-label">重载</span>
+        <i class="bi bi-arrow-repeat"></i><span class="btn-label">重载</span>
       </button>
       <button type="button" class="btn btn-secondary" id="btnDefault" title="重置为默认图">
         <i class="bi bi-magic"></i><span class="btn-label">默认图</span>
@@ -1391,39 +1390,94 @@
       try { localStorage.setItem(THEME_KEY, pref); } catch (_) {}
       const meta = $("themeColor");
       if (meta) meta.setAttribute("content", t === "dark" ? "#000000" : "#f5f5f7");
-      syncThemeTitle(pref);
       if (graph) drawEdges();
     }
-    function syncThemeTitle(pref) {
-      const btn = $("themeToggle");
-      if (!btn) return;
-      btn.title =
-        pref === "system"
-          ? "主题：跟随系统（点击切换）"
-          : pref === "dark"
-            ? "主题：深色（点击切换）"
-            : "主题：浅色（点击切换）";
+    if (window.WA) {
+      WA.initThemeToggle("#themeToggle");
     }
-    $("themeToggle").onclick = () => {
-      const p = themePref();
-      if (p === "light") applyTheme("dark");
-      else if (p === "dark") applyTheme("system");
-      else applyTheme("light");
-      const labels = { light: "浅色", dark: "深色", system: "跟随系统" };
-      toast("主题：" + (labels[themePref()] || themePref()));
-    };
     try {
-      matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
-        let stored = null;
-        try { stored = localStorage.getItem(THEME_KEY); } catch (_) {}
-        if (stored === "system" || !stored) applyTheme(stored || "system");
+      const meta = $("themeColor");
+      const syncMeta = () => {
+        if (meta) meta.setAttribute("content", currentTheme() === "dark" ? "#000000" : "#f5f5f7");
+        if (graph) drawEdges();
+      };
+      syncMeta();
+      new MutationObserver(syncMeta).observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ["data-theme"],
       });
     } catch (_) {}
-    (function () {
-      const meta = $("themeColor");
-      if (meta) meta.setAttribute("content", currentTheme() === "dark" ? "#000000" : "#f5f5f7");
-      syncThemeTitle(themePref());
-    })();
+
+    /* ---------- undo / redo / dirty ---------- */
+    const HISTORY_LIMIT = 50;
+    let historyStack = [];
+    let redoStack = [];
+    let isDirty = false;
+    function snapshotGraph() {
+      return graph ? JSON.stringify(graph) : "";
+    }
+    function syncHistoryButtons() {
+      const u = $("btnUndo");
+      const r = $("btnRedo");
+      if (u) u.disabled = !editable || historyStack.length === 0;
+      if (r) r.disabled = !editable || redoStack.length === 0;
+    }
+    function setDirty(flag) {
+      isDirty = Boolean(flag);
+      const pill = $("statePill");
+      if (pill && editable) {
+        pill.hidden = false;
+        pill.className = "state-pill ok";
+        pill.innerHTML = isDirty
+          ? `<i class="bi bi-pencil-square"></i>未保存`
+          : `<i class="bi bi-pencil-square"></i>可编辑`;
+      }
+    }
+    function resetHistory() {
+      historyStack = [];
+      redoStack = [];
+      setDirty(false);
+      syncHistoryButtons();
+    }
+    function pushHistory(snap) {
+      if (!graph || !editable) return;
+      const s = snap !== undefined ? snap : snapshotGraph();
+      if (!s) return;
+      if (historyStack[historyStack.length - 1] !== s) {
+        historyStack.push(s);
+        if (historyStack.length > HISTORY_LIMIT) historyStack.shift();
+      }
+      redoStack = [];
+      setDirty(true);
+      syncHistoryButtons();
+    }
+    function undoGraph() {
+      if (!editable || !historyStack.length) return;
+      const cur = snapshotGraph();
+      const prev = historyStack.pop();
+      if (cur) redoStack.push(cur);
+      graph = ensurePositions(JSON.parse(prev));
+      setDirty(true);
+      render();
+      syncHistoryButtons();
+      toast("已撤销");
+    }
+    function redoGraph() {
+      if (!editable || !redoStack.length) return;
+      const cur = snapshotGraph();
+      const next = redoStack.pop();
+      if (cur) historyStack.push(cur);
+      graph = ensurePositions(JSON.parse(next));
+      setDirty(true);
+      render();
+      syncHistoryButtons();
+      toast("已重做");
+    }
+    window.addEventListener("beforeunload", (ev) => {
+      if (!isDirty) return;
+      ev.preventDefault();
+      ev.returnValue = "";
+    });
 
     const TYPE_META = {
       start: { label: "开始", icon: "bi-play-circle" },
@@ -1495,7 +1549,7 @@
             id: "answer",
             type: "answer",
             label: "回复",
-            data: { answer: "{{llm.text}}" },
+            data: { answer: "{{llm_text}}" },
             position: { x: 560, y: 200 },
           },
         ],
@@ -1766,7 +1820,7 @@
         );
         if (label) {
           parts.push(
-            `<text class="edge-label" x="${mx}" y="${(a.y + b.y) / 2 - 6}" text-anchor="middle">${esc(label)}</text>`,
+            `<text class="edge-label" data-edge-label="${esc(e.id)}" x="${mx}" y="${(a.y + b.y) / 2 - 6}" text-anchor="middle">${esc(label)}</text>`,
           );
         }
       }
@@ -1774,6 +1828,7 @@
       svg.querySelectorAll("path[data-edge]").forEach((p) => {
         p.addEventListener("dblclick", () => {
           if (!editable) return;
+          pushHistory();
           const id = p.getAttribute("data-edge");
           graph.edges = graph.edges.filter((e) => e.id !== id);
           render();
@@ -1781,6 +1836,31 @@
         });
       });
     }
+
+    function updateEdgesForNode(nodeId) {
+      if (!graph) return;
+      const svg = $("edgeLayer");
+      for (const e of graph.edges) {
+        if (e.source !== nodeId && e.target !== nodeId) continue;
+        const a = anchor(e.source, "out", e.sourceHandle);
+        const b = anchor(e.target, "in");
+        const mx = (a.x + b.x) / 2;
+        const pathEl = svg.querySelector(`path[data-edge="${CSS.escape(String(e.id))}"]`);
+        if (pathEl) {
+          pathEl.setAttribute("d", `M ${a.x} ${a.y} C ${mx} ${a.y}, ${mx} ${b.y}, ${b.x} ${b.y}`);
+        }
+        const lblEl = svg.querySelector(`text[data-edge-label="${CSS.escape(String(e.id))}"]`);
+        if (lblEl) {
+          lblEl.setAttribute("x", String(mx));
+          lblEl.setAttribute("y", String((a.y + b.y) / 2 - 6));
+        }
+      }
+    }
+
+    let dragRaf = 0;
+    let dragPendingEv = null;
+    let linkRaf = 0;
+    let linkPendingEv = null;
 
     function onNodePointerDown(ev) {
       const el = ev.currentTarget;
@@ -1800,7 +1880,15 @@
       }
       ev.stopPropagation();
       const n = graph.nodes.find((x) => x.id === id);
-      drag = { id, ox: ev.clientX, oy: ev.clientY, sx: n.position.x, sy: n.position.y };
+      drag = {
+        id,
+        ox: ev.clientX,
+        oy: ev.clientY,
+        sx: n.position.x,
+        sy: n.position.y,
+        moved: false,
+        snap: snapshotGraph(),
+      };
       el.setPointerCapture?.(ev.pointerId);
       applySelection();
     }
@@ -1828,27 +1916,52 @@
       $("canvasWrap").classList.remove("linking");
     }
 
+    function flushDragMove() {
+      dragRaf = 0;
+      const ev = dragPendingEv;
+      dragPendingEv = null;
+      if (!ev || !drag || !graph) return;
+      const n = graph.nodes.find((x) => x.id === drag.id);
+      if (!n) return;
+      const dx = (ev.clientX - drag.ox) / view.scale;
+      const dy = (ev.clientY - drag.oy) / view.scale;
+      const nx = Math.max(0, drag.sx + dx);
+      const ny = Math.max(0, drag.sy + dy);
+      if (Math.abs(nx - n.position.x) > 0.25 || Math.abs(ny - n.position.y) > 0.25) {
+        drag.moved = true;
+      }
+      n.position.x = nx;
+      n.position.y = ny;
+      const el = nodeEl(drag.id);
+      if (el) {
+        el.style.left = nx + "px";
+        el.style.top = ny + "px";
+      }
+      updateEdgesForNode(drag.id);
+    }
+
     window.addEventListener("pointermove", (ev) => {
       if (linkFrom) {
-        drawLinkPreview(ev.clientX, ev.clientY);
+        linkPendingEv = { clientX: ev.clientX, clientY: ev.clientY };
+        if (!linkRaf) {
+          linkRaf = requestAnimationFrame(() => {
+            linkRaf = 0;
+            if (linkPendingEv && linkFrom) {
+              drawLinkPreview(linkPendingEv.clientX, linkPendingEv.clientY);
+            }
+          });
+        }
         return;
       }
       if (!drag || !graph) return;
-      const n = graph.nodes.find((x) => x.id === drag.id);
-      if (!n) return;
-      // client-space delta -> canvas space (undo the viewport scale)
-      n.position.x = Math.max(0, drag.sx + (ev.clientX - drag.ox) / view.scale);
-      n.position.y = Math.max(0, drag.sy + (ev.clientY - drag.oy) / view.scale);
-      const el = nodeEl(drag.id);
-      if (el) {
-        el.style.left = n.position.x + "px";
-        el.style.top = n.position.y + "px";
-      }
-      drawEdges();
+      dragPendingEv = { clientX: ev.clientX, clientY: ev.clientY };
+      if (!dragRaf) dragRaf = requestAnimationFrame(flushDragMove);
     });
 
     window.addEventListener("pointerup", (ev) => {
       if (linkFrom) {
+        if (linkRaf) { cancelAnimationFrame(linkRaf); linkRaf = 0; }
+        linkPendingEv = null;
         clearLinkPreview();
         const t = document.elementFromPoint(ev.clientX, ev.clientY);
         const el = t?.closest?.(".node");
@@ -1857,6 +1970,7 @@
           if (graph.nodes.find((n) => n.id === target)?.type === "start") {
             toast("不能连到 start", true);
           } else {
+            pushHistory();
             graph.edges.push({
               id: uid("e"),
               source: linkFrom.id,
@@ -1869,10 +1983,18 @@
         linkFrom = null;
         render();
       }
-      drag = null;
+      if (drag) {
+        if (dragRaf) { cancelAnimationFrame(dragRaf); flushDragMove(); }
+        if (drag.moved) pushHistory(drag.snap);
+        drag = null;
+      }
     });
 
     window.addEventListener("pointercancel", () => {
+      if (linkRaf) { cancelAnimationFrame(linkRaf); linkRaf = 0; }
+      if (dragRaf) { cancelAnimationFrame(dragRaf); dragRaf = 0; }
+      dragPendingEv = null;
+      linkPendingEv = null;
       if (linkFrom) {
         clearLinkPreview();
         linkFrom = null;
@@ -1899,9 +2021,14 @@
         <div class="field">类型<input value="${esc(n.type)}" disabled /></div>
         <div class="field">标签<input id="pLabel" value="${esc(n.label || "")}" ${disabled} /></div>`;
       if (n.type === "llm") {
+        const tempVal =
+          typeof n.data.temperature === "number" && Number.isFinite(n.data.temperature)
+            ? String(n.data.temperature)
+            : "";
         fields += `
           <div class="field">System<textarea id="pSystem" ${disabled}>${esc(n.data.system || "")}</textarea></div>
-          <div class="field">User prompt<textarea id="pPrompt" ${disabled}>${esc(n.data.prompt || "")}</textarea></div>`;
+          <div class="field">User prompt<textarea id="pPrompt" ${disabled}>${esc(n.data.prompt || "")}</textarea></div>
+          <div class="field">Temperature (0–2)<input id="pTemp" type="number" min="0" max="2" step="0.1" placeholder="0.8" value="${esc(tempVal)}" ${disabled} /></div>`;
       } else if (n.type === "answer") {
         fields += `<div class="field">Answer 模板<textarea id="pAnswer" ${disabled}>${esc(n.data.answer || "")}</textarea></div>`;
       } else if (n.type === "search") {
@@ -1924,15 +2051,56 @@
       form.innerHTML = fields;
       const bind = (id, fn) => {
         const el = document.getElementById(id);
-        if (el) el.onchange = el.oninput = fn;
+        if (!el) return;
+        let focusSnap = null;
+        let pushedForFocus = false;
+        el.addEventListener("focus", () => {
+          focusSnap = snapshotGraph();
+          pushedForFocus = false;
+        });
+        const onMutate = (ev) => {
+          if (editable && !pushedForFocus && focusSnap) {
+            pushHistory(focusSnap);
+            pushedForFocus = true;
+          } else if (editable) {
+            setDirty(true);
+          }
+          fn(ev);
+        };
+        el.addEventListener("input", onMutate);
+        el.addEventListener("change", (ev) => {
+          if (el.id === "pLabel" && !(ev && ev.isComposing)) {
+            onMutate(ev);
+          } else if (el.id !== "pLabel") {
+            onMutate(ev);
+          }
+        });
       };
       bind("pLabel", () => {
-        n.label = $("pLabel")?.value || "";
-        render();
-        selectedId = n.id;
+        const nextLabel = $("pLabel")?.value || "";
+        n.label = nextLabel;
+        const card = nodeEl(n.id);
+        if (card) {
+          const ttl = card.querySelector(".ttl");
+          const meta = TYPE_META[n.type] || { label: n.type, icon: "bi-box" };
+          if (ttl) {
+            ttl.innerHTML = `<i class="bi ${meta.icon}" aria-hidden="true"></i>${esc(nextLabel || meta.label)}`;
+          }
+        }
       });
       bind("pSystem", () => { n.data.system = $("pSystem").value; });
       bind("pPrompt", () => { n.data.prompt = $("pPrompt").value; });
+      bind("pTemp", () => {
+        const raw = $("pTemp").value.trim();
+        if (raw === "") {
+          delete n.data.temperature;
+          return;
+        }
+        const num = Number(raw);
+        if (Number.isFinite(num)) {
+          n.data.temperature = Math.max(0, Math.min(2, num));
+        }
+      });
       bind("pAnswer", () => { n.data.answer = $("pAnswer").value; });
       bind("pQuery", () => { n.data.query = $("pQuery").value; });
       bind("pCond", () => { n.data.condition = $("pCond").value; });
@@ -1943,6 +2111,7 @@
       if (del) {
         del.onclick = () => {
           if (n.type === "start") return;
+          pushHistory();
           graph.nodes = graph.nodes.filter((x) => x.id !== n.id);
           graph.edges = graph.edges.filter((e) => e.source !== n.id && e.target !== n.id);
           selectedId = null;
@@ -1971,6 +2140,7 @@
         .join("");
       el.querySelectorAll("[data-rm-edge]").forEach((btn) => {
         btn.onclick = () => {
+          pushHistory();
           graph.edges = graph.edges.filter((e) => e.id !== btn.dataset.rmEdge);
           render();
         };
@@ -1987,9 +2157,10 @@
         toast("只能有一个 start", true);
         return;
       }
+      pushHistory();
       const id = uid(type.replace("-", ""));
       const defaults = {
-        llm: { system: "{{system_prompt}}", prompt: "{{query}}" },
+        llm: { system: "{{system_prompt}}", prompt: "{{query}}", temperature: 0.8 },
         answer: { answer: "{{llm_text}}" },
         search: { query: "{{query}}" },
         memory: {},
@@ -2024,6 +2195,9 @@
       document.documentElement.classList.add("sheet-open");
       openedSheet = which;
       (which === "palette" ? $("fabPalette") : $("fabProps")).classList.add("on");
+      if (window.WA && WA.waModalStack) {
+        WA.waModalStack.push("cf_sheet", closeSheet, which === "palette" ? $("fabPalette") : $("fabProps"));
+      }
     }
     function closeSheet() {
       document.documentElement.classList.remove("sheet-open");
@@ -2032,6 +2206,7 @@
       $("fabPalette").classList.remove("on");
       $("fabProps").classList.remove("on");
       openedSheet = null;
+      if (window.WA && WA.waModalStack) WA.waModalStack.pop("cf_sheet");
     }
     function toggleSheet(which) {
       if (openedSheet === which) closeSheet();
@@ -2041,8 +2216,25 @@
     $("fabProps").onclick = () => toggleSheet("props");
     $("sheetBackdrop").onclick = closeSheet;
     compactMQ.addEventListener("change", (e) => { if (!e.matches) closeSheet(); });
+    $("btnUndo").onclick = undoGraph;
+    $("btnRedo").onclick = redoGraph;
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && openedSheet) closeSheet();
+      if (e.key === "Escape" && openedSheet && (!window.WA || !WA.waModalStack || WA.waModalStack.top() === "cf_sheet")) {
+        closeSheet();
+        return;
+      }
+      const tag = (e.target && e.target.tagName || "").toLowerCase();
+      if (tag === "input" || tag === "textarea" || tag === "select" || e.target?.isContentEditable) {
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
+        e.preventDefault();
+        if (e.shiftKey) redoGraph();
+        else undoGraph();
+      } else if (e.ctrlKey && e.key.toLowerCase() === "y") {
+        e.preventDefault();
+        redoGraph();
+      }
     });
 
     /* ---------- data ---------- */
@@ -2083,6 +2275,7 @@
         $("btnSave").disabled = true;
         setState("请选择人设", null);
         selectedId = null;
+        resetHistory();
         render();
         zoomToFit();
         return;
@@ -2104,12 +2297,26 @@
         editable ? "ok" : "ro",
       );
       selectedId = null;
+      resetHistory();
       render();
       zoomToFit();
     }
 
     $("personaSelect").onchange = async () => {
-      personaId = $("personaSelect").value;
+      const nextId = $("personaSelect").value;
+      if (isDirty && window.WA) {
+        const ok = await WA.waConfirm({
+          title: "放弃未保存更改？",
+          message: "当前流程有未保存修改，切换人设将丢失这些更改。",
+          okText: "切换",
+          danger: true,
+        });
+        if (!ok) {
+          $("personaSelect").value = personaId;
+          return;
+        }
+      }
+      personaId = nextId;
       const url = new URL(location.href);
       if (personaId) url.searchParams.set("persona", personaId);
       else url.searchParams.delete("persona");
@@ -2121,12 +2328,33 @@
       }
     };
 
-    $("btnReload").onclick = () => loadGraph().catch((e) => toast(e.message, true));
-    $("btnDefault").onclick = () => {
+    $("btnReload").onclick = async () => {
+      if (isDirty && window.WA) {
+        const ok = await WA.waConfirm({
+          title: "重新加载流程？",
+          message: "当前未保存的修改将被覆盖。",
+          okText: "重载",
+          danger: true,
+        });
+        if (!ok) return;
+      }
+      loadGraph().catch((e) => toast(e.message, true));
+    };
+    $("btnDefault").onclick = async () => {
       if (!editable) {
         toast("无编辑权限", true);
         return;
       }
+      if (window.WA) {
+        const ok = await WA.waConfirm({
+          title: "重置为默认图？",
+          message: "当前画布将被替换为默认 start → llm → answer 流程（可撤销）。",
+          okText: "重置",
+          danger: true,
+        });
+        if (!ok) return;
+      }
+      pushHistory();
       graph = ensurePositions(defaultGraph());
       selectedId = null;
       render();
@@ -2160,6 +2388,7 @@
           method: "PUT",
           body: { graph: payload, mode: "chatflow" },
         });
+        setDirty(false);
         toast("已保存，人设已切换为 chatflow");
         await loadPersonas();
         $("personaSelect").value = personaId;

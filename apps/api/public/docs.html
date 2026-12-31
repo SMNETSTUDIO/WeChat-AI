@@ -28,14 +28,8 @@
     type="image/svg+xml"
     href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%235e5ce6'/%3E%3Cstop offset='100%25' stop-color='%23bf5af2'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='14' fill='url(%23g)'/%3E%3Cg fill='none' stroke='%23fff' stroke-width='3.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='14' y='22' width='36' height='28' rx='8'/%3E%3Ccircle cx='26' cy='36' r='2.4' fill='%23fff' stroke='none'/%3E%3Ccircle cx='38' cy='36' r='2.4' fill='%23fff' stroke='none'/%3E%3Cpath d='M32 14v8M24 50v4M40 50v4M14 34h-4M54 34h-4'/%3E%3C/g%3E%3C/svg%3E"
   />
-  <!-- Icon font: render-blocking cross-origin CSS that then chain-loads a woff2.
-       preconnect collapses the DNS+TLS round trips; media=print + onload takes it
-       off the critical path so first paint never waits on jsdelivr. -->
-  <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin />
-  <link rel="dns-prefetch" href="https://cdn.jsdelivr.net" />
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css"
-        media="print" onload="this.media='all';this.onload=null" />
-  <noscript><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css" /></noscript>
+  <link rel="stylesheet" href="/assets/wa-icons.css" />
+  <link rel="stylesheet" href="/assets/wa-shared.css" />
   <title>使用文档 — WeChat-AI</title>
   <script>
     (function () {
@@ -43,9 +37,7 @@
         var k = "wa_theme";
         var t = localStorage.getItem(k);
         if (t === "system" || (t !== "light" && t !== "dark")) {
-          if (localStorage.getItem(k) === "system") {
-            document.documentElement.setAttribute("data-theme-pref", "system");
-          }
+          document.documentElement.setAttribute("data-theme-pref", "system");
           t = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
         }
         document.documentElement.setAttribute("data-theme", t);
@@ -54,6 +46,7 @@
       }
     })();
   </script>
+  <script src="/assets/wa-shared.js"></script>
   <style>
     :root {
       --bg: #f5f5f7;
@@ -62,7 +55,7 @@
       --surface-2: #f5f5f7;
       --text: #1d1d1f;
       --text-secondary: #6e6e73;
-      --text-tertiary: #86868b;
+      --text-tertiary: #636369;
       --separator: rgba(0, 0, 0, 0.08);
       --blue: #0071e3;
       --blue-hover: #0077ed;
@@ -129,7 +122,7 @@
       --surface-2: #2c2c2e;
       --text: #f5f5f7;
       --text-secondary: #a1a1a6;
-      --text-tertiary: #6e6e73;
+      --text-tertiary: #98989f;
       --separator: rgba(255, 255, 255, 0.1);
       --blue: #0a84ff;
       --blue-hover: #409cff;
@@ -670,31 +663,78 @@
     footer a { color: var(--text-secondary); }
     footer a:hover { color: var(--blue); }
 
+    .mobile-toc-btn,
+    .toc-backdrop,
+    .toc-close { display: none; }
     @media (max-width: 860px) {
       :root { --nav-h: 52px; }
       .docs-layout {
         grid-template-columns: 1fr;
-        gap: 16px;
-        padding-top: 18px;
+        gap: 12px;
+        padding-top: 16px;
         padding-bottom: calc(40px + var(--safe-b));
       }
-      .toc {
-        position: static;
-        max-height: none;
-        display: flex;
-        flex-wrap: wrap;
-        gap: 4px;
-        padding: 10px;
-      }
-      .toc h2 { width: 100%; margin-bottom: 4px; }
-      .toc a {
-        padding: 8px 12px;
-        background: var(--chip);
-        min-height: 36px;
+      .mobile-toc-btn {
         display: inline-flex;
         align-items: center;
+        gap: 6px;
+        min-height: 40px;
+        padding: 0 14px;
+        border-radius: var(--radius-pill);
+        border: 1px solid var(--separator);
+        background: var(--surface);
+        color: var(--text);
+        font-size: 13px;
+        font-weight: 500;
+        cursor: pointer;
+        justify-self: start;
       }
-      .toc a.sub { padding-left: 10px; }
+      .toc-backdrop {
+        position: fixed;
+        inset: 0;
+        z-index: 900;
+        background: rgba(0, 0, 0, 0.36);
+        -webkit-backdrop-filter: blur(4px);
+        backdrop-filter: blur(4px);
+      }
+      .toc-backdrop.open { display: block; }
+      .toc {
+        display: none;
+        position: fixed;
+        top: 0;
+        left: 0;
+        bottom: 0;
+        width: min(290px, 84vw);
+        z-index: 950;
+        overflow-y: auto;
+        max-height: none;
+        padding: 20px 16px calc(24px + var(--safe-b));
+        background: var(--surface);
+        border-right: 1px solid var(--separator);
+        box-shadow: 0 20px 60px rgba(0, 0, 0, 0.25);
+      }
+      .toc.open { display: block; }
+      .toc-close {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        float: right;
+        min-width: 36px;
+        min-height: 36px;
+        border-radius: 999px;
+        border: 1px solid var(--separator);
+        background: transparent;
+        color: var(--text);
+        cursor: pointer;
+      }
+      .toc h2 { margin-bottom: 10px; padding-right: 44px; }
+      .toc a {
+        padding: 10px 12px;
+        min-height: 40px;
+        display: flex;
+        align-items: center;
+      }
+      .toc a.sub { padding-left: 22px; }
       .nav {
         padding-left: max(12px, var(--safe-l));
         padding-right: max(12px, var(--safe-r));
@@ -811,7 +851,14 @@
 
   <div class="wrap">
     <div class="docs-layout">
-      <aside class="toc" aria-label="目录">
+      <button type="button" class="mobile-toc-btn" id="tocOpenBtn" aria-controls="docsToc" aria-expanded="false">
+        <i class="bi bi-list" aria-hidden="true"></i> 目录
+      </button>
+      <div class="toc-backdrop" id="tocBackdrop" aria-hidden="true"></div>
+      <nav class="toc" id="docsToc" aria-label="文档目录">
+        <button type="button" class="toc-close" id="tocCloseBtn" aria-label="关闭目录">
+          <i class="bi bi-x-lg" aria-hidden="true"></i>
+        </button>
         <h2>目录</h2>
         <a href="#intro">简介</a>
         <a href="#quickstart">快速开始</a>
@@ -826,8 +873,9 @@
         <a href="#commands">微信命令</a>
         <a href="#proactive">主动联系</a>
         <a href="#faq">常见问题</a>
-      </aside>
+      </nav>
 
+      <main>
       <article class="doc">
         <header class="doc-hero">
           <div class="eyebrow"><i class="bi bi-book" aria-hidden="true"></i> 使用文档</div>
@@ -1075,6 +1123,7 @@
           </div>
         </section>
       </article>
+      </main>
     </div>
   </div>
 
@@ -1092,24 +1141,47 @@
   <script>
     (function () {
       var root = document.documentElement;
-      var btn = document.getElementById("themeToggle");
-      function applyTheme(t) {
-        root.setAttribute("data-theme", t);
+      function applyThemeColor() {
         var meta = document.getElementById("themeColor");
-        if (meta) meta.setAttribute("content", t === "dark" ? "#000000" : "#f5f5f7");
+        if (meta) {
+          meta.setAttribute("content", root.getAttribute("data-theme") === "dark" ? "#000000" : "#f5f5f7");
+        }
       }
-      function current() {
-        return root.getAttribute("data-theme") === "dark" ? "dark" : "light";
+      if (window.WA) {
+        WA.initThemeToggle("#themeToggle");
+        WA.initDynamicGlass(".glass-sheen, .glass-dynamic");
       }
-      if (btn) {
-        btn.addEventListener("click", function () {
-          var next = current() === "dark" ? "light" : "dark";
-          try { localStorage.setItem("wa_theme", next); } catch (e) {}
-          root.removeAttribute("data-theme-pref");
-          applyTheme(next);
+      applyThemeColor();
+      try {
+        new MutationObserver(applyThemeColor).observe(root, {
+          attributes: true,
+          attributeFilter: ["data-theme"],
         });
+      } catch (e) {}
+
+      // Mobile TOC drawer
+      var toc = document.getElementById("docsToc");
+      var tocBackdrop = document.getElementById("tocBackdrop");
+      var tocOpenBtn = document.getElementById("tocOpenBtn");
+      var tocCloseBtn = document.getElementById("tocCloseBtn");
+      function closeToc() {
+        if (!toc) return;
+        toc.classList.remove("open");
+        if (tocBackdrop) tocBackdrop.classList.remove("open");
+        if (tocOpenBtn) tocOpenBtn.setAttribute("aria-expanded", "false");
+        if (window.WA && WA.waModalStack) WA.waModalStack.pop("docs_toc");
       }
-      applyTheme(current());
+      function openToc() {
+        if (!toc) return;
+        toc.classList.add("open");
+        if (tocBackdrop) tocBackdrop.classList.add("open");
+        if (tocOpenBtn) tocOpenBtn.setAttribute("aria-expanded", "true");
+        if (window.WA && WA.waModalStack) WA.waModalStack.push("docs_toc", closeToc, tocOpenBtn);
+        if (tocCloseBtn) tocCloseBtn.focus();
+      }
+      if (tocOpenBtn) tocOpenBtn.addEventListener("click", openToc);
+      if (tocCloseBtn) tocCloseBtn.addEventListener("click", closeToc);
+      if (tocBackdrop) tocBackdrop.addEventListener("click", closeToc);
 
       // TOC active section
       var links = Array.prototype.slice.call(document.querySelectorAll(".toc a[href^='#']"));
@@ -1117,6 +1189,9 @@
       links.forEach(function (a) {
         var id = a.getAttribute("href").slice(1);
         if (id) map[id] = a;
+        a.addEventListener("click", function () {
+          if (toc && toc.classList.contains("open")) closeToc();
+        });
       });
       var sections = Object.keys(map)
         .map(function (id) { return document.getElementById(id); })
@@ -1185,7 +1260,7 @@
       function apply() {
         ticking = false;
         var y = window.scrollY || root.scrollTop || 0;
-        root.style.setProperty("--glass-progress", Math.min(1, y / 80).toFixed(3));
+        root.style.setProperty("--glass-progress", Math.max(0, Math.min(1, y / 80)).toFixed(3));
       }
       addEventListener(
         "scroll",

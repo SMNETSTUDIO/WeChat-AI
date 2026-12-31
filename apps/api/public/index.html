@@ -32,14 +32,8 @@
     type="image/svg+xml"
     href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%235e5ce6'/%3E%3Cstop offset='100%25' stop-color='%23bf5af2'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='14' fill='url(%23g)'/%3E%3Cg fill='none' stroke='%23fff' stroke-width='3.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='14' y='22' width='36' height='28' rx='8'/%3E%3Ccircle cx='26' cy='36' r='2.4' fill='%23fff' stroke='none'/%3E%3Ccircle cx='38' cy='36' r='2.4' fill='%23fff' stroke='none'/%3E%3Cpath d='M32 14v8M24 50v4M40 50v4M14 34h-4M54 34h-4'/%3E%3C/g%3E%3C/svg%3E"
   />
-  <!-- Icon font: render-blocking cross-origin CSS that then chain-loads a woff2.
-       preconnect collapses the DNS+TLS round trips; media=print + onload takes it
-       off the critical path so first paint never waits on jsdelivr. -->
-  <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin />
-  <link rel="dns-prefetch" href="https://cdn.jsdelivr.net" />
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css"
-        media="print" onload="this.media='all';this.onload=null" />
-  <noscript><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css" /></noscript>
+  <link rel="stylesheet" href="/assets/wa-icons.css" />
+  <link rel="stylesheet" href="/assets/wa-shared.css" />
   <title>WeChat-AI — 微信角色扮演机器人</title>
   <script>
     (function () {
@@ -47,9 +41,7 @@
         var k = "wa_theme";
         var t = localStorage.getItem(k);
         if (t === "system" || (t !== "light" && t !== "dark")) {
-          if (localStorage.getItem(k) === "system") {
-            document.documentElement.setAttribute("data-theme-pref", "system");
-          }
+          document.documentElement.setAttribute("data-theme-pref", "system");
           t = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
         }
         document.documentElement.setAttribute("data-theme", t);
@@ -58,6 +50,7 @@
       }
     })();
   </script>
+  <script src="/assets/wa-shared.js"></script>
   <style>
     :root {
       --bg: #f5f5f7;
@@ -66,7 +59,7 @@
       --surface-2: #f5f5f7;
       --text: #1d1d1f;
       --text-secondary: #6e6e73;
-      --text-tertiary: #86868b;
+      --text-tertiary: #636369;
       --separator: rgba(0, 0, 0, 0.08);
       --blue: #0071e3;
       --blue-hover: #0077ed;
@@ -129,7 +122,7 @@
       --surface-2: #2c2c2e;
       --text: #f5f5f7;
       --text-secondary: #a1a1a6;
-      --text-tertiary: #6e6e73;
+      --text-tertiary: #98989f;
       --separator: rgba(255, 255, 255, 0.1);
       --blue: #0a84ff;
       --blue-hover: #409cff;
@@ -789,7 +782,7 @@
           </div>
           <p class="hero-meta">支持 LINUX DO OAuth · 多机器人 · 人设 / 表情广场</p>
         </div>
-        <div class="hero-visual glass-rim">
+        <div class="hero-visual glass-rim glass-sheen">
           <img src="/og.jpg" width="1280" height="720" alt="WeChat-AI 产品预览" />
         </div>
       </section>
@@ -896,24 +889,22 @@
   <script>
     (function () {
       var root = document.documentElement;
-      var btn = document.getElementById("themeToggle");
       var meta = document.getElementById("themeColor");
       function applyThemeColor() {
         if (!meta) return;
         meta.content = root.getAttribute("data-theme") === "dark" ? "#000000" : "#f5f5f7";
       }
-      applyThemeColor();
-      if (btn) {
-        btn.addEventListener("click", function () {
-          var next = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
-          root.setAttribute("data-theme", next);
-          try { localStorage.setItem("wa_theme", next); } catch (e) {}
-          root.removeAttribute("data-theme-pref");
-          applyThemeColor();
-        });
+      if (window.WA) {
+        WA.initThemeToggle("#themeToggle");
+        WA.initDynamicGlass(".glass-sheen, .glass-dynamic");
       }
-      // 旧的 .scrolled 开关已移除：吸顶栏改由 --glass-progress 连续驱动，
-      // 不再需要这个二值状态类。
+      applyThemeColor();
+      try {
+        new MutationObserver(applyThemeColor).observe(root, {
+          attributes: true,
+          attributeFilter: ["data-theme"],
+        });
+      } catch (e) {}
     })();
   </script>
   <!-- Kept in a separate script element so a throw above can never abort the
@@ -968,7 +959,7 @@
       function apply() {
         ticking = false;
         var y = window.scrollY || root.scrollTop || 0;
-        root.style.setProperty("--glass-progress", Math.min(1, y / 80).toFixed(3));
+        root.style.setProperty("--glass-progress", Math.max(0, Math.min(1, y / 80)).toFixed(3));
       }
       addEventListener(
         "scroll",

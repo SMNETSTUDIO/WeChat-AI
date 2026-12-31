@@ -47,14 +47,9 @@
       }
     })();
   </script>
-  <!-- Icon font: render-blocking cross-origin CSS that then chain-loads a woff2.
-       preconnect collapses the DNS+TLS round trips; media=print + onload takes it
-       off the critical path so first paint never waits on jsdelivr. -->
-  <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin />
-  <link rel="dns-prefetch" href="https://cdn.jsdelivr.net" />
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css"
-        media="print" onload="this.media='all';this.onload=null" />
-  <noscript><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css" /></noscript>
+  <link rel="stylesheet" href="/assets/wa-icons.css" />
+  <link rel="stylesheet" href="/assets/wa-shared.css" />
+  <script src="/assets/wa-shared.js"></script>
   <title>WeChat-AI — 微信角色扮演机器人</title>
   <style>
     :root {
@@ -64,19 +59,20 @@
       --surface-2: #f5f5f7;
       --text: #1d1d1f;
       --text-secondary: #6e6e73;
-      --text-tertiary: #86868b;
+      --text-tertiary: #636369;
       --separator: rgba(0, 0, 0, 0.08);
       --blue: #0071e3;
       --blue-hover: #0077ed;
       --blue-soft: rgba(0, 113, 227, 0.1);
       --green: #34c759;
       --green-soft: rgba(52, 199, 89, 0.12);
-      --green-text: #1a7f37;
+      --green-text: #187930;
       --red: #ff3b30;
+      --red-text: #c92a22;
       --red-soft: rgba(255, 59, 48, 0.12);
       --orange: #ff9f0a;
       --orange-soft: rgba(255, 159, 10, 0.14);
-      --orange-text: #b45309;
+      --orange-text: #a85500;
       --chip: rgba(0, 0, 0, 0.05);
       --input-bg: rgba(0, 0, 0, 0.03);
       --code-bg: rgba(0, 0, 0, 0.04);
@@ -144,15 +140,16 @@
       --surface-2: #2c2c2e;
       --text: #f5f5f7;
       --text-secondary: #a1a1a6;
-      --text-tertiary: #6e6e73;
+      --text-tertiary: #98989f;
       --separator: rgba(255, 255, 255, 0.1);
       --blue: #0a84ff;
       --blue-hover: #409cff;
       --blue-soft: rgba(10, 132, 255, 0.18);
       --green: #30d158;
       --green-soft: rgba(48, 209, 88, 0.16);
-      --green-text: #30d158;
+      --green-text: #34d058;
       --red: #ff453a;
+      --red-text: #ff6961;
       --red-soft: rgba(255, 69, 58, 0.16);
       --orange: #ff9f0a;
       --orange-soft: rgba(255, 159, 10, 0.16);
@@ -3477,17 +3474,21 @@
         void fab.offsetWidth;
         fab.classList.add("spin");
       }
-      try {
-        const pane = activePane();
-        if (pane === "square") await loadSquare();
-        else if (pane === "stickers") await loadStickerSquare();
-        else if (pane === "mine") await loadMine();
-        else if (pane === "chat") await refreshChat();
-        else await refreshBots();
-        toast("已刷新");
-      } catch (e) {
-        toast(e.message || "刷新失败", true);
-      }
+      const run = async () => {
+        try {
+          const pane = activePane();
+          if (pane === "square") await loadSquare();
+          else if (pane === "stickers") await loadStickerSquare();
+          else if (pane === "mine") await loadMine();
+          else if (pane === "chat") await refreshChat();
+          else await refreshBots();
+          toast("已刷新");
+        } catch (e) {
+          toast(e.message || "刷新失败", true);
+        }
+      };
+      if (window.WA && fab) await WA.withBusy(fab, run);
+      else await run();
     });
 
     const THEME_KEY = "wa_theme";
@@ -3495,87 +3496,20 @@
     function currentTheme() {
       return document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light";
     }
-    function themePref() {
-      try {
-        const p = localStorage.getItem(THEME_KEY);
-        if (p === "system" || p === "light" || p === "dark") return p;
-      } catch (_) {}
-      return document.documentElement.getAttribute("data-theme-pref") === "system"
-        ? "system"
-        : currentTheme();
+    if (window.WA) {
+      WA.initThemeToggle("#themeToggle");
     }
-    function resolveSystemTheme() {
-      try {
-        return matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
-      } catch (_) {
-        return "light";
-      }
-    }
-    function applyTheme(theme) {
-      let pref = theme;
-      let t;
-      if (theme === "system") {
-        pref = "system";
-        t = resolveSystemTheme();
-        document.documentElement.setAttribute("data-theme-pref", "system");
-      } else {
-        t = theme === "dark" ? "dark" : "light";
-        pref = t;
-        document.documentElement.removeAttribute("data-theme-pref");
-      }
-      document.documentElement.setAttribute("data-theme", t);
-      try { localStorage.setItem(THEME_KEY, pref); } catch (_) {}
-      const meta = $("themeColor");
-      if (meta) meta.setAttribute("content", t === "dark" ? "#000000" : "#f5f5f7");
-      const btn = $("themeToggle");
-      if (btn) {
-        btn.title =
-          pref === "system"
-            ? "主题：跟随系统（点击切换）"
-            : pref === "dark"
-              ? "主题：深色（点击切换）"
-              : "主题：浅色（点击切换）";
-      }
-    }
-
-    $("themeToggle").onclick = () => {
-      const p = themePref();
-      if (p === "light") applyTheme("dark");
-      else if (p === "dark") applyTheme("system");
-      else applyTheme("light");
-      const labels = { light: "浅色", dark: "深色", system: "跟随系统" };
-      toast("主题：" + (labels[themePref()] || themePref()));
-    };
-
     try {
-      matchMedia("(prefers-color-scheme: dark)").addEventListener("change", (e) => {
-        let stored = null;
-        try { stored = localStorage.getItem(THEME_KEY); } catch (_) {}
-        if (stored === "system") applyTheme("system");
-        else if (!stored) {
-          const t = e.matches ? "dark" : "light";
-          document.documentElement.setAttribute("data-theme", t);
-          const meta = $("themeColor");
-          if (meta) meta.setAttribute("content", t === "dark" ? "#000000" : "#f5f5f7");
-        }
+      const syncMeta = () => {
+        const meta = $("themeColor");
+        if (meta) meta.setAttribute("content", currentTheme() === "dark" ? "#000000" : "#f5f5f7");
+      };
+      syncMeta();
+      new MutationObserver(syncMeta).observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ["data-theme"],
       });
-      if (localStorage.getItem(THEME_KEY) === "system") applyTheme("system");
     } catch (_) {}
-    // Sync status-bar color + toggle title with the resolved theme (no pref write)
-    (function () {
-      const meta = $("themeColor");
-      if (meta) meta.setAttribute("content", currentTheme() === "dark" ? "#000000" : "#f5f5f7");
-      const btn = $("themeToggle");
-      if (btn) {
-        const p = themePref();
-        btn.title =
-          p === "system"
-            ? "主题：跟随系统（点击切换）"
-            : p === "dark"
-              ? "主题：深色（点击切换）"
-              : "主题：浅色（点击切换）";
-      }
-    })();
 
     function toast(msg, err) {
       const el = $("toast");
@@ -3587,14 +3521,16 @@
       toast._t = setTimeout(() => el.classList.remove("show"), 2800);
     }
 
-    /** Apple-style confirm sheet; resolves true/false. Falls back to window.confirm. */
+    /** Apple-style confirm sheet; resolves true/false. Falls back to WA.waConfirm. */
     function confirmDialog(opts = {}) {
+      const bd = $("confirmBackdrop");
+      if (!bd) {
+        return window.WA
+          ? WA.waConfirm({ title: opts.title, message: opts.message || "确认？", okText: opts.okText, danger: opts.danger !== false })
+          : Promise.resolve(false);
+      }
       return new Promise((resolve) => {
-        const bd = $("confirmBackdrop");
-        if (!bd) {
-          resolve(window.confirm(opts.message || "确认？"));
-          return;
-        }
+        const triggerEl = document.activeElement;
         $("confirmTitle").textContent = opts.title || "确认操作";
         $("confirmMsg").textContent = opts.message || "";
         const okBtn = $("confirmOk");
@@ -3602,19 +3538,18 @@
         okBtn.className = "btn " + (opts.danger === false ? "btn-primary" : "btn-danger");
         bd.classList.add("show");
         document.body.style.overflow = "hidden";
+        let settled = false;
         const done = (val) => {
+          if (settled) return;
+          settled = true;
           bd.classList.remove("show");
           document.body.style.overflow = "";
-          document.removeEventListener("keydown", onKey, true);
+          if (window.WA && WA.waModalStack) WA.waModalStack.pop("app_confirm");
           resolve(val);
         };
-        const onKey = (e) => {
-          if (e.key === "Escape") {
-            e.stopPropagation();
-            done(false);
-          }
-        };
-        document.addEventListener("keydown", onKey, true);
+        if (window.WA && WA.waModalStack) {
+          WA.waModalStack.push("app_confirm", () => done(false), triggerEl);
+        }
         okBtn.onclick = () => done(true);
         $("confirmCancel").onclick = () => done(false);
         bd.onclick = (e) => {
@@ -3623,6 +3558,38 @@
         okBtn.focus({ preventScroll: true });
       });
     }
+
+    // Delegated click handler for empty-state and retry actions (zero inline onclick)
+    document.addEventListener("click", (ev) => {
+      const retryBtn = ev.target?.closest?.("[data-retry-fn]");
+      if (retryBtn) {
+        const fnName = retryBtn.getAttribute("data-retry-fn");
+        if (fnName === "retryRefresh") retryRefresh();
+        else if (fnName === "retrySquare") retrySquare();
+        else if (fnName === "retryMine") retryMine();
+        else if (fnName === "retryStickers") retryStickers();
+        else if (fnName === "retryChat") retryChat();
+        return;
+      }
+      const actBtn = ev.target?.closest?.("[data-wa-act]");
+      if (!actBtn) return;
+      const act = actBtn.getAttribute("data-wa-act");
+      if (act === "focus-add-bot") {
+        $("botName")?.focus();
+        $("addBot")?.click();
+      } else if (act === "clear-square-search") {
+        const sq = $("squareQ");
+        if (sq) sq.value = "";
+        $("squareSearch")?.click();
+      } else if (act === "go-mine") {
+        switchPane("mine");
+      } else if (act === "go-square") {
+        switchPane("square");
+      } else if (act === "focus-persona-editor") {
+        $("pubName")?.focus();
+        $("personaEditorCard")?.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+    });
 
     // Top progress bar: counts in-flight api() calls (never negative, never stuck)
     let apiInflight = 0;
@@ -3690,7 +3657,7 @@
     }
     function errorHtml(retryFn) {
       return `<div class="empty">加载失败，请检查网络<br/>
-        <button class="btn btn-secondary btn-sm" type="button" onclick="${retryFn}()">重试</button></div>`;
+        <button class="btn btn-secondary btn-sm" type="button" data-retry-fn="${esc(retryFn)}">重试</button></div>`;
     }
     function showListError(bodyId, cardsId, cols, retryFn) {
       const body = $(bodyId);
@@ -3701,7 +3668,7 @@
     function onRefreshError(e) {
       toast(e.message || "加载失败", true);
       showListError("botsBody", "botsCards", 4, "retryRefresh");
-      showListError("peersBody", "peersCards", 5, "retryRefresh");
+      showListError("peersBody", "peersCards", 6, "retryRefresh");
     }
     function retryRefresh() {
       for (const id of ["botsBody", "botsCards", "peersBody", "peersCards"]) {
@@ -3709,7 +3676,7 @@
         if (el) el.innerHTML = "";
       }
       showListSkeleton("botsBody", "botsCards", 4, 2);
-      showListSkeleton("peersBody", "peersCards", 5, 3);
+      showListSkeleton("peersBody", "peersCards", 6, 3);
       refreshBots().catch(onRefreshError);
     }
     function onSquareError(e) {
@@ -3997,7 +3964,7 @@
       $("userName").textContent = me.user.name || me.user.username;
       setUserAvatar(
         $("userInitial"),
-        me.user.avatarUrl,
+        window.WA ? WA.safeMediaUrl(me.user.avatarUrl) : me.user.avatarUrl,
         me.user.name || me.user.username || "U",
       );
       if (me.user.isAdmin) {
@@ -4009,7 +3976,7 @@
         }
       }
       showListSkeleton("botsBody", "botsCards", 4, 2);
-      showListSkeleton("peersBody", "peersCards", 5, 3);
+      showListSkeleton("peersBody", "peersCards", 6, 3);
       // Switch to the target pane immediately so its own loader starts in
       // parallel with refresh() instead of queueing behind it.
       const h = (location.hash || "").replace(/^#/, "");
@@ -4378,7 +4345,7 @@
       });
       document.querySelectorAll("[data-name-input]").forEach((input) => {
         input.onkeydown = (e) => {
-          if (e.key === "Enter") {
+          if (window.WA ? WA.isImeEnter(e) : e.key === "Enter") {
             e.preventDefault();
             input
               .closest(".name-edit")
@@ -4448,7 +4415,7 @@
       state.bots = bots.bots || [];
       const botsEmptyHtml = `<div class="empty">还没有机器人<br/>
         <button class="btn btn-primary btn-sm" type="button"
-          onclick="document.getElementById('botName').focus();document.getElementById('addBot').click()">扫码添加第一个机器人</button></div>`;
+          data-wa-act="focus-add-bot">扫码添加第一个机器人</button></div>`;
       $("botsBody").innerHTML =
         state.bots
           .map((b) => {
@@ -4647,14 +4614,23 @@
             const close = () => {
               host.style.display = "none";
               host.innerHTML = "";
+              if (window.WA && WA.waModalStack) WA.waModalStack.pop("app_mem_modal");
             };
+            if (window.WA && WA.waModalStack) {
+              WA.waModalStack.push("app_mem_modal", close, document.activeElement);
+            }
             wrap.querySelector("#memClose")?.addEventListener("click", close);
             host.onclick = (ev) => {
               if (ev.target === host) close();
             };
             wrap.querySelector("#memResetAll")?.addEventListener("click", async () => {
-              const ok = window.confirm
-                ? window.confirm("清除该用户全部人设下的长期记忆？不可恢复。")
+              const ok = window.WA
+                ? await WA.waConfirm({
+                    title: "清空长期记忆",
+                    message: "清除该用户全部人设下的长期记忆？不可恢复。",
+                    okText: "清空",
+                    danger: true,
+                  })
                 : true;
               if (!ok) return;
               try {
@@ -5068,7 +5044,7 @@
     if ($("tryChatSend")) $("tryChatSend").onclick = () => sendTryChat();
     if ($("tryChatInput")) {
       $("tryChatInput").addEventListener("keydown", (e) => {
-        if (e.key === "Enter" && !e.shiftKey) {
+        if ((window.WA ? WA.isImeEnter(e) : e.key === "Enter") && !e.shiftKey) {
           e.preventDefault();
           sendTryChat();
         }
@@ -5286,13 +5262,13 @@
               试试其他关键词，或清除搜索
               <br/>
               <button class="btn btn-secondary btn-sm" type="button"
-                onclick="document.getElementById('squareQ').value='';document.getElementById('squareSearch').click()">清除搜索</button>
+                data-wa-act="clear-square-search">清除搜索</button>
             </div>`
           : `<div class="empty compact">
               <span class="empty-title">广场还没有公开人设</span>
               成为第一个发布者，或到「我的人设」创作
               <br/>
-              <button class="btn btn-primary btn-sm" type="button" onclick="switchPane('mine')">去创作第一个 <i class="bi bi-arrow-right" aria-hidden="true"></i></button>
+              <button class="btn btn-primary btn-sm" type="button" data-wa-act="go-mine">去创作第一个 <i class="bi bi-arrow-right" aria-hidden="true"></i></button>
             </div>`);
       renderSquarePager(
         "squarePager",
@@ -5334,7 +5310,8 @@
         (s.visibility || "public") === "private"
           ? '<span class="badge warn">私有</span>'
           : '<span class="badge ok">公开</span>';
-      const img = s.imageUrl || `/api/v1/square/stickers/${s.id}/image`;
+      const rawImg = s.imageUrl || `/api/v1/square/stickers/${encodeURIComponent(s.id)}/image`;
+      const img = window.WA ? WA.safeMediaUrl(rawImg, "") : rawImg;
       let actions = "";
       if (mode === "square") {
         actions = s.inLibrary
@@ -5439,7 +5416,13 @@
       });
       document.querySelectorAll("[data-st-rm-created]").forEach((btn) => {
         btn.onclick = async () => {
-          if (!confirm("删除该表情？")) return;
+          const ok = await confirmDialog({
+            title: "删除表情",
+            message: "删除该表情？",
+            okText: "删除",
+            danger: true,
+          });
+          if (!ok) return;
           try {
             await api("/api/v1/square/stickers/" + btn.dataset.stRmCreated, {
               method: "DELETE",
@@ -5457,27 +5440,59 @@
       loadStickerSquare().catch((e) => toast(e.message, true));
     });
     $("stickerSquareQ")?.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") {
+      if (window.WA ? WA.isImeEnter(e) : e.key === "Enter") {
         state.stickerPage = 1;
         loadStickerSquare().catch((er) => toast(er.message, true));
       }
     });
     let _stPubB64 = null;
     let _stPubMime = null;
+    let _stPubPreviewUrl = null;
+    function setStickerPreview(file) {
+      if (_stPubPreviewUrl) {
+        try { URL.revokeObjectURL(_stPubPreviewUrl); } catch (_) {}
+        _stPubPreviewUrl = null;
+      }
+      const prev = $("stPubPreview");
+      if (!file) {
+        if (prev) prev.style.display = "none";
+        return;
+      }
+      _stPubPreviewUrl = URL.createObjectURL(file);
+      if (prev) {
+        prev.src = _stPubPreviewUrl;
+        prev.style.display = "block";
+      } else {
+        const input = $("stPubFile");
+        if (input && input.parentElement) {
+          const img = document.createElement("img");
+          img.id = "stPubPreview";
+          img.alt = "表情预览";
+          img.style.cssText = "display:block;max-width:96px;max-height:96px;margin-top:8px;border-radius:10px;object-fit:contain";
+          img.src = _stPubPreviewUrl;
+          input.parentElement.appendChild(img);
+        }
+      }
+    }
     $("stPubFile")?.addEventListener("change", () => {
       const f = $("stPubFile").files?.[0];
       if (!f) {
         _stPubB64 = null;
         _stPubMime = null;
+        setStickerPreview(null);
         return;
       }
-      if (f.size > 2.5 * 1024 * 1024) {
+      if (f.size > 2 * 1024 * 1024) {
         toast("图片过大（≤2MB）", true);
         $("stPubFile").value = "";
+        _stPubB64 = null;
+        _stPubMime = null;
+        setStickerPreview(null);
         return;
       }
+      setStickerPreview(f);
       const reader = new FileReader();
-      reader.onload = () => {
+      reader.addEventListener("load", () => {
         const dataUrl = String(reader.result || "");
         const m = dataUrl.match(/^data:([^;]+);base64,(.+)$/);
         if (!m) {
@@ -5486,7 +5501,7 @@
         }
         _stPubMime = m[1];
         _stPubB64 = m[2];
-      };
+      });
       reader.readAsDataURL(f);
     });
     $("stPubSubmit")?.addEventListener("click", async () => {
@@ -5532,6 +5547,7 @@
         $("stPubFile").value = "";
         _stPubB64 = null;
         _stPubMime = null;
+        setStickerPreview(null);
         loadStickerSquare().catch((e) => toast(e.message, true));
       } catch (e) {
         toast(e.message || "提交失败", true);
@@ -5551,7 +5567,7 @@
           在上方填写名称与提示词，一键发布
           <br/>
           <button class="btn btn-primary btn-sm" type="button"
-            onclick="document.getElementById('pubName').focus();document.getElementById('personaEditorCard').scrollIntoView({behavior:'smooth',block:'start'})">用上方编辑器创作 <i class="bi bi-arrow-up" aria-hidden="true"></i></button>
+            data-wa-act="focus-persona-editor">用上方编辑器创作 <i class="bi bi-arrow-up" aria-hidden="true"></i></button>
         </div>`;
       $("libGrid").innerHTML =
         library.map((p) => cardHtml(p, "lib")).join("") ||
@@ -5559,7 +5575,7 @@
           <span class="empty-title">库为空</span>
           从广场添加后，可分配给机器人用户
           <br/>
-          <button class="btn btn-primary btn-sm" type="button" onclick="switchPane('square')">去人设广场逛逛 <i class="bi bi-arrow-right" aria-hidden="true"></i></button>
+          <button class="btn btn-primary btn-sm" type="button" data-wa-act="go-square">去人设广场逛逛 <i class="bi bi-arrow-right" aria-hidden="true"></i></button>
         </div>`;
 
       document.querySelectorAll("[data-vis]").forEach((btn) => {
@@ -5806,7 +5822,7 @@
       loadSquare().catch(onSquareError);
     };
     $("squareQ").addEventListener("keydown", (e) => {
-      if (e.key === "Enter") {
+      if (window.WA ? WA.isImeEnter(e) : e.key === "Enter") {
         state.squarePage = 1;
         loadSquare().catch(onSquareError);
       }
@@ -5993,7 +6009,7 @@
 
     $("addBot").onclick = () => startBotLogin({});
     $("botName").addEventListener("keydown", (e) => {
-      if (e.key === "Enter") {
+      if (window.WA ? WA.isImeEnter(e) : e.key === "Enter") {
         e.preventDefault();
         $("addBot").click();
       }
@@ -6143,7 +6159,7 @@
     };
 
     $("blockUsername").addEventListener("keydown", (e) => {
-      if (e.key === "Enter") {
+      if (window.WA ? WA.isImeEnter(e) : e.key === "Enter") {
         e.preventDefault();
         $("addBlock").click();
       }
@@ -6224,13 +6240,12 @@
       const modeLabel = s.mode === "rebind" ? "重新绑定 · " : "";
       setLoginStatus(meta.cls, modeLabel + (s.message || meta.label));
       if (s.openUrl) {
+        const safeUrl = window.WA ? WA.safeHttpUrl(s.openUrl, "#") : s.openUrl;
         $("loginLinkWrap").style.display = "block";
-        $("loginLink").href = s.openUrl;
+        $("loginLink").href = safeUrl;
         $("loginLink").textContent = s.openUrl;
         const img = $("qrImg");
-        /* 二维码由本站渲染。openUrl 里带着登录 ticket，早先的实现把它当查询参数
-           发给 api.qrserver.com 换取图片，等于把凭证抄送给第三方。现在只请求本站
-           同源接口（<img> 自带 cookie），ticket 不出本机与浏览器。 */
+        /* 二维码由本站渲染：仅请求本站同源接口（<img> 自带 cookie），ticket 不外泄。 */
         const url =
           "/api/v1/me/bots/login/" +
           encodeURIComponent(s.sessionId) +
@@ -6239,14 +6254,14 @@
         // and keep the skeleton until the image has actually decoded
         if (img.dataset.src !== url) {
           img.dataset.src = url;
-          img.onload = () => {
+          img.addEventListener("load", () => {
             $("qrSkel").style.display = "none";
             img.style.display = "inline-block";
-          };
-          img.onerror = () => {
+          }, { once: true });
+          img.addEventListener("error", () => {
             $("qrSkel").style.display = "none";
             setLoginStatus("warn", "二维码图片加载失败，请用下方链接打开");
-          };
+          }, { once: true });
           img.src = url;
         }
       }

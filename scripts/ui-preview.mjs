@@ -264,6 +264,18 @@ function mockApi(pathname, query, mode) {
     }
     return { status: 200, body: { usage: usageDay(query.get("day") || todayStr, 6) } };
   }
+  if (pathname === "/api/v1/auth/config") {
+    return { status: 200, body: { oauthEnabled: true, provider: "linux.do", localAuthEnabled: true, inviteRequiredForLocal: false, bootstrapAvailable: false, passwordMinLength: 8 } };
+  }
+  if (pathname === "/api/v1/admin/stickers") {
+    return { status: 200, body: { stickers: [], total: 0, page: 1, limit: 100, pendingCount: 0 } };
+  }
+  if (pathname === "/api/v1/admin/nodes") {
+    return { status: 200, body: { nodes: [], nodesOnline: 0, nodesTotal: 0, nodesFenced: 0, nodesWeighted: 0, fences: [], weights: {}, release: null, appVersion: "0.1.0", otaEnabled: false } };
+  }
+  if (pathname === "/api/v1/admin/broadcast") {
+    return { status: 200, body: { jobs: [] } };
+  }
   if (pathname.startsWith("/api/v1/square/personas/")) {
     const id = pathname.split("/").pop();
     const p = PERSONAS.find((x) => x.id === id) || PERSONAS[0];
@@ -273,7 +285,7 @@ function mockApi(pathname, query, mode) {
   return { status: 200, body: { ok: true } };
 }
 
-/** Grey placeholder standing in for the external QR image service. */
+/** Local SVG placeholder for bot login QR previews. */
 const QR_PLACEHOLDER_SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200">
   <rect width="200" height="200" fill="#e8e8ed"/>
   <rect x="20" y="20" width="48" height="48" fill="#1d1d1f"/>
@@ -285,26 +297,40 @@ const QR_PLACEHOLDER_SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="200" 
 // ── Static server ───────────────────────────────────────────────────
 const MIME = {
   ".html": "text/html; charset=utf-8",
-  ".js": "text/javascript",
-  ".css": "text/css",
+  ".js": "text/javascript; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".woff2": "font/woff2",
+  ".woff": "font/woff",
   ".jpg": "image/jpeg",
   ".jpeg": "image/jpeg",
   ".png": "image/png",
+  ".webp": "image/webp",
   ".svg": "image/svg+xml",
   ".ico": "image/x-icon",
-  ".json": "application/json",
+  ".json": "application/json; charset=utf-8",
+};
+
+const PAGE_ROUTES = {
+  "/": "/index.html",
+  "/app": "/app.html",
+  "/docs": "/docs.html",
+  "/admin": "/admin.html",
+  "/chatflow": "/chatflow.html",
 };
 
 function startServer() {
   const server = http.createServer(async (req, res) => {
     try {
       let p = new URL(req.url, `http://127.0.0.1:${PORT}`).pathname;
-      if (p === "/" || p === "/app") p = "/app.html";
-      if (p === "/admin") p = "/admin.html";
-      const file = path.join(PUBLIC_DIR, p.replace(/^\/+/, ""));
-      if (!file.startsWith(PUBLIC_DIR)) throw new Error("traversal");
+      if (PAGE_ROUTES[p]) p = PAGE_ROUTES[p];
+      const rel = decodeURIComponent(p).replace(/^\/+/, "");
+      const file = path.resolve(PUBLIC_DIR, rel);
+      if (file !== PUBLIC_DIR && !file.startsWith(PUBLIC_DIR + path.sep)) {
+        throw new Error("traversal");
+      }
       const data = await readFile(file);
-      res.writeHead(200, { "Content-Type": MIME[path.extname(file)] || "application/octet-stream" });
+      res.writeHead(200, { "Content-Type": MIME[path.extname(file).toLowerCase()] || "application/octet-stream" });
       res.end(data);
     } catch {
       res.writeHead(404, { "Content-Type": "application/json" });
@@ -333,14 +359,15 @@ async function newPage(browser, { viewport, theme, mode }) {
   }, theme);
   await context.route("**/api/v1/**", (route) => {
     const u = new URL(route.request().url());
+    if (/^\/api\/v1\/me\/bots\/login\/[^/]+\/qr\.svg$/.test(u.pathname)) {
+      route.fulfill({ status: 200, contentType: "image/svg+xml", body: QR_PLACEHOLDER_SVG });
+      return;
+    }
     const { status, body } = mockApi(u.pathname, u.searchParams, mode);
     route.fulfill({ status, contentType: "application/json", body: JSON.stringify(body) });
   });
-  // External QR image service → local placeholder; other external hosts → abort
-  await context.route(/^https?:\/\/api\.qrserver\.com\//, (route) =>
-    route.fulfill({ contentType: "image/svg+xml", body: QR_PLACEHOLDER_SVG }),
-  );
-  await context.route(/^https?:\/\/(?!127\.0\.0\.1|api\.qrserver\.com)/, (route) => route.abort());
+  // Abort all external hosts in offline preview mode
+  await context.route(/^https?:\/\/(?!127\.0\.0\.1)/, (route) => route.abort());
   const page = await context.newPage();
   return { context, page };
 }

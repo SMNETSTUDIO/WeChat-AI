@@ -8,6 +8,7 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="format-detection" content="telephone=no" />
+  <meta name="robots" content="noindex, nofollow" />
   <meta name="description" content="WeChat-AI 管理后台：用户、机器人、Token 用量、审计日志与人设治理。" />
   <meta property="og:title" content="WeChat-AI 管理后台" />
   <meta property="og:description" content="WeChat-AI 运维控制台" />
@@ -25,15 +26,8 @@
     type="image/svg+xml"
     href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%235e5ce6'/%3E%3Cstop offset='100%25' stop-color='%23bf5af2'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='14' fill='url(%23g)'/%3E%3Cg fill='none' stroke='%23fff' stroke-width='3.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='14' y='22' width='36' height='28' rx='8'/%3E%3Ccircle cx='26' cy='36' r='2.4' fill='%23fff' stroke='none'/%3E%3Ccircle cx='38' cy='36' r='2.4' fill='%23fff' stroke='none'/%3E%3Cpath d='M32 14v8M24 50v4M40 50v4M14 34h-4M54 34h-4'/%3E%3C/g%3E%3C/svg%3E"
   />
-  <!-- Bootstrap Icons (sidebar + UI glyphs) -->
-  <!-- Icon font: render-blocking cross-origin CSS that then chain-loads a woff2.
-       preconnect collapses the DNS+TLS round trips; media=print + onload takes it
-       off the critical path so first paint never waits on jsdelivr. -->
-  <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin />
-  <link rel="dns-prefetch" href="https://cdn.jsdelivr.net" />
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css"
-        media="print" onload="this.media='all';this.onload=null" />
-  <noscript><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css" /></noscript>
+  <link rel="stylesheet" href="/assets/wa-icons.css" />
+  <link rel="stylesheet" href="/assets/wa-shared.css" />
   <script>
     (function () {
       try {
@@ -41,9 +35,7 @@
         var t = localStorage.getItem(k);
         if (t === "system" || (t !== "light" && t !== "dark")) {
           t = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
-          if (localStorage.getItem(k) === "system") {
-            document.documentElement.setAttribute("data-theme-pref", "system");
-          }
+          document.documentElement.setAttribute("data-theme-pref", "system");
         }
         document.documentElement.setAttribute("data-theme", t);
       } catch (e) {
@@ -51,6 +43,7 @@
       }
     })();
   </script>
+  <script src="/assets/wa-shared.js"></script>
   <title>WeChat-AI 管理后台</title>
   <style>
     :root {
@@ -60,7 +53,7 @@
       --sidebar: rgba(250, 250, 252, 0.92);
       --text: #1d1d1f;
       --text-secondary: #6e6e73;
-      --text-tertiary: #86868b;
+      --text-tertiary: #636369;
       --separator: rgba(0, 0, 0, 0.08);
       --blue: #0071e3;
       --blue-hover: #0077ed;
@@ -68,6 +61,7 @@
       --green: #34c759;
       --green-soft: rgba(52, 199, 89, 0.12);
       --red: #ff3b30;
+      --red-text: #c92a22;
       --red-soft: rgba(255, 59, 48, 0.12);
       --orange: #ff9f0a;
       --orange-soft: rgba(255, 159, 10, 0.14);
@@ -104,8 +98,8 @@
       --safe-l: env(safe-area-inset-left, 0px);
       --safe-r: env(safe-area-inset-right, 0px);
       --surface-2: #f5f5f7;
-      --green-text: #1a7f37;
-      --orange-text: #b45309;
+      --green-text: #187930;
+      --orange-text: #a85500;
       --toast-err: rgba(255, 59, 48, 0.95);
       --focus-border: rgba(0, 113, 227, 0.55);
       --ring: var(--blue-soft);
@@ -139,7 +133,7 @@
       --sidebar: rgba(22, 22, 24, 0.92);
       --text: #f5f5f7;
       --text-secondary: #a1a1a6;
-      --text-tertiary: #6e6e73;
+      --text-tertiary: #98989f;
       --separator: rgba(255, 255, 255, 0.1);
       --blue: #0a84ff;
       --blue-hover: #409cff;
@@ -147,6 +141,7 @@
       --green: #30d158;
       --green-soft: rgba(48, 209, 88, 0.16);
       --red: #ff453a;
+      --red-text: #ff6961;
       --red-soft: rgba(255, 69, 58, 0.16);
       --orange: #ff9f0a;
       --orange-soft: rgba(255, 159, 10, 0.16);
@@ -163,7 +158,7 @@
       --focus-border: rgba(10, 132, 255, 0.65);
       --ring: var(--blue-soft);
       --scrim: rgba(0, 0, 0, 0.55);
-      --green-text: #30d158;
+      --green-text: #34d058;
       --orange-text: #ffb340;
       --theme-icon-sun: inline;
       --theme-icon-moon: none;
@@ -3689,18 +3684,27 @@
   </div>
 
   <div id="shell">
-    <nav class="sidebar" id="sidebar">
+    <nav class="sidebar" id="sidebar" aria-label="后台导航">
+      <style>
+        .sidebar-group-title{font-size:11px;font-weight:600;letter-spacing:.04em;color:var(--text-tertiary);padding:12px 12px 4px;user-select:none}
+        .sidebar-group-title:first-child{padding-top:4px}
+        @media(max-width:900px){.sidebar-group-title{display:none}}
+      </style>
+      <div class="sidebar-group-title">概览与监控</div>
       <button type="button" data-tab="dash" class="active"><i class="ico bi bi-speedometer2" aria-hidden="true"></i>仪表盘</button>
-      <button type="button" data-tab="workers"><i class="ico bi bi-hdd-stack" aria-hidden="true"></i>Workers</button>
-      <button type="button" data-tab="nodes"><i class="ico bi bi-diagram-3" aria-hidden="true"></i>节点</button>
       <button type="button" data-tab="usage"><i class="ico bi bi-graph-up" aria-hidden="true"></i>用量</button>
+      <button type="button" data-tab="stream"><i class="ico bi bi-broadcast" aria-hidden="true"></i>数据流</button>
+      <div class="sidebar-group-title">用户与机器人</div>
       <button type="button" data-tab="users"><i class="ico bi bi-people" aria-hidden="true"></i>用户</button>
       <button type="button" data-tab="bots"><i class="ico bi bi-robot" aria-hidden="true"></i>机器人</button>
       <button type="button" data-tab="broadcast"><i class="ico bi bi-megaphone" aria-hidden="true"></i>广播</button>
+      <div class="sidebar-group-title">内容与运营</div>
       <button type="button" data-tab="personas"><i class="ico bi bi-person-vcard" aria-hidden="true"></i>人设</button>
       <button type="button" data-tab="stickers"><i class="ico bi bi-emoji-smile" aria-hidden="true"></i>表情包</button>
       <button type="button" data-tab="audit"><i class="ico bi bi-clipboard-data" aria-hidden="true"></i>审计</button>
-      <button type="button" data-tab="stream"><i class="ico bi bi-broadcast" aria-hidden="true"></i>数据流</button>
+      <div class="sidebar-group-title">集群与系统</div>
+      <button type="button" data-tab="workers"><i class="ico bi bi-hdd-stack" aria-hidden="true"></i>Workers</button>
+      <button type="button" data-tab="nodes"><i class="ico bi bi-diagram-3" aria-hidden="true"></i>节点</button>
       <button type="button" data-tab="system"><i class="ico bi bi-gear" aria-hidden="true"></i>系统</button>
       <button type="button" data-tab="settings"><i class="ico bi bi-sliders2" aria-hidden="true"></i>设置</button>
     </nav>
@@ -3810,6 +3814,7 @@
             </table>
           </div>
           <div class="mobile-cards" id="pendingPeersCards"></div>
+          <div class="pager" id="pendingPeersPager" hidden></div>
         </div>
       </section>
 
@@ -3916,7 +3921,7 @@
             <input id="nodeQ" placeholder="过滤 ID / hostname / label / 版本…" autocomplete="off" />
             <span class="muted" id="nodeHint" style="font-size:12px"></span>
           </div>
-          <div class="table-wrap" style="margin-top:12px">
+          <div class="table-wrap table-desktop" style="margin-top:12px">
             <table>
               <thead>
                 <tr>
@@ -4406,6 +4411,7 @@
             </table>
           </div>
           <div class="mobile-cards" id="stickersCards"></div>
+          <div class="pager" id="stickersPager" hidden></div>
         </div>
       </section>
 
@@ -4443,6 +4449,7 @@
             </table>
           </div>
           <div class="mobile-cards" id="auditCards"></div>
+          <div class="pager" id="auditPager" hidden></div>
         </div>
       </section>
 
@@ -4673,7 +4680,7 @@
   <button type="button" class="fab-top glass-rim" id="fabTop" title="回到顶部" aria-label="回到顶部"><i class="bi bi-arrow-up" aria-hidden="true"></i></button>
   <button type="button" class="fab-refresh glass-rim" id="fabRefresh" title="刷新当前页" aria-label="刷新当前页"><i class="bi bi-arrow-clockwise" aria-hidden="true"></i></button>
   <div class="tab-progress" id="tabProgress" aria-hidden="true"><i id="tabProgressBar"></i></div>
-  <footer class="status-footer" id="statusFooter" aria-live="polite">
+  <footer class="status-footer" id="statusFooter">
     <button type="button" class="sf-item" id="sfRedisBtn" style="border:none;background:transparent;font:inherit;color:inherit;cursor:pointer;padding:0">
       <span class="sf-dot" id="sfRedis"></span><span id="sfRedisText">Redis —</span>
     </button>
@@ -4709,7 +4716,7 @@
       auditAction: "",
       auditActor: "",
       auditWindow: "all",
-      page: { users: 1, bots: 1, personas: 1 },
+      page: { users: 1, bots: 1, personas: 1, pendingPeers: 1, stickers: 1, audit: 1 },
       pageSize: 40,
       lastLoaded: {},
       recentErrors: [],
@@ -5496,14 +5503,18 @@
           : `共 ${n} 条`;
     }
     async function withBusy(btn, fn) {
+      if (window.WA && typeof WA.withBusy === "function") return WA.withBusy(btn, fn);
       if (!btn || btn.classList.contains("busy")) return;
-      const prev = btn.textContent;
+      const prevDisabled = Boolean(btn.disabled);
       btn.classList.add("busy");
+      btn.setAttribute("aria-busy", "true");
+      if ("disabled" in btn) btn.disabled = true;
       try {
-        await fn();
+        return await fn();
       } finally {
         btn.classList.remove("busy");
-        if (prev) btn.textContent = prev;
+        btn.removeAttribute("aria-busy");
+        if ("disabled" in btn) btn.disabled = prevDisabled;
       }
     }
     /** Calendar day in Asia/Shanghai (matches server dayKey). Avoid UTC toISOString().slice(0,10). */
@@ -5855,30 +5866,19 @@
       const labels = { light: "浅色", dark: "深色", system: "跟随系统" };
       toast("主题：" + (labels[themePref()] || themePref()));
     }
-    $("themeToggle").onclick = () => cycleTheme();
+    if (window.WA) {
+      WA.initThemeToggle("#themeToggle");
+    }
     try {
-      matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
-        if (themePref() === "system") applyTheme("system");
+      const syncMeta = () => {
+        const meta = $("themeColor");
+        if (meta) meta.setAttribute("content", currentTheme() === "dark" ? "#000000" : "#f5f5f7");
+      };
+      syncMeta();
+      new MutationObserver(syncMeta).observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ["data-theme"],
       });
-    } catch (_) {}
-    // restore system pref flag after boot script may have applied resolved theme
-    try {
-      if (localStorage.getItem(THEME_KEY) === "system") applyTheme("system");
-    } catch (_) {}
-    // Sync status-bar color + toggle title with the resolved theme (no pref write)
-    try {
-      const themeMeta = $("themeColor");
-      if (themeMeta) themeMeta.setAttribute("content", currentTheme() === "dark" ? "#000000" : "#f5f5f7");
-      const themeBtn = $("themeToggle");
-      if (themeBtn) {
-        const p = themePref();
-        themeBtn.title =
-          p === "system"
-            ? "主题：跟随系统（点击切换）"
-            : p === "dark"
-              ? "主题：深色（点击切换）"
-              : "主题：浅色（点击切换）";
-      }
     } catch (_) {}
 
     const PIN_KEY = "wa_admin_pinned_bots";
@@ -6071,7 +6071,9 @@
       }
       const data = payload.data;
       for (const [k, v] of Object.entries(data)) {
-        if (typeof v === "string") {
+        if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+        if (k !== "wa_theme" && !/^wa_admin_[a-z0-9_]{1,48}$/.test(k)) continue;
+        if (typeof v === "string" && v.length <= 4096) {
           try {
             localStorage.setItem(k, v);
           } catch (_) {}
@@ -6209,6 +6211,17 @@
       system: "系统",
       settings: "设置",
     };
+    const TAB_TTL_MS = 15_000;
+    const tabLoadedAt = Object.create(null);
+    const mobileMQ = typeof window.matchMedia === "function" ? window.matchMedia("(max-width: 860px)") : { matches: false };
+    function isMobileLayout() { return Boolean(mobileMQ.matches); }
+    if (typeof mobileMQ.addEventListener === "function") {
+      mobileMQ.addEventListener("change", () => {
+        if (state.loaded.dash) renderPendingPeers();
+        if (state.loaded.stickers) renderStickers();
+        if (state.loaded.audit) renderAudit();
+      });
+    }
     function switchTab(tab, pushHash, deepParams) {
       if (!TAB_IDS.includes(tab)) tab = "dash";
       if (tab === "nodes" && !state.isSuperAdmin) {
@@ -6249,7 +6262,7 @@
         localStorage.setItem("wa_admin_last_tab", tab);
       } catch (_) {}
       // scroll mobile sidebar active into view
-      const activeBtn = document.querySelector(`.sidebar button[data-tab="${tab}"]`);
+      const activeBtn = document.querySelector(`.sidebar button[data-tab="${CSS.escape(tab)}"]`);
       if (activeBtn && activeBtn.scrollIntoView) {
         activeBtn.scrollIntoView({ inline: "center", block: "nearest", behavior: "smooth" });
       }
@@ -6268,7 +6281,13 @@
         window.scrollTo(0, 0);
       } catch (_) {}
       const params = deepParams || (pushHash === false ? parseHash().params : {});
-      loadTab(tab)
+      const hasParams = params && Object.keys(params).length > 0;
+      const fresh = Date.now() - (tabLoadedAt[tab] || 0) < TAB_TTL_MS;
+      if (fresh && !hasParams) {
+        updateStaleBanner();
+        return;
+      }
+      loadTab(tab, hasParams)
         .then(() => {
           updateStaleBanner();
           return applyDeepLink(params);
@@ -6726,6 +6745,7 @@
     $("btnRefresh").onclick = (ev) => {
       const hard = !!(ev && (ev.shiftKey || ev.metaKey));
       state.loaded = {};
+      for (const k of Object.keys(tabLoadedAt)) delete tabLoadedAt[k];
       if (hard) {
         state.cache = {};
         state.usageRows = {
@@ -6737,7 +6757,7 @@
         state._personaSearch = null;
       }
       const active = document.querySelector(".sidebar button.active");
-      loadTab(active?.dataset.tab || "dash")
+      loadTab(active?.dataset.tab || "dash", true)
         .then(() => toast(hard ? "已强制刷新（清缓存）" : "已刷新"))
         .catch((e) => toast(e.message, true));
     };
@@ -6748,6 +6768,7 @@
     };
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
+        if (window.WA && WA.waModalStack && WA.waModalStack.top()) return;
         if ($("cmdk").classList.contains("show")) {
           closeCmdk();
           return;
@@ -6796,6 +6817,7 @@
       document.documentElement.classList.add("modal-open");
       document.body.style.overflow = "hidden";
       resetModalSheetTransform();
+      if (window.WA && WA.waModalStack) WA.waModalStack.push("admin_modal", closeModal);
     }
     function openModalHtml(title, desc, html) {
       $("modalTitle").textContent = title;
@@ -6811,6 +6833,7 @@
       document.documentElement.classList.add("modal-open");
       document.body.style.overflow = "hidden";
       resetModalSheetTransform();
+      if (window.WA && WA.waModalStack) WA.waModalStack.push("admin_modal", closeModal);
     }
     function resetModalSheetTransform() {
       const sheet = $("modal")?.querySelector(".modal");
@@ -6888,6 +6911,7 @@
       document.body.style.overflow = "";
       setModalCopy("");
       resetModalSheetTransform();
+      if (window.WA && WA.waModalStack) WA.waModalStack.pop("admin_modal");
       // strip entity deep-link params when closing detail
       const { tab, params } = parseHash();
       if (params.botId || params.userId || params.personaId) {
@@ -6898,7 +6922,7 @@
         setTabHash(tab, next, true);
       }
     }
-    /** Apple-style confirm; resolves true/false. Replaces window.confirm for destructive ops. */
+    /** Apple-style confirm; resolves true/false. Replaces native browser confirm dialog for destructive ops. */
     function confirmDialog(title, message, opts = {}) {
       const danger = !!opts.danger;
       const okText = opts.okText || "确认";
@@ -6938,25 +6962,31 @@
         if (typeInput) {
           typeInput.oninput = syncYes;
           typeInput.onkeydown = (e) => {
-            if (e.key === "Enter" && !yes.disabled) {
+            if (WA.isImeEnter(e) && !yes.disabled) {
               e.preventDefault();
               done(true);
             }
           };
         }
+        let settled = false;
         const done = (v) => {
+          if (settled) return;
+          settled = true;
           bd.remove();
           if (!$("modal")?.classList.contains("show")) {
             document.documentElement.classList.remove("modal-open");
           }
           document.removeEventListener("keydown", onKey);
+          if (window.WA && WA.waModalStack) WA.waModalStack.pop("admin_confirm");
           resolve(v);
         };
         const onKey = (e) => {
+          if (window.WA && WA.waModalStack && WA.waModalStack.top() !== "admin_confirm") return;
           if (e.key === "Escape") {
+            if (window.WA && WA.waModalStack) return;
             e.preventDefault();
             done(false);
-          } else if (e.key === "Enter" && !requireText) {
+          } else if (WA.isImeEnter(e) && !requireText) {
             e.preventDefault();
             done(true);
           }
@@ -6969,6 +6999,9 @@
           if (requireText && (typeInput?.value || "").trim() !== requireText) return;
           done(true);
         };
+        if (window.WA && WA.waModalStack) {
+          WA.waModalStack.push("admin_confirm", () => done(false));
+        }
         document.addEventListener("keydown", onKey);
         document.documentElement.classList.add("modal-open");
         document.body.appendChild(bd);
@@ -7163,7 +7196,7 @@
     }
     function setLastLoaded(tab) {
       state.lastLoaded[tab] = Date.now();
-      const el = document.querySelector(`#${tab} .page-meta`);
+      const el = document.querySelector(`#${CSS.escape(tab)} .page-meta`);
       if (el) {
         const iso = new Date(state.lastLoaded[tab]).toISOString();
         el.textContent = "更新于 " + fmtRel(iso) + " · " + fmtTime(iso);
@@ -7360,7 +7393,7 @@
         for (const tab of TAB_IDS) {
           const ts = state.lastLoaded[tab];
           if (!ts) continue;
-          const el = document.querySelector(`#${tab} .page-meta`);
+          const el = document.querySelector(`#${CSS.escape(tab)} .page-meta`);
           if (!el) continue;
           const iso = new Date(ts).toISOString();
           el.textContent = "更新于 " + fmtRel(iso) + " · " + fmtTime(iso);
@@ -7475,11 +7508,13 @@
       $("cmdkInput").value = "";
       cmdkIndex = 0;
       renderCmdk();
+      if (window.WA && WA.waModalStack) WA.waModalStack.push("admin_cmdk", closeCmdk);
       setTimeout(() => $("cmdkInput").focus(), 10);
       ensureCmdkData().then(() => renderCmdk());
     }
     function closeCmdk() {
       $("cmdk").classList.remove("show");
+      if (window.WA && WA.waModalStack) WA.waModalStack.pop("admin_cmdk");
     }
     function buildCmdItems() {
       const items = CMD_ITEMS.slice().filter((it) => {
@@ -7669,10 +7704,10 @@
         e.preventDefault();
         cmdkIndex = Math.max(0, cmdkIndex - 1);
         renderCmdk();
-      } else if (e.key === "Enter") {
+      } else if (WA.isImeEnter(e)) {
         e.preventDefault();
         if (cmdkFiltered[cmdkIndex]) runCmd(cmdkFiltered[cmdkIndex].id);
-      } else if (e.key === "Escape") {
+      } else if (e.key === "Escape" && (!window.WA || !WA.waModalStack || WA.waModalStack.top() === "admin_cmdk")) {
         e.preventDefault();
         closeCmdk();
       }
@@ -7738,7 +7773,7 @@
       // [ ] page prev/next on list tabs
       if (e.key === "[" || e.key === "]") {
         const tab = activeTabId();
-        const map = { users: "users", bots: "bots", personas: "personas" };
+        const map = { users: "users", bots: "bots", personas: "personas", stickers: "stickers", audit: "audit" };
         const key = map[tab];
         if (!key) return;
         e.preventDefault();
@@ -7747,6 +7782,8 @@
         if (tab === "users") renderUsers();
         if (tab === "bots") renderBots();
         if (tab === "personas") renderPersonas();
+        if (tab === "stickers") renderStickers();
+        if (tab === "audit") renderAudit();
         return;
       }
       if (e.key === "e" || e.key === "E") {
@@ -7843,36 +7880,45 @@
       const rd = $("sfRedis");
       const rt = $("sfRedisText");
       if (rd && rt) {
-        rd.className = "sf-dot " + (redisOk === true ? "ok" : redisOk === false ? "bad" : "");
-        rt.textContent = redisOk === true ? "Redis OK" : redisOk === false ? "Redis 异常" : "Redis —";
+        const nextRdCls = "sf-dot " + (redisOk === true ? "ok" : redisOk === false ? "bad" : "");
+        const nextRdTxt = redisOk === true ? "Redis OK" : redisOk === false ? "Redis 异常" : "Redis —";
+        if (rd.className !== nextRdCls) rd.className = nextRdCls;
+        if (rt.textContent !== nextRdTxt) rt.textContent = nextRdTxt;
       }
       const wd = $("sfWorker");
       const wt = $("sfWorkerText");
       if (wd && wt) {
         const n = Array.isArray(workers) ? workers.length : 0;
+        let nextWdCls;
+        let nextWdTxt;
         if (workerEnabled === false) {
-          wd.className = "sf-dot warn";
-          wt.textContent = "Worker 关";
+          nextWdCls = "sf-dot warn";
+          nextWdTxt = "Worker 关";
         } else if (n > 0) {
-          wd.className = "sf-dot ok";
-          wt.textContent = `${n} Worker`;
+          nextWdCls = "sf-dot ok";
+          nextWdTxt = `${n} Worker`;
         } else {
-          wd.className = "sf-dot warn";
-          wt.textContent = "0 Worker";
+          nextWdCls = "sf-dot warn";
+          nextWdTxt = "0 Worker";
         }
+        if (wd.className !== nextWdCls) wd.className = nextWdCls;
+        if (wt.textContent !== nextWdTxt) wt.textContent = nextWdTxt;
       }
       const pd = $("sfPending");
       const pt = $("sfPendingText");
       if (pd && pt) {
         const u = Number(unap || 0);
-        pd.className = "sf-dot " + (u > 0 ? "warn" : "ok");
-        pt.textContent = u > 0 ? `待批 ${u}` : "无待批";
+        const nextPdCls = "sf-dot " + (u > 0 ? "warn" : "ok");
+        const nextPdTxt = u > 0 ? `待批 ${u}` : "无待批";
+        if (pd.className !== nextPdCls) pd.className = nextPdCls;
+        if (pt.textContent !== nextPdTxt) pt.textContent = nextPdTxt;
       }
       const clock = $("sfClock");
       if (clock) {
         const now = new Date();
         const p2 = (x) => String(x).padStart(2, "0");
-        clock.textContent = `${p2(now.getHours())}:${p2(now.getMinutes())}:${p2(now.getSeconds())}`;
+        const nextClock = `${p2(now.getHours())}:${p2(now.getMinutes())}:${p2(now.getSeconds())}`;
+        if (clock.textContent !== nextClock) clock.textContent = nextClock;
       }
       if (
         state.lastLatencyMs != null &&
@@ -7881,11 +7927,16 @@
         setApiLatency(state.lastLatencyMs);
       }
     }
-    let footerTimer = setInterval(() => {
-      if (!document.hidden) updateStatusFooter();
-    }, 1000);
+    let footerTimer = null;
+    function startFooterTimer() {
+      if (footerTimer) return;
+      updateStatusFooter();
+      footerTimer = setInterval(() => {
+        if (!document.hidden) updateStatusFooter();
+      }, 1000);
+    }
     document.addEventListener("visibilitychange", () => {
-      if (!document.hidden) updateStatusFooter();
+      if (!document.hidden && footerTimer) updateStatusFooter();
     });
     $("sfRedisBtn").onclick = () => switchTab("system");
     $("sfWorkerBtn").onclick = () => switchTab("workers");
@@ -8255,6 +8306,7 @@
         };
         $("shell").classList.add("show");
         $("statusFooter")?.classList.add("show");
+        startFooterTimer();
         $("usageDay").value = todayStr();
         setupDashAuto();
         setupWorkersPage();
@@ -8417,23 +8469,27 @@
       sec?.querySelector(".err-box")?.remove();
     }
 
-    async function loadTab(tab) {
+    async function loadTab(tab, force) {
       try {
         clearTabError(tab);
-        if (tab === "dash") return await loadDash(true);
-        if (tab === "workers") return await loadWorkers(true);
-        if (tab === "nodes") return await loadNodes(true);
-        if (tab === "usage") return await loadUsage(true);
-        // list tabs: when cached, paint instantly and refresh in background ("refresh")
-        if (tab === "users") return await loadUsers(state.loaded.users ? "refresh" : true);
-        if (tab === "bots") return await loadBots(state.loaded.bots ? "refresh" : true);
-        if (tab === "broadcast") return await loadBroadcast(true);
-        if (tab === "personas") return await loadPersonas(state.loaded.personas ? "refresh" : true);
-        if (tab === "stickers") return await loadStickers(state.loaded.stickers ? "refresh" : true);
-        if (tab === "audit") return await loadAudit(true);
-        if (tab === "stream") return await loadStream(true);
-        if (tab === "system") return await loadSystem(true);
-        if (tab === "settings") return await loadSettings(true);
+        const listMode = (loaded) => (loaded ? (force ? true : "refresh") : true);
+        let res;
+        if (tab === "dash") res = await loadDash(true);
+        else if (tab === "workers") res = await loadWorkers(true);
+        else if (tab === "nodes") res = await loadNodes(true);
+        else if (tab === "usage") res = await loadUsage(true);
+        // list tabs: when cached, paint instantly and refresh in background ("refresh") unless forced
+        else if (tab === "users") res = await loadUsers(listMode(state.loaded.users));
+        else if (tab === "bots") res = await loadBots(listMode(state.loaded.bots));
+        else if (tab === "broadcast") res = await loadBroadcast(true);
+        else if (tab === "personas") res = await loadPersonas(listMode(state.loaded.personas));
+        else if (tab === "stickers") res = await loadStickers(listMode(state.loaded.stickers));
+        else if (tab === "audit") res = await loadAudit(true);
+        else if (tab === "stream") res = await loadStream(true);
+        else if (tab === "system") res = await loadSystem(true);
+        else if (tab === "settings") res = await loadSettings(true);
+        tabLoadedAt[tab] = Date.now();
+        return res;
       } catch (e) {
         showTabError(tab, e);
         toast((e && e.message) || "加载失败，请重试", true);
@@ -8866,9 +8922,11 @@
         );
       }
       if (
-        !window.confirm(
-          `发布 OTA 通道版本？\n\n版本：${version}\n文件数：${files.length}\n\n将上传到 Redis 并设为当前通道，之后可对节点点「更新」。`,
-        )
+        !(await WA.waConfirm({
+          title: "发布 OTA 通道版本",
+          message: `版本：${version}\n文件数：${files.length}\n\n将上传到 Redis 并设为当前通道，之后可对节点点「更新」。`,
+          okText: "发布",
+        }))
       ) {
         setStatus("", false);
         return;
@@ -8925,9 +8983,11 @@
         (state.cache.nodes || []).find((n) => n.id === workerId)?.update?.desiredVersion ||
         "";
       if (
-        !window.confirm(
-          `对节点执行 OTA 更新？\n\n${workerId}\n目标版本：${desired || "通道当前"}\n\n将按文件差异同步源码并自动重启进程；bot 租约会短暂释放并由舰队其他节点接管。`,
-        )
+        !(await WA.waConfirm({
+          title: "节点 OTA 更新",
+          message: `${workerId}\n目标版本：${desired || "通道当前"}\n\n将按文件差异同步源码并自动重启进程；bot 租约会短暂释放并由舰队其他节点接管。`,
+          okText: "执行更新",
+        }))
       ) {
         return;
       }
@@ -8955,9 +9015,12 @@
       }
       const n = (state.cache.nodes || []).filter((x) => x.update?.outdated && x.online).length;
       if (
-        !window.confirm(
-          `批量 OTA 更新所有落后节点？\n\n目标版本：${desired}\n当前落后在线约 ${n} 个\n\n各节点将依次/并行应用补丁并重启。`,
-        )
+        !(await WA.waConfirm({
+          title: "批量 OTA 更新",
+          message: `目标版本：${desired}\n当前落后在线约 ${n} 个\n\n各节点将依次/并行应用补丁并重启。`,
+          danger: true,
+          okText: "批量更新",
+        }))
       ) {
         return;
       }
@@ -9185,11 +9248,14 @@
     async function pruneNodeWeights() {
       const ttl = Number(state.cache.nodesPayload?.weightTtlSec || 0);
       if (
-        !window.confirm(
-          "立即清理失效权重？\n\n权重本来会在节点消失 " +
+        !(await WA.waConfirm({
+          title: "清理失效节点权重",
+          message:
+            "权重本来会在节点消失 " +
             (ttl ? fmtDurationShort(ttl) : "一段时间") +
             " 后自动删除，这里跳过宽限期立即清理。\n\n将删除所有已无心跳且未被封锁的节点的权重记录。\n在线节点与已封锁节点的设置不受影响。",
-        )
+          okText: "立即清理",
+        }))
       ) {
         return;
       }
@@ -9210,10 +9276,13 @@
 
     async function forceOfflineNode(workerId) {
       if (!workerId) return;
-      const reason = window.prompt(
-        `强制下线节点？\n\n${workerId}\n\n将释放其全部 bot 租约，并阻止该 WORKER_ID 再认领（可稍后「解除下线」；约 1 分钟后封锁自动过期并移出列表）。\n可选填写原因：`,
-        "admin force offline",
-      );
+      const reason = await WA.waPrompt({
+        title: "强制下线节点",
+        message: `${workerId}\n\n将释放其全部 bot 租约，并阻止该 WORKER_ID 再认领（可稍后「解除下线」；约 1 分钟后封锁自动过期并移出列表）。\n可选填写原因：`,
+        defaultValue: "admin force offline",
+        danger: true,
+        okText: "强制下线",
+      });
       if (reason === null) return;
       try {
         const r = await api(
@@ -9233,7 +9302,13 @@
 
     async function clearNodeFence(workerId) {
       if (!workerId) return;
-      if (!window.confirm(`解除节点封锁？\n\n${workerId}\n\n该进程将重新加入舰队并认领 bot。`)) {
+      if (
+        !(await WA.waConfirm({
+          title: "解除节点封锁",
+          message: `${workerId}\n\n该进程将重新加入舰队并认领 bot。`,
+          okText: "解除封锁",
+        }))
+      ) {
         return;
       }
       try {
@@ -9379,8 +9454,8 @@
       state.loaded.dash = true;
       state.lastLoaded.dash = Date.now();
       $("dashUpdated").textContent = "更新于 " + fmtRel(new Date().toISOString());
-      // warm bots list for pin labels if empty
-      if (!state.bots.length) {
+      // warm bots list for pin labels only when pins exist
+      if (!state.bots.length && ((state.pinnedBots && state.pinnedBots.length) || loadPins().length)) {
         api("/api/v1/admin/bots")
           .then((r) => {
             state.bots = r.bots || [];
@@ -9854,11 +9929,13 @@
     }
     function renderPendingPeers() {
       const all = state.pendingPeers || [];
-      const list = getFilteredPendingPeers();
+      const fullList = getFilteredPendingPeers();
+      const info = paginate(fullList, "pendingPeers");
+      const list = info.slice;
       $("peersApproveAll").disabled = all.length === 0;
       $("peersApproveAll").textContent =
         all.length > 0 ? `全部批准 (${all.length})` : "全部批准";
-      resultHint("peersHint", list.length, all.length);
+      resultHint("peersHint", fullList.length, all.length);
       const psum = $("peersSummary");
       if (psum) {
         if (!all.length) {
@@ -9866,57 +9943,64 @@
           psum.hidden = true;
           psum.innerHTML = "";
         } else {
-          const bots = new Set(list.map((p) => p.botAccountId).filter(Boolean));
-          const owners = new Set(list.map((p) => p.ownerUserId).filter(Boolean));
+          const bots = new Set(fullList.map((p) => p.botAccountId).filter(Boolean));
+          const owners = new Set(fullList.map((p) => p.ownerUserId).filter(Boolean));
           psum.hidden = false;
-          psum.innerHTML = `当前筛选 <strong>${list.length}</strong> / 全站待批 <strong>${all.length}</strong>
+          psum.innerHTML = `当前筛选 <strong>${fullList.length}</strong> / 全站待批 <strong>${all.length}</strong>
             · 涉及机器人 <strong>${bots.size}</strong>
             · 涉及所有者 <strong>${owners.size}</strong>`;
         }
       }
-      const empty = `<tr><td colspan="4" class="empty">${
-        all.length ? "无匹配待批" : "没有待批准私聊 🎉"
-      }</td></tr>`;
-      $("pendingPeersBody").innerHTML =
-        list
-          .map(
-            (p) => `<tr>
-              <td><code>${esc(p.peerId)}</code> ${copyBtn(p.peerId)}</td>
-              <td>
-                <button type="button" class="linkish" data-peer-bot="${esc(p.botAccountId)}"><strong>${esc(p.botName)}</strong></button>
-                <div class="muted" style="font-size:11px"><code>${esc(p.botAccountId)}</code></div>
-              </td>
-              <td>${
-                p.ownerUserId
-                  ? `<button type="button" class="linkish" data-peer-owner="${esc(p.ownerUserId)}">${esc(p.ownerUsername || p.ownerUserId)}</button>`
-                  : "—"
-              }</td>
-              <td class="row-actions">
-                <button class="btn btn-primary btn-sm" type="button" data-appr="${esc(p.botAccountId)}|${esc(p.peerId)}">批准</button>
-                <button class="btn btn-ghost btn-sm" type="button" data-peer-bot="${esc(p.botAccountId)}">详情</button>
-              </td>
-            </tr>`,
-          )
-          .join("") || empty;
+      const isMobile = isMobileLayout();
+      if (isMobile) {
+        $("pendingPeersBody").innerHTML = "";
+        $("pendingPeersCards").innerHTML =
+          list
+            .map(
+              (p) => `<article class="mcard">
+                <p class="m-title">${esc(p.botName)}</p>
+                <p class="m-meta">Peer <code>${esc(p.peerId)}</code><br/>Owner ${esc(p.ownerUsername || p.ownerUserId || "—")}${p.createdAt ? ` · ${fmtRel(p.createdAt)}` : ""}</p>
+                <div class="row-actions">
+                  <button class="btn btn-primary btn-sm" type="button" data-appr="${esc(p.botAccountId)}|${esc(p.peerId)}">批准</button>
+                  <button class="btn btn-ghost btn-sm" type="button" data-peer-bot="${esc(p.botAccountId)}">机器人</button>
+                  ${p.ownerUserId ? `<button class="btn btn-ghost btn-sm" type="button" data-peer-owner="${esc(p.ownerUserId)}">所有者</button>` : ""}
+                  <button class="btn btn-secondary btn-sm" type="button" data-copy="${esc(p.peerId)}">复制 Peer</button>
+                </div>
+              </article>`,
+            )
+            .join("") ||
+          `<div class="empty">${all.length ? "无匹配待批" : "没有待批准私聊"}</div>`;
+      } else {
+        $("pendingPeersCards").innerHTML = "";
+        const empty = `<tr><td colspan="4" class="empty">${
+          all.length ? "无匹配待批" : "没有待批准私聊 🎉"
+        }</td></tr>`;
+        $("pendingPeersBody").innerHTML =
+          list
+            .map(
+              (p) => `<tr>
+                <td><code>${esc(p.peerId)}</code> ${copyBtn(p.peerId)}</td>
+                <td>
+                  <button type="button" class="linkish" data-peer-bot="${esc(p.botAccountId)}"><strong>${esc(p.botName)}</strong></button>
+                  <div class="muted" style="font-size:11px"><code>${esc(p.botAccountId)}</code></div>
+                </td>
+                <td>${
+                  p.ownerUserId
+                    ? `<button type="button" class="linkish" data-peer-owner="${esc(p.ownerUserId)}">${esc(p.ownerUsername || p.ownerUserId)}</button>`
+                    : "—"
+                }</td>
+                <td class="row-actions">
+                  <button class="btn btn-primary btn-sm" type="button" data-appr="${esc(p.botAccountId)}|${esc(p.peerId)}">批准</button>
+                  <button class="btn btn-ghost btn-sm" type="button" data-peer-bot="${esc(p.botAccountId)}">详情</button>
+                </td>
+              </tr>`,
+            )
+            .join("") || empty;
+      }
+      renderPager("pendingPeersPager", "pendingPeers", info, () => renderPendingPeers());
 
-      $("pendingPeersCards").innerHTML =
-        list
-          .map(
-            (p) => `<article class="mcard">
-              <p class="m-title">${esc(p.botName)}</p>
-              <p class="m-meta">Peer <code>${esc(p.peerId)}</code><br/>Owner ${esc(p.ownerUsername || p.ownerUserId || "—")}${p.createdAt ? ` · ${fmtRel(p.createdAt)}` : ""}</p>
-              <div class="row-actions">
-                <button class="btn btn-primary btn-sm" type="button" data-appr="${esc(p.botAccountId)}|${esc(p.peerId)}">批准</button>
-                <button class="btn btn-ghost btn-sm" type="button" data-peer-bot="${esc(p.botAccountId)}">机器人</button>
-                ${p.ownerUserId ? `<button class="btn btn-ghost btn-sm" type="button" data-peer-owner="${esc(p.ownerUserId)}">所有者</button>` : ""}
-                <button class="btn btn-secondary btn-sm" type="button" data-copy="${esc(p.peerId)}">复制 Peer</button>
-              </div>
-            </article>`,
-          )
-          .join("") ||
-        `<div class="empty">${all.length ? "无匹配待批" : "没有待批准私聊"}</div>`;
-
-      document.querySelectorAll("#pendingPeers [data-appr], #pendingPeersCards [data-appr]").forEach((btn) => {
+      const activeContainer = isMobile ? $("pendingPeersCards") : $("pendingPeersBody");
+      activeContainer?.querySelectorAll("[data-appr]").forEach((btn) => {
         btn.onclick = async () => {
           const [botAccountId, peerId] = btn.dataset.appr.split("|");
           try {
@@ -9933,20 +10017,19 @@
           }
         };
       });
-      document.querySelectorAll("#pendingPeers [data-peer-bot], #pendingPeersCards [data-peer-bot]").forEach((btn) => {
+      activeContainer?.querySelectorAll("[data-peer-bot]").forEach((btn) => {
         btn.onclick = () => {
           switchTab("bots");
           openBotDetail(btn.dataset.peerBot);
         };
       });
-      document.querySelectorAll("#pendingPeers [data-peer-owner], #pendingPeersCards [data-peer-owner]").forEach((btn) => {
+      activeContainer?.querySelectorAll("[data-peer-owner]").forEach((btn) => {
         btn.onclick = () => {
           switchTab("users");
           openUserDetail(btn.dataset.peerOwner);
         };
       });
-      bindCopy($("pendingPeersBody"));
-      bindCopy($("pendingPeersCards"));
+      if (activeContainer) bindCopy(activeContainer);
     }
     async function loadPendingPeers() {
       try {
@@ -9956,14 +10039,18 @@
       } catch (e) {
         state.pendingPeers = [];
         renderPendingPeers();
-        $("pendingPeersBody").innerHTML =
-          `<tr><td colspan="4" class="empty">${esc(e.message)}</td></tr>`;
-        $("pendingPeersCards").innerHTML = `<div class="empty">${esc(e.message)}</div>`;
+        if (isMobileLayout()) {
+          $("pendingPeersCards").innerHTML = `<div class="empty">${esc(e.message)}</div>`;
+        } else {
+          $("pendingPeersBody").innerHTML =
+            `<tr><td colspan="4" class="empty">${esc(e.message)}</td></tr>`;
+        }
       }
     }
     if ($("peerQ")) {
       $("peerQ").oninput = debounce(() => {
         syncSearchClear("peerQ");
+        state.page.pendingPeers = 1;
         renderPendingPeers();
       }, 160);
     }
@@ -10053,34 +10140,35 @@
       approvePeerList(getFilteredPendingPeers(), "批准筛选结果").catch((e) =>
         toast(e.message, true),
       );
-    $("peersApproveAll").onclick = async () => {
-      const n = (state.pendingPeers || []).length;
-      // Prefer bulk API for full list (faster / one audit)
-      const q = ($("peerQ")?.value || "").trim();
-      if (q) {
-        await approvePeerList(getFilteredPendingPeers(), "批准筛选结果");
-        return;
-      }
-      const ok = await confirmDialog(
-        "全部批准私聊",
-        n ? `将批准全部 ${n} 个待批 peer。` : "批准全部未批准私聊？",
-        { okText: "全部批准" },
-      );
-      if (!ok) return;
-      try {
-        const r = await api("/api/v1/admin/peers/approve-all", {
-          method: "POST",
-          body: {},
-        });
-        toast(`已批准 ${r.approved || 0} 个`);
-        logOp("全部批准私聊", `${r.approved || 0} 个`);
-        state.loaded.dash = false;
-        state.loaded.bots = false;
-        await loadDash(true);
-      } catch (e) {
-        toast(e.message, true);
-      }
-    };
+    $("peersApproveAll").onclick = () =>
+      withBusy($("peersApproveAll"), async () => {
+        const n = (state.pendingPeers || []).length;
+        // Prefer bulk API for full list (faster / one audit)
+        const q = ($("peerQ")?.value || "").trim();
+        if (q) {
+          await approvePeerList(getFilteredPendingPeers(), "批准筛选结果");
+          return;
+        }
+        const ok = await confirmDialog(
+          "全部批准私聊",
+          n ? `将批准全部 ${n} 个待批 peer。` : "批准全部未批准私聊？",
+          { okText: "全部批准" },
+        );
+        if (!ok) return;
+        try {
+          const r = await api("/api/v1/admin/peers/approve-all", {
+            method: "POST",
+            body: {},
+          });
+          toast(`已批准 ${r.approved || 0} 个`);
+          logOp("全部批准私聊", `${r.approved || 0} 个`);
+          state.loaded.dash = false;
+          state.loaded.bots = false;
+          await loadDash(true);
+        } catch (e) {
+          toast(e.message, true);
+        }
+      });
 
     function downloadBlob(filename, text, mime) {
       // UTF-8 BOM so Excel opens Chinese CSV correctly
@@ -10096,9 +10184,7 @@
     }
 
     function csvEscape(v) {
-      const s = String(v ?? "");
-      if (/[",\n]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
-      return s;
+      return window.WA ? WA.csvEscape(v) : String(v ?? "");
     }
 
     async function loadUsage(force) {
@@ -10245,7 +10331,7 @@
     if ($("usageTopN")) {
       try {
         const tn = localStorage.getItem("wa_admin_usage_topn");
-        if (tn != null && $("usageTopN").querySelector(`option[value="${tn}"]`)) {
+        if (tn != null && $("usageTopN").querySelector(`option[value="${CSS.escape(String(tn))}"]`)) {
           $("usageTopN").value = tn;
         }
       } catch (_) {}
@@ -10514,10 +10600,12 @@
         if (u.isAdmin) return '<span class="badge ok">管理员</span>';
         return '<span class="muted">用户</span>';
       };
-      const avatar = (u) =>
-        u.avatarUrl
-          ? `<img class="avatar-sm" src="${esc(u.avatarUrl)}" alt="" loading="lazy" referrerpolicy="no-referrer" />`
+      const avatar = (u) => {
+        const safeAv = u.avatarUrl ? WA.safeMediaUrl(u.avatarUrl) : "";
+        return safeAv
+          ? `<img class="avatar-sm" src="${esc(safeAv)}" alt="" loading="lazy" referrerpolicy="no-referrer" />`
           : `<span class="avatar-sm" style="display:inline-grid;place-items:center;font-size:12px;font-weight:600;color:var(--text-secondary)">${esc((u.name || u.username || "?").slice(0, 1).toUpperCase())}</span>`;
+      };
       $("usersBody").innerHTML =
         list
           .map(
@@ -10570,7 +10658,7 @@
       document.querySelectorAll("[data-user-ban]").forEach((btn) => {
         btn.onclick = async () => {
           const id = btn.dataset.userBan;
-          const reason = window.prompt("封禁原因（可选）", "") ?? null;
+          const reason = await WA.waPrompt({ title: "封禁原因", message: "封禁原因（可选）", defaultValue: "" });
           if (reason === null) return;
           const ok = await confirmDialog(
             "封禁用户",
@@ -10612,10 +10700,13 @@
       document.querySelectorAll("[data-user-del]").forEach((btn) => {
         btn.onclick = async () => {
           const [id, username] = (btn.dataset.userDel || "").split("|");
-          const typed = window.prompt(
-            `危险操作：删除用户将移除其全部机器人。请输入用户名 ${username} 确认：`,
-            "",
-          );
+          const typed = await WA.waPrompt({
+            title: "删除用户",
+            message: `危险操作：删除用户将移除其全部机器人。请输入用户名 ${username} 确认：`,
+            defaultValue: "",
+            danger: true,
+            okText: "确认删除",
+          });
           if (typed === null) return;
           if ((typed || "").trim().toLowerCase() !== String(username).toLowerCase()) {
             toast("用户名不匹配，已取消", true);
@@ -10671,7 +10762,7 @@
       renderUsers();
     }, 180);
     $("userQ").addEventListener("keydown", (e) => {
-      if (e.key === "Enter") {
+      if (WA.isImeEnter(e)) {
         pushSearchHist("user", $("userQ").value);
       }
     });
@@ -10735,7 +10826,7 @@
       copyText(url);
       toast("已复制用户筛选深链");
     });
-    $("usersSavePreset")?.addEventListener("click", () => {
+    $("usersSavePreset")?.addEventListener("click", async () => {
       const filter = state.userFilter || "all";
       const q = ($("userQ")?.value || "").trim();
       const minTrust = ($("userMinTrust")?.value || "").trim();
@@ -10743,7 +10834,7 @@
         (filter !== "all" ? filter : "全部") +
         (minTrust ? ` TL≥${minTrust}` : "") +
         (q ? ` · ${q.slice(0, 12)}` : "");
-      const name = window.prompt("用户视图名称", defaultName);
+      const name = await WA.waPrompt({ title: "保存用户视图", message: "用户视图名称", defaultValue: defaultName });
       if (name == null) return;
       const trimmed = String(name).trim().slice(0, 32);
       if (!trimmed) {
@@ -10759,7 +10850,7 @@
     if ($("pageSizeSel")) {
       try {
         const ps = localStorage.getItem("wa_admin_page_size");
-        if (ps && $("pageSizeSel").querySelector(`option[value="${ps}"]`)) {
+        if (ps && $("pageSizeSel").querySelector(`option[value="${CSS.escape(String(ps))}"]`)) {
           $("pageSizeSel").value = ps;
           state.pageSize = Number(ps) || 40;
         }
@@ -10769,12 +10860,18 @@
         state.page.users = 1;
         state.page.bots = 1;
         state.page.personas = 1;
+        state.page.pendingPeers = 1;
+        state.page.stickers = 1;
+        state.page.audit = 1;
         try {
           localStorage.setItem("wa_admin_page_size", String(state.pageSize));
         } catch (_) {}
         if (state.loaded.users) renderUsers();
         if (state.loaded.bots) renderBots();
         if (state.loaded.personas) renderPersonas();
+        if (state.loaded.dash) renderPendingPeers();
+        if (state.loaded.stickers) renderStickers();
+        if (state.loaded.audit) renderAudit();
         toast(`每页 ${state.pageSize} 条`);
       };
     }
@@ -11272,7 +11369,7 @@
       renderBots();
     }, 180);
     $("botQ").addEventListener("keydown", (e) => {
-      if (e.key === "Enter") pushSearchHist("bot", $("botQ").value);
+      if (WA.isImeEnter(e)) pushSearchHist("bot", $("botQ").value);
     });
     $("botQ").addEventListener("blur", () => {
       pushSearchHist("bot", $("botQ").value);
@@ -11484,7 +11581,7 @@
       const q = ($("botQ")?.value || "").trim();
       const defaultName =
         (filter !== "all" ? filter : "全部") + (q ? ` · ${q.slice(0, 12)}` : "");
-      const name = window.prompt("视图名称", defaultName);
+      const name = await WA.waPrompt({ title: "保存机器人视图", message: "视图名称", defaultValue: defaultName });
       if (name == null) return;
       const trimmed = String(name).trim().slice(0, 32);
       if (!trimmed) {
@@ -12084,11 +12181,13 @@
       return `<span class="badge ok">通过</span>`;
     }
     function renderStickers() {
-      const list = getFilteredStickers();
+      const fullList = getFilteredStickers();
+      const info = paginate(fullList, "stickers");
+      const list = info.slice;
       const meta = $("stickersMeta");
       if (meta) {
         meta.textContent =
-          `待审 ${state.stickerPendingCount || 0} · 本页 ${list.length} · 共加载 ${(state.stickers || []).length}`;
+          `待审 ${state.stickerPendingCount || 0} · 本页 ${fullList.length} · 共加载 ${(state.stickers || []).length}`;
       }
       const sum = $("stickersSummary");
       if (sum) {
@@ -12098,13 +12197,19 @@
       }
       const body = $("stickersBody");
       const cards = $("stickersCards");
-      if (!list.length) {
+      const isMobile = isMobileLayout();
+      if (!fullList.length) {
         if (body) {
-          body.innerHTML =
-            `<tr><td colspan="7" class="muted" style="text-align:center;padding:28px">暂无表情包</td></tr>`;
+          body.innerHTML = isMobile
+            ? ""
+            : `<tr><td colspan="7" class="muted" style="text-align:center;padding:28px">暂无表情包</td></tr>`;
         }
-        if (cards)
-          cards.innerHTML = `<div class="muted" style="padding:16px">暂无表情包</div>`;
+        if (cards) {
+          cards.innerHTML = isMobile
+            ? `<div class="muted" style="padding:16px">暂无表情包</div>`
+            : "";
+        }
+        renderPager("stickersPager", "stickers", info, () => renderStickers());
         return;
       }
       const actionsHtml = (s) => {
@@ -12121,7 +12226,8 @@
         a += `<button class="btn btn-danger btn-sm" type="button" data-s-del="${esc(s.id)}">删除</button>`;
         return a;
       };
-      if (body) {
+      if (!isMobile && body) {
+        if (cards) cards.innerHTML = "";
         body.innerHTML = list
           .map((s) => {
             const tags = (s.tags || [])
@@ -12144,8 +12250,8 @@
             </tr>`;
           })
           .join("");
-      }
-      if (cards) {
+      } else if (isMobile && cards) {
+        if (body) body.innerHTML = "";
         cards.innerHTML = list
           .map((s) => {
             return `<div class="m-card">
@@ -12163,13 +12269,15 @@
           })
           .join("");
       }
-      document.querySelectorAll("[data-s-edit]").forEach((btn) => {
+      renderPager("stickersPager", "stickers", info, () => renderStickers());
+      const activeContainer = isMobile ? cards : body;
+      activeContainer?.querySelectorAll("[data-s-edit]").forEach((btn) => {
         btn.onclick = () => {
           const s = state.stickers.find((x) => x.id === btn.dataset.sEdit);
           if (s) fillStickerForm(s);
         };
       });
-      document.querySelectorAll("[data-s-approve]").forEach((btn) => {
+      activeContainer?.querySelectorAll("[data-s-approve]").forEach((btn) => {
         btn.onclick = async () => {
           try {
             await api(
@@ -12185,9 +12293,10 @@
           }
         };
       });
-      document.querySelectorAll("[data-s-reject]").forEach((btn) => {
+      activeContainer?.querySelectorAll("[data-s-reject]").forEach((btn) => {
         btn.onclick = async () => {
-          const reason = prompt("拒绝原因（可选）") || "";
+          const reason = await WA.waPrompt({ title: "拒绝表情投稿", message: "拒绝原因（可选）", defaultValue: "" });
+          if (reason === null) return;
           try {
             await api(
               "/api/v1/admin/stickers/" +
@@ -12202,7 +12311,7 @@
           }
         };
       });
-      document.querySelectorAll("[data-s-take]").forEach((btn) => {
+      activeContainer?.querySelectorAll("[data-s-take]").forEach((btn) => {
         btn.onclick = async () => {
           try {
             await api(
@@ -12218,7 +12327,7 @@
           }
         };
       });
-      document.querySelectorAll("[data-s-restore]").forEach((btn) => {
+      activeContainer?.querySelectorAll("[data-s-restore]").forEach((btn) => {
         btn.onclick = async () => {
           try {
             await api(
@@ -12234,11 +12343,12 @@
           }
         };
       });
-      document.querySelectorAll("[data-s-del]").forEach((btn) => {
+      activeContainer?.querySelectorAll("[data-s-del]").forEach((btn) => {
         btn.onclick = async () => {
           const s = state.stickers.find((x) => x.id === btn.dataset.sDel);
           if (!s) return;
-          if (!confirm("确定永久删除表情 " + s.slug + "？")) return;
+          const ok = await WA.waConfirm({ title: "删除表情包", message: "确定永久删除表情 " + s.slug + "？", danger: true, okText: "删除" });
+          if (!ok) return;
           try {
             await api("/api/v1/admin/stickers/" + encodeURIComponent(s.id), {
               method: "DELETE",
@@ -12266,10 +12376,16 @@
       });
       $("stickerSearch")?.addEventListener("click", () => loadStickers(true));
       $("stickerRefresh")?.addEventListener("click", () => loadStickers(true));
-      $("stickerFilter")?.addEventListener("change", () => renderStickers());
-      $("stickerStatus")?.addEventListener("change", () => loadStickers(true));
+      $("stickerFilter")?.addEventListener("change", () => {
+        state.page.stickers = 1;
+        renderStickers();
+      });
+      $("stickerStatus")?.addEventListener("change", () => {
+        state.page.stickers = 1;
+        loadStickers(true);
+      });
       $("stickerQ")?.addEventListener("keydown", (e) => {
-        if (e.key === "Enter") loadStickers(true);
+        if (WA.isImeEnter(e)) loadStickers(true);
       });
       $("sFile")?.addEventListener("change", () => {
         const f = $("sFile").files?.[0];
@@ -12278,13 +12394,13 @@
           _stickerPendingMime = null;
           return;
         }
-        if (f.size > 2.5 * 1024 * 1024) {
-          toast("图片过大（建议 ≤2MB）", true);
+        if (f.size > 2 * 1024 * 1024) {
+          toast("图片过大（最大 2MB）", true);
           $("sFile").value = "";
           return;
         }
         const reader = new FileReader();
-        reader.onload = () => {
+        reader.addEventListener("load", () => {
           const dataUrl = String(reader.result || "");
           const m = dataUrl.match(/^data:([^;]+);base64,(.+)$/);
           if (!m) {
@@ -12307,10 +12423,10 @@
           if (!$("sName").value.trim()) {
             $("sName").value = f.name.replace(/\.[^.]+$/, "") || "表情";
           }
-        };
+        });
         reader.readAsDataURL(f);
       });
-      $("stickerSubmit")?.addEventListener("click", async () => {
+      $("stickerSubmit")?.addEventListener("click", () => withBusy($("stickerSubmit"), async () => {
         const id = ($("stickerEditId").value || "").trim();
         const displayName = ($("sName").value || "").trim();
         const slug = ($("sSlug").value || "").trim().toLowerCase();
@@ -12368,7 +12484,7 @@
         } catch (e) {
           toast(e.message || "保存失败", true);
         }
-      });
+      }));
     }
     setupStickerUi();
 
@@ -12766,7 +12882,7 @@
       };
     }
     $("personaQ").addEventListener("keydown", (e) => {
-      if (e.key === "Enter") {
+      if (WA.isImeEnter(e)) {
         state._personaSearch = null;
         loadPersonas(true).catch((err) => toast(err.message, true));
       }
@@ -12806,12 +12922,12 @@
       copyText(url);
       toast("已复制人设筛选深链");
     });
-    $("personasSavePreset")?.addEventListener("click", () => {
+    $("personasSavePreset")?.addEventListener("click", async () => {
       const filter = state.personaFilter || "all";
       const q = ($("personaQ")?.value || "").trim();
       const defaultName =
         (filter !== "all" ? filter : "全部") + (q ? ` · ${q.slice(0, 12)}` : "");
-      const name = window.prompt("人设视图名称", defaultName);
+      const name = await WA.waPrompt({ title: "保存人设视图", message: "人设视图名称", defaultValue: defaultName });
       if (name == null) return;
       const trimmed = String(name).trim().slice(0, 32);
       if (!trimmed) {
@@ -12946,22 +13062,24 @@
       });
     }
     function renderAudit() {
-      const list = getFilteredAudit();
+      const fullList = getFilteredAudit();
+      const info = paginate(fullList, "audit");
+      const list = info.slice;
       renderAuditWindowChips();
       renderAuditChips();
       renderAuditPresets();
-      resultHint("auditHint", list.length, (state.audit || []).length);
+      resultHint("auditHint", fullList.length, (state.audit || []).length);
       const asum = $("auditSummary");
       if (asum) {
         const all = state.audit || [];
-        const acts = new Set(list.map((l) => l.action).filter(Boolean));
-        const actors = new Set(list.map((l) => l.actor).filter(Boolean));
+        const acts = new Set(fullList.map((l) => l.action).filter(Boolean));
+        const actors = new Set(fullList.map((l) => l.actor).filter(Boolean));
         const winLabel =
           { all: "", "1h": "近1h", "24h": "近24h", "7d": "近7d" }[
             state.auditWindow || "all"
           ] || "";
         asum.hidden = false;
-        asum.innerHTML = `显示 <strong>${list.length}</strong> / 加载 <strong>${all.length}</strong>
+        asum.innerHTML = `显示 <strong>${fullList.length}</strong> / 加载 <strong>${all.length}</strong>
           · 动作种类 <strong>${acts.size}</strong>
           · 操作者 <strong>${actors.size}</strong>
           ${winLabel ? `· 窗口 <code>${winLabel}</code>` : ""}
@@ -12975,31 +13093,38 @@
         } catch (_) {}
         return meta;
       };
-      $("auditBody").innerHTML =
-        list
-          .map((l, i) => {
-            const meta = metaOf(l);
-            return `<tr>
-              <td class="muted" title="${esc(fmtTime(l.created_at))}">${fmtRel(l.created_at)}</td>
-              <td>${esc(l.action)}</td>
-              <td>${esc(l.actor)}</td>
-              <td><pre class="meta meta-click" data-audit-i="${i}" title="点击展开">${esc(meta)}</pre></td>
-            </tr>`;
-          })
-          .join("") || `<tr><td colspan="4" class="empty">无记录</td></tr>`;
-
-      $("auditCards").innerHTML =
-        list
-          .map((l, i) => {
-            const meta = metaOf(l);
-            return `<article class="mcard">
-              <p class="m-title">${esc(l.action)}</p>
-              <p class="m-meta">${fmtRel(l.created_at)} · ${esc(l.actor)}</p>
-              <pre class="meta meta-click" data-audit-i="${i}" style="max-width:none;max-height:120px" title="点击展开">${esc(meta)}</pre>
-            </article>`;
-          })
-          .join("") || `<div class="empty">无记录</div>`;
-      document.querySelectorAll("[data-audit-i]").forEach((el) => {
+      const isMobile = isMobileLayout();
+      if (isMobile) {
+        $("auditBody").innerHTML = "";
+        $("auditCards").innerHTML =
+          list
+            .map((l, i) => {
+              const meta = metaOf(l);
+              return `<article class="mcard">
+                <p class="m-title">${esc(l.action)}</p>
+                <p class="m-meta">${fmtRel(l.created_at)} · ${esc(l.actor)}</p>
+                <pre class="meta meta-click" data-audit-i="${i}" style="max-width:none;max-height:120px" title="点击展开">${esc(meta)}</pre>
+              </article>`;
+            })
+            .join("") || `<div class="empty">无记录</div>`;
+      } else {
+        $("auditCards").innerHTML = "";
+        $("auditBody").innerHTML =
+          list
+            .map((l, i) => {
+              const meta = metaOf(l);
+              return `<tr>
+                <td class="muted" title="${esc(fmtTime(l.created_at))}">${fmtRel(l.created_at)}</td>
+                <td>${esc(l.action)}</td>
+                <td>${esc(l.actor)}</td>
+                <td><pre class="meta meta-click" data-audit-i="${i}" title="点击展开">${esc(meta)}</pre></td>
+              </tr>`;
+            })
+            .join("") || `<tr><td colspan="4" class="empty">无记录</td></tr>`;
+      }
+      renderPager("auditPager", "audit", info, () => renderAudit());
+      const activeContainer = isMobile ? $("auditCards") : $("auditBody");
+      activeContainer?.querySelectorAll("[data-audit-i]").forEach((el) => {
         el.onclick = () => {
           const i = Number(el.dataset.auditI);
           const l = list[i];
@@ -13015,10 +13140,12 @@
     $("auditLoad").onclick = () => loadAudit(true).catch((e) => toast(e.message, true));
     $("auditLimit").onchange = () => {
       state.loaded.audit = false;
+      state.page.audit = 1;
       loadAudit(true).catch((e) => toast(e.message, true));
     };
     $("auditQ").oninput = debounce(() => {
       syncSearchClear("auditQ");
+      state.page.audit = 1;
       if (($("auditQ").value || "").trim()) {
         state.auditAction = "";
         state.auditActor = "";
@@ -13072,7 +13199,7 @@
       copyText(url);
       toast("已复制审计筛选深链");
     });
-    $("auditSavePreset")?.addEventListener("click", () => {
+    $("auditSavePreset")?.addEventListener("click", async () => {
       const action = state.auditAction || "";
       const actor = state.auditActor || "";
       const win = state.auditWindow || "all";
@@ -13084,7 +13211,7 @@
         q ? q.slice(0, 12) : "",
       ].filter(Boolean);
       const defaultName = parts.join(" · ") || "全部审计";
-      const name = globalThis.prompt("审计视图名称", defaultName);
+      const name = await WA.waPrompt({ title: "保存审计视图", message: "审计视图名称", defaultValue: defaultName });
       if (name == null) return;
       const trimmed = String(name).trim().slice(0, 32);
       if (!trimmed) {
@@ -13253,10 +13380,12 @@
       updateStreamMeta(list.length);
     }
 
-    /** Append one row + trim, instead of re-rendering all maxRows rows. */
+    /** Append coalesced rows + trim, instead of re-rendering all maxRows rows. */
     let streamPending = [];
+    let streamFlushTimer = 0;
     let streamRaf = 0;
     function flushStreamAppend() {
+      streamFlushTimer = 0;
       streamRaf = 0;
       const log = $("streamLog");
       if (!log) return;
@@ -13292,12 +13421,18 @@
         if (old) streamState.ids.delete(old.id);
       }
       if (opts && opts.silent) return;
+      if (streamPending.length >= 200) {
+        streamPending.splice(0, streamPending.length - 199);
+      }
       streamPending.push(ev);
-      if (!streamRaf) {
-        streamRaf =
-          typeof requestAnimationFrame === "function"
-            ? requestAnimationFrame(flushStreamAppend)
-            : setTimeout(flushStreamAppend, 16);
+      if (!streamFlushTimer && !streamRaf) {
+        streamFlushTimer = setTimeout(() => {
+          streamFlushTimer = 0;
+          streamRaf =
+            typeof requestAnimationFrame === "function"
+              ? requestAnimationFrame(flushStreamAppend)
+              : setTimeout(flushStreamAppend, 0);
+        }, 150);
       }
     }
 
@@ -14069,6 +14204,7 @@
       }
     }
 
+    let bcPollInFlight = false;
     function scheduleBcPoll() {
       if (state.bcTimer) {
         clearInterval(state.bcTimer);
@@ -14081,24 +14217,32 @@
       );
       if (!hasActive) return;
       state.bcTimer = setInterval(() => {
+        if (document.hidden || bcPollInFlight) return;
         if (activeTabId() !== "broadcast") return;
-        loadBroadcast(true).catch(() => {});
+        bcPollInFlight = true;
+        loadBroadcast(false, true)
+          .catch(() => {})
+          .finally(() => {
+            bcPollInFlight = false;
+          });
       }, 2000);
     }
 
-    async function loadBroadcast(force) {
+    async function loadBroadcast(force, onlyJobs) {
       if (!state.isSuperAdmin) {
         toast("仅系统首位管理员可使用广播", true);
         switchTab("bots");
         return;
       }
-      if (!state.bots.length) {
-        try {
-          await loadBots(force || true);
-        } catch (_) {}
+      if (!onlyJobs) {
+        if (!state.bots.length) {
+          try {
+            await loadBots(force || true);
+          } catch (_) {}
+        }
+        fillBcBotSelects();
+        setBcScope(state.bcScope || "all_bots");
       }
-      fillBcBotSelects();
-      setBcScope(state.bcScope || "all_bots");
       try {
         const d = await api("/api/v1/admin/broadcast?limit=40");
         state.bcJobs = d.jobs || [];
@@ -14201,7 +14345,7 @@
           toast(e.message, true);
         }
       });
-      $("bcSubmit")?.addEventListener("click", async () => {
+      $("bcSubmit")?.addEventListener("click", () => withBusy($("bcSubmit"), async () => {
         const body = collectBcBody(false);
         if (!body.text) return toast("请输入消息内容", true);
         if (body.scope === "bots" && !(body.botIds || []).length) {
@@ -14252,7 +14396,7 @@
         } catch (e) {
           toast(e.message, true);
         }
-      });
+      }));
       setBcScope("all_bots");
     })();
 
