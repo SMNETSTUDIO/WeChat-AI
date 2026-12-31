@@ -6,14 +6,17 @@
 
 - Node.js 20+
 - pnpm
-- **Upstash Redis**（`rediss://...`）
+- **PostgreSQL 15+**（主持久化存储，必填）
+- **Redis**（**可选**，仅用于 L2 缓存与多节点租约/广播协调；单机部署无需配置，自动退化为进程内内存模式）
 - **LINUX DO OAuth** 应用
 - LLM API Key（OpenAI 兼容）
 
 ### 1.2 `.env` 必填
 
 ```env
-REDIS_URL=rediss://default:密码@xxxx.upstash.io:6379
+DATABASE_URL=postgresql://wechat_ai:密码@127.0.0.1:5432/wechat_ai
+# 可选：Redis 仅用于 L2 缓存与多节点协调；单机部署可留空
+# REDIS_URL=rediss://default:密码@xxxx.upstash.io:6379
 LLM_API_KEY=...
 LLM_BASE_URL=...
 LLM_MODEL=...
@@ -29,29 +32,12 @@ PUBLIC_BASE_URL=http://127.0.0.1:8787
 
 LINUX DO 应用回调地址必须与 `LINUXDO_REDIRECT_URI` **完全一致**。
 
-### 1.4 多节点运维要点
-
-| 项 | 说明 |
-|----|------|
-| 共享 | 所有节点同一 `REDIS_URL`、`PUBLIC_BASE_URL`（主域名）、OAuth 回调 |
-| 每机 | 唯一 `WORKER_ID`；可选 `NODE_LABEL` / `NODE_REGION` |
-| 入口 | 主域名 → `cloudflare-worker` 的 `ORIGINS`（源站 IP:端口） |
-| 后台 | `/admin` → **节点**：进程心跳与 bot 租约；**不显示**源站 URL |
-| 扫码 | 登录会话在 Redis，无需粘性会话 |
-| 探活 | LB 用 `/health/ready`；Docker 可用 `/health` |
-| 下线 | 从 Worker `ORIGINS` 移除并 deploy；停容器后租约 TTL 过期自动转移 |
-| 扩容 | 新机起容器 + 更新 `ORIGINS`；bot 由租约自动分片 |
-| 日常代码热修 | `pnpm release:pack` 或 `pnpm docker:build` → `/admin` 上传通道包 → 节点「更新」 |
-| 基础镜像变更 | 仍需各机 `docker build` / 拉新镜像 |
-
-进程内 HTTP 限流为单机计数；生产建议在 Cloudflare 对 `/api/v1/auth/*` 做 Rate Limiting。
-
 ### 1.3 启动
 
-```powershell
-cd F:\Code-Other-4\WeChat-AI
+```bash
 pnpm install
 pnpm diag
+pnpm db:migrate
 pnpm db:seed
 pnpm dev
 ```
@@ -60,6 +46,38 @@ pnpm dev
 |------|-----|
 | 用户中心 | http://127.0.0.1:8787/app |
 | 管理后台 | http://127.0.0.1:8787/admin |
+
+### 1.4 多节点运维要点
+
+| 项 | 说明 |
+|----|------|
+| 共享 | 多节点必须共享同一 `DATABASE_URL` 与 `REDIS_URL`（用于跨节点 bot 租约、Pub/Sub 唤醒与 L1 缓存失效）；单机部署仅需 `DATABASE_URL` |
+| 每机 | 唯一 `WORKER_ID`；可选 `NODE_LABEL` / `NODE_REGION` |
+| 入口 | 主域名 → `cloudflare-worker` 的 `ORIGINS`（源站 IP:端口） |
+| 后台 | `/admin` → **节点**：进程心跳与 bot 租约；**不显示**源站 URL |
+| 扫码 | 登录会话存于 PostgreSQL（可选 Redis L2 缓存），无需粘性会话 |
+| 探活 | LB 用 `/health/ready`（检查 PostgreSQL `dbOk` 与必需工具网关，可选 Redis 不可达不阻塞就绪）；Docker 可用 `/health` 或 `/health/ready` |
+| 下线 | 从 Worker `ORIGINS` 移除并 deploy；停容器后租约 TTL 过期自动转移 |
+| 扩容 | 新机起容器 + 更新 `ORIGINS`；bot 由租约自动分片 |
+| 日常代码热修 | `pnpm release:pack` 或 `pnpm docker:build` → `/admin` 上传通道包 → 节点「更新」 |
+| 基础镜像变更 | 仍需各机 `docker build` / 拉新镜像 |
+
+进程内 HTTP 限流为单机计数；生产建议在 Cloudflare 对 `/api/v1/auth/*` 做 Rate Limiting。
+
+### 1.5 从旧版 Redis 平滑迁移到 PostgreSQL
+
+迁移工具使用非阻塞 `SCAN` 与幂等 `ON CONFLICT` 写入，可安全重复执行：
+
+```bash
+# 1. 预演统计（不写入 PG，不删 Redis）
+DATABASE_URL=postgresql://... REDIS_URL=rediss://... pnpm db:from-redis -- --dry-run
+
+# 2. 执行迁移并校验各表行数
+DATABASE_URL=postgresql://... REDIS_URL=rediss://... pnpm db:from-redis -- --verify
+
+# 3. 确认应用切换正常后，可选清理旧版持久 key（保留多节点租约/心跳/队列等运行态 key）
+DATABASE_URL=postgresql://... REDIS_URL=rediss://... pnpm db:from-redis -- --verify --purge-legacy-redis
+```
 
 ## 2. 用户操作流程
 

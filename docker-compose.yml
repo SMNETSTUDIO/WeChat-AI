@@ -1,5 +1,43 @@
-# WeChat-AI
+# WeChat-AI (PostgreSQL primary + optional Redis cache profile)
 services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: wechat-ai-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-wechat_ai}
+      POSTGRES_USER: ${POSTGRES_USER:-wechat_ai}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - wechat-ai-pgdata:/var/lib/postgresql/data
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-wechat_ai} -d ${POSTGRES_DB:-wechat_ai}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  # Optional L2 cache & multi-node coordination: start with `docker compose --profile redis up -d`
+  redis:
+    profiles: ["redis"]
+    image: redis:7-alpine
+    container_name: wechat-ai-redis
+    restart: unless-stopped
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "256mb", "--maxmemory-policy", "volatile-lru"]
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
   wechat-ai:
     build:
       context: .
@@ -8,6 +46,9 @@ services:
     container_name: wechat-ai
     restart: unless-stopped
     stop_grace_period: 30s
+    depends_on:
+      postgres:
+        condition: service_healthy
     # Bind to 127.0.0.1 by default (put Caddy/Nginx/CF Tunnel in front);
     # override WECHAT_AI_BIND=0.0.0.0 only when explicitly exposing directly.
     ports:
@@ -35,7 +76,7 @@ services:
           "CMD",
           "node",
           "-e",
-          "fetch('http://127.0.0.1:8787/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+          "fetch('http://127.0.0.1:8787/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
         ]
       interval: 30s
       timeout: 8s
@@ -90,3 +131,6 @@ services:
       timeout: 8s
       retries: 3
       start_period: 25s
+
+volumes:
+  wechat-ai-pgdata:

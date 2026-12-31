@@ -46,11 +46,14 @@ run("pnpm", [
   "../../cloudflare-worker/src/worker.test.ts",
 ]);
 
-if (process.env.REDIS_URL && !/YOUR_ENDPOINT|YOUR_UPSTASH/i.test(process.env.REDIS_URL)) {
+if (
+  process.env.DATABASE_URL &&
+  !/YOUR_PG|YOUR_POSTGRES|YOUR_DB_PASSWORD|USER:PASSWORD@HOST/i.test(process.env.DATABASE_URL)
+) {
   run("pnpm", ["db:seed"]);
   run("pnpm", ["diag"]);
 } else {
-  console.log("\n(skipping live db:seed/diag — REDIS_URL not set)");
+  console.log("\n(skipping live db:seed/diag — DATABASE_URL not set)");
 }
 
 // structural checks

@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# WeChat-AI (iLink + Redis + LINUX DO OAuth)
+# WeChat-AI (iLink + PostgreSQL + optional Redis cache + LINUX DO OAuth)
 #
 # Prefer host wrappers (bump + OTA pack + docker):
 #   pnpm docker:build -- -- docker build -t your-dockerhub-user/wechat-ai:latest .
@@ -12,7 +12,7 @@
 FROM node:22-bookworm-slim
 
 LABEL org.opencontainers.image.title="wechat-ai" \
-      org.opencontainers.image.description="WeChat roleplay bots via iLink, Redis, LINUX DO OAuth"
+      org.opencontainers.image.description="WeChat roleplay bots via iLink, PostgreSQL, optional Redis cache, LINUX DO OAuth"
 
 # Keep corepack/pnpm under /pnpm so the non-root runtime user can use them
 # without writing to /home/appuser/.cache (which caused EACCES).
