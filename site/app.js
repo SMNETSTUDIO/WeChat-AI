@@ -11,13 +11,13 @@
       navDeploy: "快速部署",
       navDocs: "文档",
       navContact: "合作与社区",
-      heroEyebrow: "v0.13.0 · 开源 · 自托管",
+      heroEyebrow: "v0.13.1 · 开源 · 自托管",
       heroTitle: "自托管微信角色扮演对话平台",
       heroLead:
         "直连腾讯 iLink，数据默认持久化至 PostgreSQL，Redis 完全可选且不限任何云厂商。集扫码绑定、人设与表情包广场、长期记忆、Chatflow 编排、隔离式 AI 工具网关与多节点舰队于一体。",
       heroCtaDeploy: "立即部署",
       heroCtaGithub: "GitHub 仓库",
-      heroReleaseLink: "v0.13.0 更新日志",
+      heroReleaseLink: "v0.13.1 更新日志",
       heroTgLink: "Telegram 群组",
       simTabRoleplay: "角色扮演",
       simTabSticker: "表情包回图",
@@ -129,13 +129,13 @@
       navDeploy: "Deploy",
       navDocs: "Docs",
       navContact: "Contact",
-      heroEyebrow: "v0.13.0 · Open Source · Self-Hosted",
+      heroEyebrow: "v0.13.1 · Open Source · Self-Hosted",
       heroTitle: "Self-Hosted WeChat Roleplay Agents",
       heroLead:
         "Connect directly to Tencent iLink with PostgreSQL as the durable primary store and optional provider-agnostic Redis. QR bot binding, persona and sticker hubs, long-term memory, Chatflow orchestration, an isolated AI tools gateway, and multi-node fleet ops — all in one stack.",
       heroCtaDeploy: "Quick Deploy",
       heroCtaGithub: "View on GitHub",
-      heroReleaseLink: "v0.13.0 Release Notes",
+      heroReleaseLink: "v0.13.1 Release Notes",
       heroTgLink: "Telegram Group",
       simTabRoleplay: "Roleplay",
       simTabSticker: "Stickers",
@@ -386,7 +386,7 @@
 cd WeChat-AI
 cp .env.example .env
 
-# Edit .env: DATABASE_URL, POSTGRES_PASSWORD, LLM_API_KEY, LINUXDO_*
+# Edit .env: DATABASE_URL, POSTGRES_PASSWORD, BOT_TOKEN_SECRET, LLM_API_KEY, LINUXDO_*
 docker compose up -d --build
 docker compose logs -f wechat-ai`,
     },
@@ -394,7 +394,7 @@ docker compose logs -f wechat-ai`,
       label: "Terminal · bash",
       zhDesc: "叠加可选 Redis 缓存（redis:7-alpine）与隔离式 AI 工具网关（wechat-ai-tools），也可改用任意外部 Redis / Valkey 服务。",
       enDesc: "Enable the optional Redis cache profile (redis:7-alpine) and isolated AI tools gateway, or point REDIS_URL to any external Redis / Valkey server.",
-      code: `# Start optional local Redis + isolated tools gateway
+      code: `# Set REDIS_PASSWORD in .env, then start optional local Redis + isolated tools gateway
 docker compose --profile redis --profile tools up -d --build
 
 # Or point .env to any Redis/Valkey-compatible instance:

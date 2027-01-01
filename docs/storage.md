@@ -65,7 +65,7 @@ WeChat-AI 通过标准 **`ioredis` + Redis 协议**（`redis://` 或 `rediss://`
 **本地 / 内网 / 自建 Redis（Docker、Linux、Valkey、Dragonfly、VPC 托管实例）：**
 
 ```env
-# 启动 Docker Compose 可选的内置 Redis：docker compose --profile redis up -d
+# 启动 Docker Compose 可选的内置 Redis（需在 .env 中设置 REDIS_PASSWORD）：docker compose --profile redis up -d
 REDIS_URL=redis://:YOUR_REDIS_PASSWORD@127.0.0.1:6379
 ```
 
