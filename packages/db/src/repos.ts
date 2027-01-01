@@ -92,9 +92,21 @@ function cloneUser(u: User): User {
 }
 
 function hashSessionKeyId(sid: string): string {
-  return sid.startsWith("h_")
-    ? sid
-    : `h_${crypto.createHash("sha256").update(sid).digest("hex")}`;
+  return `h_${crypto.createHash("sha256").update(sid).digest("hex")}`;
+}
+
+function ensureHashedSessionId(idHash: string): string {
+  return idHash.startsWith("h_") ? idHash : hashSessionKeyId(idHash);
+}
+
+const STICKER_PROMPT_MAX_ITEMS = 80;
+
+function sanitizeStickerText(s: string, maxLen: number): string {
+  return s
+    .replace(/[\u0000-\u001f\u007f-\u009f]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, maxLen);
 }
 
 function resolveBotTokenSecret(): string | null {
@@ -104,10 +116,6 @@ function resolveBotTokenSecret(): string | null {
     ""
   ).trim();
   if (explicit.length >= 8) return explicit;
-  const fallback = (process.env.WECHAT_AI_TOKEN || "").trim();
-  if (fallback.length >= 16 && fallback !== "change-me-long-random-string") {
-    return fallback;
-  }
   return null;
 }
 
@@ -626,8 +634,7 @@ export async function upsertUser(
         allowBootstrap &&
         Boolean(opts?.firstUserIsAdmin) &&
         !existing &&
-        totalUsers === 0 &&
-        adminIds.size === 0
+        totalUsers === 0
       ) {
         const superCheck = await tx.query(
           "SELECT 1 FROM users WHERE is_super_admin = TRUE LIMIT 1",
@@ -641,6 +648,14 @@ export async function upsertUser(
         adminIds.has(input.id) ||
         adminIds.has(input.username) ||
         Boolean(existing?.is_admin);
+
+      let isSuperAdminFlag = bootstrapAdmin;
+      if (!existing && isAdmin && !isSuperAdminFlag) {
+        const superCheck = await tx.query(
+          "SELECT 1 FROM users WHERE is_super_admin = TRUE LIMIT 1",
+        );
+        isSuperAdminFlag = superCheck.rows.length === 0;
+      }
 
       let username = (input.username || "").trim() || input.id;
       if (existing?.username) {
@@ -724,7 +739,7 @@ export async function upsertUser(
             user.avatar_url,
             user.trust_level,
             user.is_admin,
-            bootstrapAdmin,
+            isSuperAdminFlag,
             user.auth_provider ?? "linuxdo",
             user.password_hash ?? null,
             user.invited_by ?? null,
@@ -773,11 +788,16 @@ export async function createLocalUser(
     forceAdmin?: boolean;
   },
   adminIds: Set<string>,
-  opts?: { firstUserIsAdmin?: boolean },
+  opts?: { firstUserIsAdmin?: boolean; requireBootstrap?: boolean },
 ): Promise<User> {
   await db.ensureMigrated();
   const username = validateLocalUsername(input.username);
   const lower = username.toLowerCase();
+  for (const aid of adminIds) {
+    if (aid.trim().toLowerCase() === lower) {
+      throw new Error("username_reserved");
+    }
+  }
   const id = newId("loc");
 
   const attempt = async (allowBootstrap: boolean): Promise<User> =>
@@ -798,17 +818,16 @@ export async function createLocalUser(
         );
         bootstrapAdmin = superCheck.rows.length === 0;
       }
-      const isAdmin =
-        input.forceAdmin ||
-        bootstrapAdmin ||
-        adminIds.has(username) ||
-        adminIds.has(id);
+      if (opts?.requireBootstrap && !bootstrapAdmin) {
+        throw new Error("bootstrap_completed");
+      }
+      const isAdmin = Boolean(input.forceAdmin || bootstrapAdmin);
 
       const now = nowIso();
       const user: User = {
         id,
         username,
-        name: (input.name || username).trim() || username,
+        name: (input.name || username).trim().slice(0, 64) || username,
         avatar_url: null,
         trust_level: 0,
         is_admin: isAdmin ? 1 : 0,
@@ -848,6 +867,9 @@ export async function createLocalUser(
   } catch (err) {
     if (isPgUniqueViolation(err)) {
       if (/uq_users_super_admin/i.test(pgUniqueConstraint(err))) {
+        if (opts?.requireBootstrap) {
+          throw new Error("bootstrap_completed");
+        }
         try {
           user = await attempt(false);
         } catch (err2) {
@@ -989,17 +1011,51 @@ export async function setUserAdmin(
   isAdmin: boolean,
 ): Promise<User> {
   await db.ensureMigrated();
-  const res = await db.pg.query(
-    `UPDATE users
-        SET is_admin = $2,
-            is_super_admin = CASE WHEN $2 = 0 THEN FALSE ELSE is_super_admin END,
-            updated_at = $3
-      WHERE id = $1
-      RETURNING *`,
-    [userId, isAdmin ? 1 : 0, nowIso()],
-  );
-  if (!res.rows[0]) throw new Error("user not found");
-  const next = mapUserRow(res.rows[0]);
+  const next = await db.pg.withTransaction(async (tx) => {
+    const now = nowIso();
+    if (isAdmin) {
+      const hasSuper = await tx.query(
+        "SELECT 1 FROM users WHERE is_super_admin = TRUE LIMIT 1",
+      );
+      if (hasSuper.rows.length === 0) {
+        const oldestAdmin = await tx.query<{ id: string }>(
+          `SELECT id FROM users
+            WHERE is_admin = 1
+            ORDER BY created_at ASC, id ASC
+            LIMIT 1`,
+        );
+        if (oldestAdmin.rows[0]) {
+          await tx.query(
+            "UPDATE users SET is_super_admin = TRUE WHERE id = $1",
+            [String(oldestAdmin.rows[0].id)],
+          );
+        } else {
+          const promoted = await tx.query(
+            `UPDATE users
+                SET is_admin = 1,
+                    is_super_admin = TRUE,
+                    updated_at = $2
+              WHERE id = $1
+              RETURNING *`,
+            [userId, now],
+          );
+          if (!promoted.rows[0]) throw new Error("user not found");
+          return mapUserRow(promoted.rows[0]);
+        }
+      }
+    }
+    const res = await tx.query(
+      `UPDATE users
+          SET is_admin = $2,
+              is_super_admin = CASE WHEN $2 = 0 THEN FALSE ELSE is_super_admin END,
+              updated_at = $3
+        WHERE id = $1
+        RETURNING *`,
+      [userId, isAdmin ? 1 : 0, now],
+    );
+    if (!res.rows[0]) throw new Error("user not found");
+    return mapUserRow(res.rows[0]);
+  });
   await db.cache.del(`user:${userId}`);
   invalidateUserCache(userId);
   invalidateSuperAdminCache();
@@ -1144,13 +1200,18 @@ export async function deleteUserAccount(
   const cacheKeys = [
     `user:${userId}`,
     `llmp:owner:${userId}`,
-    ...deletedSids.map((h) => `sess:${h}`),
+    ...deletedSids.flatMap((h) =>
+      h.startsWith("h_") ? [`sess:${h}`] : [`sess:${h}`, `sess:${hashSessionKeyId(h)}`],
+    ),
     ...deletedLlmIds.map((id) => `llmp:${id}`),
     ...deletedLoginSids.map((sid) => `botlogin:${sid}`),
     ...(deletedPersonaIds.length ? ["square:personas"] : []),
   ];
   await db.cache.del(...cacheKeys);
-  for (const h of deletedSids) invalidateSessionCache(h);
+  for (const h of deletedSids) {
+    invalidateSessionCache(h);
+    if (!h.startsWith("h_")) invalidateSessionCache(hashSessionKeyId(h));
+  }
   for (const pid of deletedPersonaIds) invalidatePromptCache(pid);
   if (deletedPersonaIds.length) invalidatePublicPersonasSnapshot();
   invalidateUserCache(userId);
@@ -1170,15 +1231,16 @@ export async function createAppSession(
   const hSid = hashSessionKeyId(sid);
   const now = new Date();
   const createdAt = now.toISOString();
-  const expiresAt = new Date(now.getTime() + Math.max(60, ttlSec) * 1000).toISOString();
+  const expiresAtMs = now.getTime() + Math.max(60, ttlSec) * 1000;
+  const expiresAt = new Date(expiresAtMs).toISOString();
   await db.pg.query(
     `INSERT INTO sessions (id_hash, user_id, created_at, expires_at)
      VALUES ($1, $2, $3, $4)`,
     [hSid, userId, createdAt, expiresAt],
   );
-  const sess = { userId, createdAt };
+  const sess = { userId, createdAt, expiresAt: expiresAtMs };
   sessionCache.set(hSid, sess);
-  await db.cache.setJson(`sess:${hSid}`, { ...sess, expiresAt }, Math.min(ttlSec, 300));
+  await db.cache.setJson(`sess:${hSid}`, { userId, createdAt, expiresAt }, Math.min(ttlSec, 300));
   return sid;
 }
 
@@ -1189,8 +1251,15 @@ export async function getAppSession(
   if (!sid) return null;
   const hSid = hashSessionKeyId(sid);
   const cached = sessionCache.get(hSid);
-  if (cached) return cached;
+  if (cached) {
+    if (cached.expiresAt && cached.expiresAt <= Date.now()) {
+      invalidateSessionCache(hSid);
+    } else {
+      return cached;
+    }
+  }
   await db.ensureMigrated();
+  const allowLegacyRaw = !sid.startsWith("h_");
   const loaded = await db.cache.getOrLoad<{ userId: string; createdAt?: string; expiresAt?: string } | null>(
     `sess:${hSid}`,
     300,
@@ -1200,7 +1269,7 @@ export async function getAppSession(
         "SELECT user_id, created_at, expires_at FROM sessions WHERE id_hash = $1 AND expires_at > $2",
         [hSid, now],
       );
-      if (!res.rows[0] && hSid !== sid) {
+      if (!res.rows[0] && allowLegacyRaw) {
         res = await db.pg.query<{ user_id: string; created_at: unknown; expires_at: unknown }>(
           "SELECT user_id, created_at, expires_at FROM sessions WHERE id_hash = $1 AND expires_at > $2",
           [sid, now],
@@ -1216,12 +1285,17 @@ export async function getAppSession(
     },
   );
   if (!loaded?.userId) return null;
-  if (loaded.expiresAt && Date.parse(loaded.expiresAt) <= Date.now()) {
+  const expMs = loaded.expiresAt ? Date.parse(loaded.expiresAt) : NaN;
+  if (Number.isFinite(expMs) && expMs <= Date.now()) {
     invalidateSessionCache(hSid);
     await db.cache.del(`sess:${hSid}`);
     return null;
   }
-  const sess = { userId: loaded.userId, createdAt: loaded.createdAt };
+  const sess = {
+    userId: loaded.userId,
+    createdAt: loaded.createdAt,
+    ...(Number.isFinite(expMs) ? { expiresAt: expMs } : {}),
+  };
   sessionCache.set(hSid, sess);
   return sess;
 }
@@ -1232,15 +1306,16 @@ export async function destroyAppSession(
 ): Promise<void> {
   if (!sid) return;
   const hSid = hashSessionKeyId(sid);
+  const allowLegacyRaw = !sid.startsWith("h_");
   await db.ensureMigrated();
-  if (hSid !== sid) {
+  if (allowLegacyRaw) {
     await db.pg.query("DELETE FROM sessions WHERE id_hash = $1 OR id_hash = $2", [hSid, sid]);
   } else {
     await db.pg.query("DELETE FROM sessions WHERE id_hash = $1", [hSid]);
   }
-  await db.cache.del(`sess:${hSid}`, ...(hSid !== sid ? [`sess:${sid}`] : []));
+  await db.cache.del(`sess:${hSid}`, ...(allowLegacyRaw ? [`sess:${sid}`] : []));
   invalidateSessionCache(hSid);
-  if (hSid !== sid) invalidateSessionCache(sid);
+  if (allowLegacyRaw) invalidateSessionCache(sid);
 }
 
 /** Destroy every session for a user (ban / password revoke). */
@@ -1255,10 +1330,15 @@ export async function destroyAllSessionsForUser(
   );
   const hashes = res.rows.map((r) => String(r.id_hash));
   if (hashes.length) {
-    await db.cache.del(...hashes.map((h) => `sess:${h}`));
+    const cacheKeys = hashes.flatMap((h) => {
+      const normalized = ensureHashedSessionId(h);
+      return normalized !== h ? [`sess:${h}`, `sess:${normalized}`] : [`sess:${h}`];
+    });
+    await db.cache.del(...cacheKeys);
     for (const h of hashes) {
       invalidateSessionCache(h);
-      if (!h.startsWith("h_")) invalidateSessionCache(hashSessionKeyId(h));
+      const normalized = ensureHashedSessionId(h);
+      if (normalized !== h) invalidateSessionCache(normalized);
     }
   }
   return hashes.length;
@@ -1313,8 +1393,13 @@ export async function saveBotCredentials(
   if (!token) throw new Error("botToken required");
   await db.ensureMigrated();
   const secret = resolveBotTokenSecret();
+  if (!secret && process.env.NODE_ENV === "production") {
+    throw new Error(
+      "BOT_TOKEN_SECRET (or LLM_PROVIDER_SECRET, min 8 chars) is required in production to encrypt bot credentials",
+    );
+  }
   const storedToken = secret
-    ? `enc:${encryptSecret(token, secret, { aad: `bot:${creds.botId}` })}`
+    ? `enc:${encryptSecret(token, secret, { aad: `bot:${creds.botId}`, domain: "bot-credentials" })}`
     : token;
   const savedAt = creds.savedAt || nowIso();
   await db.pg.query(
@@ -1356,13 +1441,13 @@ export async function getBotCredentials(
     const secret = resolveBotTokenSecret();
     if (!secret) return null;
     try {
-      token = decryptSecret(cipher, secret, { aad: `bot:${botId}` }).trim();
+      token = decryptSecret(cipher, secret, {
+        aad: `bot:${botId}`,
+        domain: "bot-credentials",
+        requireAad: true,
+      }).trim();
     } catch {
-      try {
-        token = decryptSecret(cipher, secret).trim();
-      } catch {
-        return null;
-      }
+      return null;
     }
   }
   if (!token) return null;
@@ -2015,7 +2100,7 @@ export async function publishPersonaVersion(
   const versionId = newId("pver");
 
   const version = await db.pg.withTransaction(async (tx) => {
-    const pRes = await tx.query("SELECT * FROM personas WHERE id = $1", [personaId]);
+    const pRes = await tx.query("SELECT * FROM personas WHERE id = $1 FOR UPDATE", [personaId]);
     if (!pRes.rows[0]) throw new Error("persona not found");
     const p = mapPersonaRow(pRes.rows[0]);
 
@@ -3585,7 +3670,12 @@ export async function createSticker(
   const fileName = input.fileName?.trim() || `${id}.${ext}`;
   const now = nowIso();
   const content_hash = hashStickerBlob(input.data);
-  const tags = (input.tags ?? []).map((t) => t.trim()).filter(Boolean).slice(0, 16);
+  const tags = (input.tags ?? [])
+    .map((t) => sanitizeStickerText(String(t ?? ""), 32))
+    .filter(Boolean)
+    .slice(0, 16);
+  const displayName = sanitizeStickerText(input.displayName || slug, 64) || slug;
+  const description = sanitizeStickerText(input.description ?? "", 240);
 
   let row: Sticker;
   try {
@@ -3601,8 +3691,8 @@ export async function createSticker(
         [
           id,
           slug,
-          (input.displayName || slug).trim(),
-          (input.description ?? "").trim(),
+          displayName,
+          description,
           JSON.stringify(tags),
           input.mime,
           input.sizeBytes || input.data.length,
@@ -3838,11 +3928,12 @@ export async function listStickersForOwnerPrompt(
   const lib = await listUserStickerLibrary(db, ownerUserId);
   return lib
     .filter((s) => stickerUsableByUser(s, ownerUserId))
+    .slice(0, STICKER_PROMPT_MAX_ITEMS)
     .map((s) => ({
       slug: s.slug,
-      display_name: s.display_name,
-      description: s.description,
-      tags: s.tags,
+      display_name: sanitizeStickerText(s.display_name, 64),
+      description: sanitizeStickerText(s.description, 240),
+      tags: s.tags.slice(0, 16).map((t) => sanitizeStickerText(t, 32)).filter(Boolean),
     }));
 }
 
@@ -3855,11 +3946,12 @@ export async function listEnabledStickersForPrompt(
   });
   return all
     .filter((s) => s.visibility === "public" || s.owner_user_id === "system")
+    .slice(0, STICKER_PROMPT_MAX_ITEMS)
     .map((s) => ({
       slug: s.slug,
-      display_name: s.display_name,
-      description: s.description,
-      tags: s.tags,
+      display_name: sanitizeStickerText(s.display_name, 64),
+      description: sanitizeStickerText(s.description, 240),
+      tags: s.tags.slice(0, 16).map((t) => sanitizeStickerText(t, 32)).filter(Boolean),
     }));
 }
 
@@ -4112,13 +4204,18 @@ export async function updateStickerMeta(
   }
   const displayName =
     patch.displayName !== undefined
-      ? patch.displayName.trim() || slug
+      ? sanitizeStickerText(patch.displayName, 64) || slug
       : cur.display_name;
   const description =
-    patch.description !== undefined ? patch.description.trim() : cur.description;
+    patch.description !== undefined
+      ? sanitizeStickerText(patch.description, 240)
+      : cur.description;
   const tags =
     patch.tags !== undefined
-      ? patch.tags.map((t) => t.trim()).filter(Boolean).slice(0, 16)
+      ? patch.tags
+          .map((t) => sanitizeStickerText(String(t ?? ""), 32))
+          .filter(Boolean)
+          .slice(0, 16)
       : cur.tags;
   const enabled =
     patch.enabled !== undefined ? (patch.enabled ? 1 : 0) : cur.enabled;
@@ -4428,7 +4525,7 @@ export async function appendTryChatMessages(
   ).toISOString();
   await db.pg.withTransaction(async (tx) => {
     const res = await tx.query<{ messages_json: unknown }>(
-      "SELECT messages_json FROM try_chat_sessions WHERE session_id = $1",
+      "SELECT messages_json FROM try_chat_sessions WHERE session_id = $1 FOR UPDATE",
       [sessionId],
     );
     if (!res.rows[0]) return;

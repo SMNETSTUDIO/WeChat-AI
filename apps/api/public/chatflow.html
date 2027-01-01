@@ -1560,13 +1560,25 @@
       };
     }
 
+    function safeCoord(v, fallback) {
+      const n = Number(v);
+      return Number.isFinite(n) ? Math.max(-100000, Math.min(100000, n)) : fallback;
+    }
+
     function ensurePositions(g) {
       let i = 0;
       for (const n of g.nodes) {
-        if (!n.position) {
-          n.position = { x: 80 + (i % 4) * 240, y: 80 + Math.floor(i / 4) * 160 };
+        const dx = 80 + (i % 4) * 240;
+        const dy = 80 + Math.floor(i / 4) * 160;
+        if (!n.position || typeof n.position !== "object") {
+          n.position = { x: dx, y: dy };
+        } else {
+          n.position = {
+            x: safeCoord(n.position.x, dx),
+            y: safeCoord(n.position.y, dy),
+          };
         }
-        if (!n.data) n.data = {};
+        if (!n.data || typeof n.data !== "object") n.data = {};
         i++;
       }
       return g;
@@ -1741,8 +1753,8 @@
       if (side === "out" && handle === "true") ratio = 0.35;
       if (side === "out" && handle === "false") ratio = 0.65;
       return {
-        x: (n.position?.x || 0) + (side === "in" ? 0 : w),
-        y: (n.position?.y || 0) + h * ratio,
+        x: safeCoord(n.position?.x, 0) + (side === "in" ? 0 : w),
+        y: safeCoord(n.position?.y, 0) + h * ratio,
       };
     }
 
@@ -1755,8 +1767,8 @@
         el.className = "node" + (n.id === selectedId ? " selected" : "");
         el.dataset.id = n.id;
         el.dataset.type = n.type;
-        el.style.left = (n.position?.x || 0) + "px";
-        el.style.top = (n.position?.y || 0) + "px";
+        el.style.left = safeCoord(n.position?.x, 0) + "px";
+        el.style.top = safeCoord(n.position?.y, 0) + "px";
         const meta = TYPE_META[n.type] || { label: n.type, icon: "bi-box" };
         const preview =
           n.type === "llm"
@@ -1771,7 +1783,7 @@
                     ? (n.data?.url || "")
                     : n.id;
         el.innerHTML =
-          `<div class="head"><span class="ttl"><i class="bi ${meta.icon}" aria-hidden="true"></i>${esc(n.label || meta.label)}</span><span class="kind">${esc(n.type)}</span></div>` +
+          `<div class="head"><span class="ttl"><i class="bi ${esc(meta.icon)}" aria-hidden="true"></i>${esc(n.label || meta.label)}</span><span class="kind">${esc(n.type)}</span></div>` +
           `<div class="body">${esc(preview || "—")}</div>` +
           (n.type !== "start" ? `<span class="port in" data-port="in"></span>` : "") +
           (n.type === "answer"
@@ -1806,35 +1818,45 @@
     function drawEdges() {
       if (!graph) return;
       const svg = $("edgeLayer");
-      const parts = [];
+      const SVG_NS = "http://www.w3.org/2000/svg";
+      svg.textContent = "";
       for (const e of graph.edges) {
         const a = anchor(e.source, "out", e.sourceHandle);
         const b = anchor(e.target, "in");
         const mx = (a.x + b.x) / 2;
-        const path = `M ${a.x} ${a.y} C ${mx} ${a.y}, ${mx} ${b.y}, ${b.x} ${b.y}`;
-        const label = e.sourceHandle || "";
+        const pathD = `M ${a.x} ${a.y} C ${mx} ${a.y}, ${mx} ${b.y}, ${b.x} ${b.y}`;
+        const label = e.sourceHandle === "true" || e.sourceHandle === "false" ? e.sourceHandle : "";
         const stroke =
           label === "true" ? "var(--green)" : label === "false" ? "var(--orange)" : "var(--blue)";
-        parts.push(
-          `<path d="${path}" fill="none" stroke="${stroke}" stroke-width="2" stroke-linecap="round" opacity=".8" data-edge="${esc(e.id)}" style="pointer-events:stroke;cursor:pointer" />`,
-        );
-        if (label) {
-          parts.push(
-            `<text class="edge-label" data-edge-label="${esc(e.id)}" x="${mx}" y="${(a.y + b.y) / 2 - 6}" text-anchor="middle">${esc(label)}</text>`,
-          );
-        }
-      }
-      svg.innerHTML = parts.join("");
-      svg.querySelectorAll("path[data-edge]").forEach((p) => {
-        p.addEventListener("dblclick", () => {
+        const pEl = document.createElementNS(SVG_NS, "path");
+        pEl.setAttribute("d", pathD);
+        pEl.setAttribute("fill", "none");
+        pEl.setAttribute("stroke", stroke);
+        pEl.setAttribute("stroke-width", "2");
+        pEl.setAttribute("stroke-linecap", "round");
+        pEl.setAttribute("opacity", ".8");
+        pEl.setAttribute("data-edge", String(e.id ?? ""));
+        pEl.setAttribute("style", "pointer-events:stroke;cursor:pointer");
+        pEl.addEventListener("dblclick", () => {
           if (!editable) return;
           pushHistory();
-          const id = p.getAttribute("data-edge");
-          graph.edges = graph.edges.filter((e) => e.id !== id);
+          const id = pEl.getAttribute("data-edge");
+          graph.edges = graph.edges.filter((x) => x.id !== id);
           render();
           toast("已删除连线");
         });
-      });
+        svg.appendChild(pEl);
+        if (label) {
+          const tEl = document.createElementNS(SVG_NS, "text");
+          tEl.setAttribute("class", "edge-label");
+          tEl.setAttribute("data-edge-label", String(e.id ?? ""));
+          tEl.setAttribute("x", String(mx));
+          tEl.setAttribute("y", String((a.y + b.y) / 2 - 6));
+          tEl.setAttribute("text-anchor", "middle");
+          tEl.textContent = label;
+          svg.appendChild(tEl);
+        }
+      }
     }
 
     function updateEdgesForNode(nodeId) {
@@ -1884,8 +1906,8 @@
         id,
         ox: ev.clientX,
         oy: ev.clientY,
-        sx: n.position.x,
-        sy: n.position.y,
+        sx: safeCoord(n.position.x, 0),
+        sy: safeCoord(n.position.y, 0),
         moved: false,
         snap: snapshotGraph(),
       };
@@ -1907,8 +1929,12 @@
       const a = anchor(linkFrom.id, "out", linkFrom.handle);
       const b = toCanvas(clientX, clientY);
       const mx = (a.x + b.x) / 2;
-      $("linkLayer").innerHTML =
-        `<path class="link-preview" d="M ${a.x} ${a.y} C ${mx} ${a.y}, ${mx} ${b.y}, ${b.x} ${b.y}" />`;
+      const layer = $("linkLayer");
+      const pEl = document.createElementNS("http://www.w3.org/2000/svg", "path");
+      pEl.setAttribute("class", "link-preview");
+      pEl.setAttribute("d", `M ${a.x} ${a.y} C ${mx} ${a.y}, ${mx} ${b.y}, ${b.x} ${b.y}`);
+      layer.textContent = "";
+      layer.appendChild(pEl);
     }
 
     function clearLinkPreview() {

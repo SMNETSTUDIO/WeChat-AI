@@ -319,6 +319,32 @@ function setAssetSandboxHeaders(reply: FastifyReply): void {
   );
 }
 
+function parseFiniteNum(v: unknown): number | undefined {
+  if (typeof v === "number") return Number.isFinite(v) ? v : undefined;
+  if (typeof v === "string" && v.trim() !== "") {
+    const n = Number(v.trim());
+    return Number.isFinite(n) ? n : undefined;
+  }
+  return undefined;
+}
+
+function maskInviteCode(code: string | null | undefined): string | null {
+  const s = String(code ?? "").trim();
+  if (!s) return null;
+  if (s.length <= 4) return "****";
+  return `${"*".repeat(s.length - 4)}${s.slice(-4)}`;
+}
+
+function redactUrlOrigin(raw: string | null | undefined): string {
+  const s = String(raw ?? "").trim();
+  if (!s) return "";
+  try {
+    return new URL(s).origin;
+  } catch {
+    return "[configured]";
+  }
+}
+
 function clampNonAdminProactive(input: {
   proactiveEnabled?: boolean;
   proactiveIdleHours?: number;
@@ -327,26 +353,21 @@ function clampNonAdminProactive(input: {
   proactiveQuietHours?: string | null;
 }) {
   const out = { ...input };
-  if (
-    typeof out.proactiveIdleHours === "number" &&
-    Number.isFinite(out.proactiveIdleHours)
-  ) {
-    out.proactiveIdleHours = Math.max(1, out.proactiveIdleHours);
+  const idle = parseFiniteNum(out.proactiveIdleHours);
+  if (out.proactiveIdleHours !== undefined) {
+    out.proactiveIdleHours = idle !== undefined ? Math.max(1, idle) : 1;
   }
-  if (
-    typeof out.proactiveMinIntervalHours === "number" &&
-    Number.isFinite(out.proactiveMinIntervalHours)
-  ) {
-    out.proactiveMinIntervalHours = Math.max(1, out.proactiveMinIntervalHours);
+  const minInterval = parseFiniteNum(out.proactiveMinIntervalHours);
+  if (out.proactiveMinIntervalHours !== undefined) {
+    out.proactiveMinIntervalHours =
+      minInterval !== undefined ? Math.max(1, minInterval) : 1;
   }
-  if (
-    typeof out.proactiveMaxPerDay === "number" &&
-    Number.isFinite(out.proactiveMaxPerDay)
-  ) {
-    out.proactiveMaxPerDay = Math.min(
-      20,
-      Math.max(0, Math.floor(out.proactiveMaxPerDay)),
-    );
+  const maxPerDay = parseFiniteNum(out.proactiveMaxPerDay);
+  if (out.proactiveMaxPerDay !== undefined) {
+    out.proactiveMaxPerDay =
+      maxPerDay !== undefined
+        ? Math.min(20, Math.max(1, Math.floor(maxPerDay)))
+        : 1;
   }
   return out;
 }
@@ -520,11 +541,16 @@ async function requireUser(
  * through our own LB — otherwise anyone hitting the origin directly picks their
  * own bucket and the auth limiters stop limiting. See client-ip.ts.
  */
-function clientIp(req: FastifyRequest, proxySecret: string): string {
+function clientIp(
+  req: FastifyRequest,
+  proxySecret: string,
+  trustProxyHeaders?: boolean,
+): string {
   return resolveClientIp({
     headers: req.headers,
     socketIp: req.ip,
     proxySecret,
+    trustProxyHeaders,
   });
 }
 
@@ -683,6 +709,9 @@ export async function registerRoutes(
   const bindCodeLimiter = new RateLimiter(10, 10 * 60_000);
   const blockLimiter = new RateLimiter(30, 10 * 60_000);
   const oauthLoginLimiter = new RateLimiter(30, 10 * 60_000);
+  const authLoginUserLimiter = new RateLimiter(8, 10 * 60_000);
+  const inviteGenLimiter = new RateLimiter(10, 10 * 60_000);
+  const llmProviderWriteLimiter = new RateLimiter(20, 10 * 60_000);
 
   let activeSseGlobal = 0;
   const activeSseByAdmin = new Map<string, number>();
@@ -822,7 +851,7 @@ export async function registerRoutes(
   app.get<{ Params: { id: string }; Querystring: { v?: string } }>(
     "/cdn/s/:id",
     async (req, reply) => {
-      const ip = clientIp(req, ctx.cfg.originProxySecret);
+      const ip = clientIp(req, ctx.cfg.originProxySecret, ctx.cfg.trustProxyHeaders);
       if (!cdnLimiter.tryTake(`cdn:${ip}`)) {
         return reply.code(429).send({ error: "rate limited" });
       }
@@ -912,7 +941,7 @@ export async function registerRoutes(
   });
 
   app.get("/api/v1/auth/login", async (req, reply) => {
-    const ip = clientIp(req, ctx.cfg.originProxySecret);
+    const ip = clientIp(req, ctx.cfg.originProxySecret, ctx.cfg.trustProxyHeaders);
     if (!oauthLoginLimiter.tryTake(`oauth:${ip}`)) {
       return reply.code(429).send({ error: "rate limited" });
     }
@@ -1038,14 +1067,16 @@ export async function registerRoutes(
     if (!ctx.cfg.localAuthEnabled) {
       return reply.code(503).send({ error: "local_auth_disabled" });
     }
-    const ip = clientIp(req, ctx.cfg.originProxySecret);
+    const ip = clientIp(req, ctx.cfg.originProxySecret, ctx.cfg.trustProxyHeaders);
     if (!authRegisterLimiter.tryTake(`reg:${ip}`)) {
       return reply.code(429).send({ error: "rate limited" });
     }
     const usernameRaw = String(req.body?.username || "");
     const password = String(req.body?.password || "");
     const inviteCode = String(req.body?.inviteCode || "");
-    const name = req.body?.name ? String(req.body.name).trim() : undefined;
+    const name = req.body?.name
+      ? String(req.body.name).trim().slice(0, 64)
+      : undefined;
 
     let username: string;
     try {
@@ -1107,14 +1138,23 @@ export async function registerRoutes(
             inviteCodeUsed: inviteRec?.code ?? null,
           },
           ctx.cfg.adminIds,
-          { firstUserIsAdmin: ctx.cfg.firstUserIsAdmin },
+          {
+            firstUserIsAdmin: ctx.cfg.firstUserIsAdmin,
+            requireBootstrap: needInvite && bootstrap,
+          },
         );
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        if (msg === "username_taken") {
+        if (msg === "username_taken" || msg === "username_reserved") {
           return reply.code(409).send({
-            error: "username_taken",
-            message: "用户名已被占用",
+            error: msg,
+            message: msg === "username_reserved" ? "用户名不可用" : "用户名已被占用",
+          });
+        }
+        if (msg === "bootstrap_completed") {
+          return reply.code(400).send({
+            error: "invalid_invite",
+            message: "邀请码无效或已使用",
           });
         }
         if (msg === "invalid_username" || msg === "reserved_username") {
@@ -1150,7 +1190,7 @@ export async function registerRoutes(
       username: user.username,
       method: "password",
       invitedBy: user.invited_by,
-      inviteCode: user.invite_code_used,
+      inviteCode: maskInviteCode(user.invite_code_used),
     });
     return { user: userPublicFields(user) };
   });
@@ -1161,13 +1201,13 @@ export async function registerRoutes(
       if (!ctx.cfg.localAuthEnabled) {
         return reply.code(503).send({ error: "local_auth_disabled" });
       }
-      const ip = clientIp(req, ctx.cfg.originProxySecret);
+      const ip = clientIp(req, ctx.cfg.originProxySecret, ctx.cfg.trustProxyHeaders);
       const usernameRaw = String(req.body?.username || "").trim();
       const password = String(req.body?.password || "");
       const unameKey = usernameRaw.toLowerCase() || "-";
       if (
         !authLoginLimiter.tryTake(`login:${ip}`) ||
-        !authLoginLimiter.tryTake(`loginu:${ip}:${unameKey}`)
+        !authLoginUserLimiter.tryTake(`loginu:${ip}:${unameKey}`)
       ) {
         return reply.code(429).send({ error: "rate limited" });
       }
@@ -1209,7 +1249,7 @@ export async function registerRoutes(
   app.get<{ Params: { code: string } }>(
     "/api/v1/auth/invite/:code",
     async (req, reply) => {
-      const ip = clientIp(req, ctx.cfg.originProxySecret);
+      const ip = clientIp(req, ctx.cfg.originProxySecret, ctx.cfg.trustProxyHeaders);
       if (!authInvitePeekLimiter.tryTake(`invpeek:${ip}`)) {
         return reply.code(429).send({ error: "rate limited" });
       }
@@ -1284,6 +1324,9 @@ export async function registerRoutes(
   app.post("/api/v1/me/invites", async (req, reply) => {
     const user = await requireUser(req, reply, ctx);
     if (!user) return;
+    if (!inviteGenLimiter.tryTake(`invgen:${user.id}`)) {
+      return reply.code(429).send({ error: "rate limited" });
+    }
     const settings = await getInviteSettings(
       ctx.db,
       inviteDefaultsFromCfg(ctx.cfg),
@@ -1312,7 +1355,7 @@ export async function registerRoutes(
         });
       }
       await writeAudit(ctx.db, "invite_created", user.id, {
-        code: result.invite.code,
+        code: maskInviteCode(result.invite.code),
       });
       return {
         code: result.invite.code,
@@ -1330,8 +1373,8 @@ export async function registerRoutes(
         },
       };
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      return reply.code(500).send({ error: message });
+      req.log.error({ err }, "invite creation failed");
+      return reply.code(500).send({ error: "invite_create_failed" });
     }
   });
 
@@ -1343,7 +1386,7 @@ export async function registerRoutes(
       const ok = await revokeInviteCode(ctx.db, user.id, req.params.code);
       if (!ok) return reply.code(404).send({ error: "not found" });
       await writeAudit(ctx.db, "invite_revoked", user.id, {
-        code: req.params.code,
+        code: maskInviteCode(req.params.code),
       });
       return { ok: true };
     },
@@ -2058,17 +2101,19 @@ export async function registerRoutes(
     });
     if (fieldErr) return reply.code(400).send({ error: fieldErr });
     try {
-      const graph = body.graph ?? createDefaultChatflowGraph();
-      validateChatflowGraph(graph, {
-        maxNodes: ctx.cfg.chatflowMaxNodes,
-      });
+      const { graph: cleanGraph } = validateChatflowGraph(
+        body.graph ?? createDefaultChatflowGraph(),
+        {
+          maxNodes: ctx.cfg.chatflowMaxNodes,
+        },
+      );
       const prompt =
         body.systemPrompt?.trim() ||
         (await getPublishedPrompt(ctx.db, p.id)) ||
         "你是一个有帮助的助手。";
       const persona = await updatePersonaMeta(ctx.db, p.id, {
         systemPrompt: prompt,
-        graphJson: graph,
+        graphJson: cleanGraph,
         mode: body.mode === "prompt" ? "prompt" : "chatflow",
       });
       await writeAudit(ctx.db, "persona_graph_saved", user.id, {
@@ -2076,7 +2121,7 @@ export async function registerRoutes(
       });
       return {
         persona: personaPublicDto(persona),
-        graph,
+        graph: cleanGraph,
       };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -2283,6 +2328,9 @@ export async function registerRoutes(
   }>("/api/v1/me/llm-providers", async (req, reply) => {
     const user = await requireUser(req, reply, ctx);
     if (!user) return;
+    if (!llmProviderWriteLimiter.tryTake(`llmpw:${user.id}`)) {
+      return reply.code(429).send({ error: "rate limited" });
+    }
     const secret = ctx.cfg.llmProviderSecret;
     if (!secret) {
       return reply
@@ -2328,6 +2376,9 @@ export async function registerRoutes(
   }>("/api/v1/me/llm-providers/:id", async (req, reply) => {
     const user = await requireUser(req, reply, ctx);
     if (!user) return;
+    if (!llmProviderWriteLimiter.tryTake(`llmpw:${user.id}`)) {
+      return reply.code(429).send({ error: "rate limited" });
+    }
     const secret = ctx.cfg.llmProviderSecret;
     if (!secret) {
       return reply
@@ -2354,6 +2405,9 @@ export async function registerRoutes(
     async (req, reply) => {
       const user = await requireUser(req, reply, ctx);
       if (!user) return;
+      if (!llmProviderWriteLimiter.tryTake(`llmpw:${user.id}`)) {
+        return reply.code(429).send({ error: "rate limited" });
+      }
       const ok = await deleteLlmProvider(ctx.db, req.params.id, user.id);
       if (!ok) return reply.code(404).send({ error: "not found" });
       await writeAudit(ctx.db, "llm_provider_delete", user.id, {
@@ -2901,7 +2955,7 @@ export async function registerRoutes(
         replyConcurrency: ctx.cfg.replyConcurrency,
         inboxMaxLen: ctx.cfg.inboxMaxLen,
         llmModel: ctx.cfg.llmModel,
-        llmBaseUrl: ctx.cfg.llmBaseUrl,
+        llmBaseUrl: redactUrlOrigin(ctx.cfg.llmBaseUrl),
         multiBubbleJson: ctx.cfg.multiBubbleJson,
         splitReply: ctx.cfg.splitReply,
         allowUnapproved: ctx.cfg.allowUnapproved,
@@ -3043,7 +3097,7 @@ export async function registerRoutes(
         replyConcurrency: ctx.cfg.replyConcurrency,
         inboxMaxLen: ctx.cfg.inboxMaxLen,
         llmModel: ctx.cfg.llmModel,
-        llmBaseUrl: ctx.cfg.llmBaseUrl,
+        llmBaseUrl: redactUrlOrigin(ctx.cfg.llmBaseUrl),
         multiBubbleJson: ctx.cfg.multiBubbleJson,
         splitReply: ctx.cfg.splitReply,
         allowUnapproved: ctx.cfg.allowUnapproved,
@@ -3294,6 +3348,12 @@ export async function registerRoutes(
   }>("/api/v1/admin/releases", { bodyLimit: ctx.cfg.uploadBodyLimit }, async (req, reply) => {
     const admin = await requireSuperAdmin(req, reply, ctx);
     if (!admin) return;
+    if (!ctx.cfg.otaEnabled) {
+      return reply.code(400).send({ error: "OTA_ENABLED=false" });
+    }
+    if (!ctx.cfg.otaSigningPubkey) {
+      return reply.code(400).send({ error: "ota_signing_pubkey_missing" });
+    }
     const body = req.body || {};
     const mode = (body.mode || "pack").trim();
 
@@ -3328,10 +3388,7 @@ export async function registerRoutes(
           createdAt: body.createdAt,
           signature: body.signature,
         });
-        if (
-          ctx.cfg.otaSigningPubkey &&
-          !verifyReleaseMetaSignature(meta, ctx.cfg.otaSigningPubkey)
-        ) {
+        if (!verifyReleaseMetaSignature(meta, ctx.cfg.otaSigningPubkey)) {
           return reply.code(400).send({ error: "release_signature_invalid" });
         }
         await publishRelease(ctx.db, meta, {
@@ -3352,6 +3409,7 @@ export async function registerRoutes(
           return reply.code(400).send({ error: "files_required" });
         }
         const entries: ReleaseFileEntry[] = [];
+        const blobs: Array<{ hash: string; data: Buffer }> = [];
         for (const f of rawFiles) {
           if (!f.dataBase64) {
             return reply
@@ -3370,12 +3428,12 @@ export async function registerRoutes(
               .code(400)
               .send({ error: "sha256_mismatch", path: f.path });
           }
-          await putBlobChunks(ctx.db, hash, data);
           entries.push({
             path: f.path,
             sha256: hash,
             size: data.length,
           });
+          blobs.push({ hash, data });
         }
         const meta = buildReleaseMeta({
           version: body.version || "",
@@ -3384,11 +3442,11 @@ export async function registerRoutes(
           createdAt: body.createdAt,
           signature: body.signature,
         });
-        if (
-          ctx.cfg.otaSigningPubkey &&
-          !verifyReleaseMetaSignature(meta, ctx.cfg.otaSigningPubkey)
-        ) {
+        if (!verifyReleaseMetaSignature(meta, ctx.cfg.otaSigningPubkey)) {
           return reply.code(400).send({ error: "release_signature_invalid" });
+        }
+        for (const b of blobs) {
+          await putBlobChunks(ctx.db, b.hash, b.data);
         }
         await publishRelease(ctx.db, meta, {
           setCurrent: body.setCurrent !== false,
@@ -3414,6 +3472,9 @@ export async function registerRoutes(
     async (req, reply) => {
       const admin = await requireSuperAdmin(req, reply, ctx);
       if (!admin) return;
+      if (!ctx.cfg.otaEnabled) {
+        return reply.code(400).send({ error: "OTA_ENABLED=false" });
+      }
       const version = (req.body?.version || "").trim();
       if (!version) {
         return reply.code(400).send({ error: "version required" });
@@ -3445,9 +3506,9 @@ export async function registerRoutes(
       return reply.code(400).send({ error: "workerId required" });
     }
     const confirm = (req.body?.confirm || "").trim();
-    if (confirm && confirm !== workerId) {
+    if (!confirm || confirm !== workerId) {
       return reply.code(400).send({
-        error: "confirm_mismatch",
+        error: confirm ? "confirm_mismatch" : "confirm_required",
         message: "confirm must equal workerId",
       });
     }
@@ -3587,9 +3648,9 @@ export async function registerRoutes(
     }
     // Require confirm match to avoid misclick (UI sends confirm=workerId)
     const confirm = (req.body?.confirm || "").trim();
-    if (confirm && confirm !== workerId) {
+    if (!confirm || confirm !== workerId) {
       return reply.code(400).send({
-        error: "confirm_mismatch",
+        error: confirm ? "confirm_mismatch" : "confirm_required",
         message: "confirm must equal workerId",
       });
     }
@@ -3963,6 +4024,9 @@ export async function registerRoutes(
         message: "系统首位管理员（超管）不可封禁",
       });
     }
+    if (target.is_admin && !(await isSuperAdmin(ctx.db, admin.id))) {
+      return reply.code(403).send({ error: "super_admin_required" });
+    }
     if (target.is_admin) {
       const adminCount = await countAdmins({ excludeBanned: true });
       if (adminCount <= 1) {
@@ -4001,6 +4065,9 @@ export async function registerRoutes(
       if (!admin) return;
       const target = await getUser(ctx.db, req.params.id);
       if (!target) return reply.code(404).send({ error: "not found" });
+      if (target.is_admin && !(await isSuperAdmin(ctx.db, admin.id))) {
+        return reply.code(403).send({ error: "super_admin_required" });
+      }
       const updated = await setUserBanned(ctx.db, target.id, false);
       await writeAudit(ctx.db, "user_unbanned", admin.id, {
         userId: target.id,
@@ -4027,6 +4094,9 @@ export async function registerRoutes(
         error: "cannot_delete_super_admin",
         message: "系统首位管理员（超管）不可删除",
       });
+    }
+    if (target.is_admin && !(await isSuperAdmin(ctx.db, admin.id))) {
+      return reply.code(403).send({ error: "super_admin_required" });
     }
     if (target.is_admin) {
       const adminCount = await countAdmins();
@@ -4343,6 +4413,16 @@ export async function registerRoutes(
     if (!admin) return;
     const bot = await getBotAccount(ctx.db, req.params.botId);
     if (!bot) return reply.code(404).send({ error: "not found" });
+    if (
+      bot.owner_user_id &&
+      bot.owner_user_id !== admin.id &&
+      !(await isSuperAdmin(ctx.db, admin.id))
+    ) {
+      const owner = await getUser(ctx.db, bot.owner_user_id);
+      if (owner?.is_admin || (await isSuperAdmin(ctx.db, bot.owner_user_id))) {
+        return reply.code(403).send({ error: "super_admin_required" });
+      }
+    }
     const displayName = req.body?.displayName;
     const status = req.body?.status;
     if (!displayName?.trim() && status !== "active" && status !== "inactive") {
@@ -4431,6 +4511,16 @@ export async function registerRoutes(
       if (!admin) return;
       const bot = await getBotAccount(ctx.db, req.params.botId);
       if (!bot) return reply.code(404).send({ error: "not found" });
+      if (
+        bot.owner_user_id &&
+        bot.owner_user_id !== admin.id &&
+        !(await isSuperAdmin(ctx.db, admin.id))
+      ) {
+        const owner = await getUser(ctx.db, bot.owner_user_id);
+        if (owner?.is_admin || (await isSuperAdmin(ctx.db, bot.owner_user_id))) {
+          return reply.code(403).send({ error: "super_admin_required" });
+        }
+      }
       ctx.worker.stopBot(bot.id);
       await deleteBotAccount(ctx.db, bot.id);
       await writeAudit(ctx.db, "admin_bot_deleted", admin.id, {
@@ -4628,8 +4718,14 @@ export async function registerRoutes(
   app.get("/api/v1/admin/audit", async (req, reply) => {
     const admin = await requireAdmin(req, reply, ctx);
     if (!admin) return;
-    const limit = Number((req.query as { limit?: string }).limit ?? "50");
-    return { logs: await listAuditLogs(ctx.db, Math.min(limit, 200)) };
+    const limit = Math.min(
+      Math.max(
+        Math.floor(parseFiniteNum((req.query as { limit?: string }).limit) ?? 50),
+        1,
+      ),
+      200,
+    );
+    return { logs: await listAuditLogs(ctx.db, limit) };
   });
 
   /**
@@ -4647,7 +4743,10 @@ export async function registerRoutes(
       types?: string;
       full?: string;
     };
-    const limit = Math.min(Math.max(Number(q.limit) || 100, 1), 300);
+    const limit = Math.min(
+      Math.max(Math.floor(parseFiniteNum(q.limit) ?? 100), 1),
+      300,
+    );
     const full = q.full === "1" || q.full === "true";
     const typeFilter = parseStreamTypeFilter(q.types);
     let events = await ctx.activityBus.recentMerged(limit);
@@ -4689,11 +4788,23 @@ export async function registerRoutes(
     const full = q.full === "1" || q.full === "true";
     const typeFilter = parseStreamTypeFilter(q.types);
     const heartbeatSec = Math.min(
-      Math.max(Number(q.heartbeat) || 15, 5),
+      Math.max(Math.floor(parseFiniteNum(q.heartbeat) ?? 15), 5),
       60,
     );
-    const backlogLimit = Math.min(Math.max(Number(q.limit) || 80, 0), 200);
+    const backlogLimit = Math.min(
+      Math.max(Math.floor(parseFiniteNum(q.limit) ?? 80), 0),
+      200,
+    );
     const bus = ctx.activityBus;
+
+    if (
+      req.raw.destroyed ||
+      req.raw.closed ||
+      reply.raw.destroyed ||
+      reply.raw.writableEnded
+    ) {
+      return;
+    }
 
     activeSseGlobal++;
     activeSseByAdmin.set(admin.id, adminCount + 1);
@@ -4708,7 +4819,14 @@ export async function registerRoutes(
       "X-Accel-Buffering": "no",
       "X-Content-Type-Options": "nosniff",
       "X-Frame-Options": "DENY",
+      "Referrer-Policy": "strict-origin-when-cross-origin",
+      "Cross-Origin-Opener-Policy": "same-origin",
+      "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
     };
+    if (ctx.cfg.cookieSecure) {
+      headers["Strict-Transport-Security"] =
+        "max-age=31536000; includeSubDomains";
+    }
     const origin = req.headers.origin;
     if (origin && ctx.cfg.corsOrigins.has(origin)) {
       headers["Access-Control-Allow-Origin"] = origin;
@@ -4746,6 +4864,11 @@ export async function registerRoutes(
     // Register before any await so early disconnects always release counters and avoid leaks
     req.raw.on("close", onClose);
     req.raw.on("error", onClose);
+    reply.raw.on("close", onClose);
+    if (req.raw.destroyed || reply.raw.destroyed) {
+      onClose();
+      return;
+    }
 
     const write = (chunk: string) => {
       if (closed) return;
@@ -4810,7 +4933,7 @@ export async function registerRoutes(
     if (!admin) return;
     const q = req.query as { day?: string; days?: string };
     if (q.days) {
-      const n = Math.min(Math.max(Number(q.days) || 7, 1), 30);
+      const n = Math.min(Math.max(Math.floor(parseFiniteNum(q.days) ?? 7), 1), 30);
       // Each day is an independent multi-RTT read — fan them out. 30 days
       // used to be ~30x the latency of one.
       const days = await Promise.all(
@@ -4929,10 +5052,11 @@ export async function registerRoutes(
     const fieldErr = validatePersonaTextFields(body);
     if (fieldErr) return reply.code(400).send({ error: fieldErr });
     try {
+      let cleanGraph: unknown;
       if (body.graphJson !== undefined) {
-        validateChatflowGraph(body.graphJson, {
+        cleanGraph = validateChatflowGraph(body.graphJson, {
           maxNodes: ctx.cfg.chatflowMaxNodes,
-        });
+        }).graph;
       }
       const patch: Parameters<typeof updatePersonaMeta>[2] = {};
       if (body.displayName !== undefined) patch.displayName = body.displayName;
@@ -4951,8 +5075,8 @@ export async function registerRoutes(
       if (typeof body.webSearchEnabled === "boolean") {
         patch.webSearchEnabled = body.webSearchEnabled;
       }
-      if (body.graphJson !== undefined) {
-        patch.graphJson = body.graphJson;
+      if (cleanGraph !== undefined) {
+        patch.graphJson = cleanGraph;
       }
       const persona = await updatePersonaMeta(ctx.db, p.id, patch);
       await writeAudit(ctx.db, "admin_persona_updated", admin.id, {

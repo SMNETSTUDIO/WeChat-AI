@@ -6,3 +6,12 @@ packages:
 # esbuild (via tsx) needs its postinstall to download the native binary.
 allowBuilds:
   esbuild: true
+
+overrides:
+  "fast-uri": "^4.2.4"
+  "semver@7": ">=7.8.6"
+  "zod": "^4.6.6"
+
+peerDependencyRules:
+  allowedVersions:
+    "openai>zod": "*"

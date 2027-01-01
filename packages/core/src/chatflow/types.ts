@@ -14,6 +14,8 @@ export interface ChatflowNodeBase {
   type: ChatflowNodeType;
   /** Display label in UI */
   label?: string;
+  /** Optional editor canvas coordinates (sanitized finite numbers) */
+  position?: { x: number; y: number };
   data?: Record<string, unknown>;
 }
 

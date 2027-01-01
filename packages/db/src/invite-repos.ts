@@ -350,6 +350,8 @@ export async function createInviteCode(
     const expiresAt = new Date(now.getTime() + ttl * 1000).toISOString();
 
     const outcome = await db.pg.withTransaction(async (tx) => {
+      // Serialize concurrent invite generation per user to enforce pending & window quotas.
+      await tx.query("SELECT id FROM users WHERE id = $1 FOR UPDATE", [inviterUserId]);
       await tx.query(
         "DELETE FROM invites WHERE inviter_user_id = $1 AND used_by_user_id IS NULL AND expires_at <= $2",
         [inviterUserId, nowStr],
@@ -456,7 +458,7 @@ export async function revokeInviteCode(
   const c = normalizeInviteCode(code);
   if (!c) return false;
   const res = await db.pg.query(
-    "DELETE FROM invites WHERE code = $1 AND inviter_user_id = $2",
+    "DELETE FROM invites WHERE code = $1 AND inviter_user_id = $2 AND used_by_user_id IS NULL",
     [c, userId],
   );
   return res.rowCount > 0;

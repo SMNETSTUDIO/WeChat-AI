@@ -107,6 +107,7 @@ export function registerRequestLogging(
       headers: req.headers,
       socketIp: req.ip,
       proxySecret: cfg.originProxySecret,
+      trustProxyHeaders: cfg.trustProxyHeaders,
     });
     const line = describeRequest({
       method: req.method,
@@ -124,9 +125,9 @@ export function registerRequestLogging(
 }
 
 const DEFAULT_HTML_CSP =
-  "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; " +
+  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
   "img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self' https:; " +
-  "frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+  "object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
 
 export function registerSecurityHeaders(
   app: FastifyInstance,
@@ -141,6 +142,9 @@ export function registerSecurityHeaders(
     }
     if (!reply.hasHeader("referrer-policy")) {
       reply.header("Referrer-Policy", "strict-origin-when-cross-origin");
+    }
+    if (!reply.hasHeader("cross-origin-opener-policy")) {
+      reply.header("Cross-Origin-Opener-Policy", "same-origin");
     }
     if (!reply.hasHeader("permissions-policy")) {
       reply.header(

@@ -26,9 +26,7 @@ function decodePeerKeyPart(raw: string): string {
 }
 
 function hashSessionKeyId(sid: string): string {
-  return sid.startsWith("h_")
-    ? sid
-    : `h_${crypto.createHash("sha256").update(sid).digest("hex")}`;
+  return `h_${crypto.createHash("sha256").update(sid).digest("hex")}`;
 }
 
 function safeJson<T>(raw: string | null | undefined): T | null {
@@ -448,7 +446,8 @@ export async function migrateRedisToPostgres(
   // 5. user_llm_providers
   for (const k of llmpKeys) {
     const row = safeJson<Record<string, unknown>>(await redis.get(k));
-    if (!row?.id || !row.ownerUserId) continue;
+    const ownerUserId = String(row?.ownerUserId || row?.owner_user_id || "");
+    if (!row?.id || !ownerUserId) continue;
     const enc = String(row.apiKeyEnc || row.api_key_enc || row.apiKey || "");
     if (!enc) continue;
     bump("user_llm_providers");
@@ -467,14 +466,14 @@ export async function migrateRedisToPostgres(
                updated_at = EXCLUDED.updated_at`,
         [
           String(row.id),
-          String(row.ownerUserId),
+          ownerUserId,
           String(row.name || ""),
-          String(row.baseUrl || ""),
+          String(row.baseUrl || row.base_url || ""),
           enc,
-          String(row.model || ""),
-          row.enabled === false ? false : true,
-          String(row.createdAt || nowIso()),
-          String(row.updatedAt || nowIso()),
+          String(row.model || row.default_model || row.defaultModel || ""),
+          row.enabled === false || row.enabled === 0 ? false : true,
+          String(row.createdAt || row.created_at || nowIso()),
+          String(row.updatedAt || row.updated_at || nowIso()),
         ],
       );
     }
@@ -1209,7 +1208,12 @@ export async function migrateRedisToPostgres(
   }
 
   // 13. ota_releases, ota_blobs, ota_worker_jobs, worker_weights
-  const currentRelease = (await redis.get("wa:release:current")) ?? "";
+  const rawCurrentRelease = ((await redis.get("wa:release:current")) ?? "").trim();
+  let currentRelease = rawCurrentRelease;
+  if (rawCurrentRelease.startsWith("{")) {
+    const parsedCur = safeJson<{ version?: unknown }>(rawCurrentRelease);
+    currentRelease = parsedCur?.version ? String(parsedCur.version) : "";
+  }
   if (keySet.has("wa:release:current")) trackPurge("wa:release:current");
   for (const k of releaseMetaKeys) {
     const meta = safeJson<Record<string, unknown>>(await redis.get(k));
@@ -1229,10 +1233,11 @@ export async function migrateRedisToPostgres(
   }
   for (const k of releaseBlobMetaKeys) {
     const meta = safeJson<{ chunks?: number; size?: number }>(await redis.get(k));
-    const sha = k.slice("wa:release:blob:".length);
+    const sha = k.slice("wa:release:blob:".length).toLowerCase();
     const chunkCount = Math.max(0, Number(meta?.chunks ?? 0) || 0);
     if (!chunkCount) continue;
     const parts: Buffer[] = [];
+    const chunkKeys: string[] = [];
     let ok = true;
     for (let i = 0; i < chunkCount; i++) {
       const ck = `wa:release:blob:${sha}:${i}`;
@@ -1243,11 +1248,17 @@ export async function migrateRedisToPostgres(
         break;
       }
       parts.push(buf);
-      trackPurge(ck);
+      chunkKeys.push(ck);
     }
     if (!ok) continue;
     const data = Buffer.concat(parts);
+    const actualSha = crypto.createHash("sha256").update(data).digest("hex");
+    if (actualSha !== sha) {
+      warnings.push(`OTA blob sha256 mismatch for ${sha} (got ${actualSha})`);
+      continue;
+    }
     bump("ota_blobs");
+    for (const ck of chunkKeys) trackPurge(ck);
     trackPurge(k);
     if (!dryRun) {
       await pg.query(
@@ -1329,12 +1340,19 @@ export async function migrateRedisToPostgres(
   // Verify row counts in PostgreSQL.
   if (opts.verify && !dryRun) {
     const tables = [
+      "system_settings",
       "users",
       "sessions",
+      "oauth_states",
+      "invites",
+      "invite_gen_events",
+      "user_llm_providers",
       "bot_accounts",
       "bot_credentials",
+      "bot_login_sessions",
       "personas",
       "persona_versions",
+      "user_persona_library",
       "peers",
       "peer_assignments",
       "peer_context_tokens",
@@ -1343,13 +1361,21 @@ export async function migrateRedisToPostgres(
       "memories",
       "stickers",
       "sticker_blobs",
+      "user_sticker_library",
+      "wechat_bind_codes",
       "wechat_binds",
       "user_blocks",
+      "p2p_connect_requests",
+      "p2p_sessions",
+      "try_chat_sessions",
       "broadcast_jobs",
       "usage_daily",
+      "usage_daily_users",
+      "usage_daily_bots",
       "audit_logs",
       "ota_releases",
       "ota_blobs",
+      "ota_worker_jobs",
       "worker_weights",
     ];
     for (const tbl of tables) {

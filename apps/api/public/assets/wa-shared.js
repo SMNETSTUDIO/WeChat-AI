@@ -20,10 +20,14 @@
     });
   }
 
+  function stripCtrl(raw) {
+    return raw.replace(/[\u0000-\u001f\u007f]+/g, "").trim();
+  }
+
   function safeHttpUrl(raw, fallback) {
     const fb = fallback === undefined ? "#" : fallback;
     if (typeof raw !== "string") return fb;
-    const s = raw.trim();
+    const s = stripCtrl(raw);
     if (!s) return fb;
     if (s.startsWith("/") && !s.startsWith("//") && !s.includes("\\")) {
       return s;
@@ -42,12 +46,18 @@
   function safeMediaUrl(raw, fallback) {
     const fb = fallback === undefined ? "" : fallback;
     if (typeof raw !== "string") return fb;
-    const s = raw.trim();
+    const s = stripCtrl(raw);
     if (!s) return fb;
     if (s.startsWith("/") && !s.startsWith("//") && !s.includes("\\")) {
       return s;
     }
-    if (s.startsWith("blob:")) return s;
+    if (s.toLowerCase().startsWith("blob:")) {
+      const origin = global.location && global.location.origin;
+      if (origin && origin !== "null" && s.startsWith("blob:" + origin + "/")) {
+        return s;
+      }
+      return fb;
+    }
     if (SAFE_DATA_IMAGE_RE.test(s)) return s;
     try {
       const u = new URL(s, global.location ? global.location.origin : "https://local.invalid");

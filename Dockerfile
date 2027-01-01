@@ -53,7 +53,7 @@ RUN find apps packages -name '*.test.ts' -delete \
   && mkdir -p /home/appuser \
   && groupadd --system --gid 1001 nodejs \
   && useradd --system --uid 1001 --gid nodejs --home-dir /home/appuser --no-create-home appuser \
-  && chown -R appuser:nodejs /app /pnpm /home/appuser
+  && chown -R appuser:nodejs /home/appuser
 
 USER appuser
 

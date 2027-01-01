@@ -118,8 +118,6 @@ const WORKER_KEYS: RuntimeSettingKey[] = [
   "p2pMaxRequestsPerDay",
   "nodeLabel",
   "nodeRegion",
-  "otaEnabled",
-  "otaAllowInstall",
 ];
 
 const STREAM_KEYS: RuntimeSettingKey[] = [
@@ -270,8 +268,6 @@ export function applyRuntimeConfigToServices(
       },
       nodeLabel: cfg.nodeLabel,
       nodeRegion: cfg.nodeRegion,
-      otaEnabled: cfg.otaEnabled,
-      otaAllowInstall: cfg.otaAllowInstall,
     });
   }
 

@@ -300,24 +300,35 @@ export async function publishRelease(
   if (!isValidReleaseVersion(meta.version)) {
     throw new Error("invalid_version");
   }
+  for (const f of meta.files) {
+    const p = normalizeOtaPath(f.path);
+    if (!p || p !== f.path || !isAllowedOtaPath(p)) {
+      throw new Error(`path_not_allowed:${f.path}`);
+    }
+    assertSha256(f.sha256);
+  }
+  const expectedPack = computePackSha256(meta.files);
+  if ((meta.packSha256 || "").toLowerCase() !== expectedPack) {
+    throw new Error("pack_sha256_mismatch");
+  }
   const setCurrent = opts?.setCurrent !== false;
   const hashes = [...new Set(meta.files.map((f) => assertSha256(f.sha256)))];
-  if (hashes.length) {
-    const res = await db.pg.query<{ sha256: string }>(
-      "SELECT sha256 FROM ota_blobs WHERE sha256 = ANY($1::text[])",
-      [hashes],
-    );
-    const present = new Set(res.rows.map((r) => String(r.sha256)));
-    const missing = meta.files
-      .filter((f) => !present.has(f.sha256.toLowerCase()))
-      .slice(0, 10)
-      .map((f) => f.path);
-    if (missing.length) {
-      throw new Error(`missing_blobs:${missing.join(",")}`);
-    }
-  }
 
   await db.pg.withTransaction(async (tx) => {
+    if (hashes.length) {
+      const res = await tx.query<{ sha256: string }>(
+        "SELECT sha256 FROM ota_blobs WHERE sha256 = ANY($1::text[])",
+        [hashes],
+      );
+      const present = new Set(res.rows.map((r) => String(r.sha256)));
+      const missing = meta.files
+        .filter((f) => !present.has(f.sha256.toLowerCase()))
+        .slice(0, 10)
+        .map((f) => f.path);
+      if (missing.length) {
+        throw new Error(`missing_blobs:${missing.join(",")}`);
+      }
+    }
     if (setCurrent) {
       await tx.query("UPDATE ota_releases SET is_current = FALSE WHERE is_current = TRUE");
     }

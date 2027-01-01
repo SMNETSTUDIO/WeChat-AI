@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import pg from "pg";
 
 const { Pool } = pg;
@@ -76,17 +77,69 @@ export function isPlaceholderDatabaseUrl(url: string | undefined | null): boolea
 }
 
 export function redactDatabaseUrl(url: string): string {
-  return url.replace(/:\/\/([^:@/]+):([^@/]+)@/, "://$1:***@");
+  return String(url || "")
+    .replace(/:\/\/([^:/?#]+):([^/?#]*)@/, "://$1:***@")
+    .replace(/([?&](?:ssl)?password=)[^&#]*/gi, "$1***");
 }
 
-function shouldUsePgSsl(url: string): boolean | { rejectUnauthorized: boolean } {
-  if (process.env.PG_SSL === "false") return false;
-  if (process.env.PG_SSL === "true") return { rejectUnauthorized: true };
-  if (process.env.PG_SSL === "no-verify") return { rejectUnauthorized: false };
-  if (/[?&]sslmode=(require|verify-full|verify-ca)\b/i.test(url)) {
-    return { rejectUnauthorized: !/sslmode=require\b/i.test(url) || process.env.PG_SSL_REJECT_UNAUTHORIZED === "true" };
+function loadPgSslCa(): string | undefined {
+  const raw = (process.env.PG_SSL_CA ?? "").trim();
+  if (!raw) return undefined;
+  if (raw.includes("BEGIN CERTIFICATE")) return raw.replace(/\\n/g, "\n");
+  try {
+    return readFileSync(raw, "utf8");
+  } catch (err) {
+    throw new Error(
+      `Failed to read PG_SSL_CA file: ${err instanceof Error ? err.message : String(err)}`,
+    );
   }
-  return false;
+}
+
+function stripUrlSslParams(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl);
+    u.searchParams.delete("sslmode");
+    u.searchParams.delete("ssl");
+    u.searchParams.delete("uselibpqcompat");
+    return u.toString();
+  } catch {
+    return rawUrl
+      .replace(/([?&])(sslmode|ssl|uselibpqcompat)=[^&#]*(&?)/gi, (_, p1, _k, p3) =>
+        p3 ? p1 : "",
+      )
+      .replace(/[?&]$/, "");
+  }
+}
+
+function shouldUsePgSsl(
+  url: string,
+): { connectionString: string; ssl: boolean | { rejectUnauthorized: boolean; ca?: string } } {
+  const ca = loadPgSslCa();
+  const explicit = (process.env.PG_SSL ?? "").trim().toLowerCase();
+  if (explicit === "false") {
+    return { connectionString: stripUrlSslParams(url), ssl: false };
+  }
+  if (explicit === "true") {
+    return {
+      connectionString: stripUrlSslParams(url),
+      ssl: ca ? { rejectUnauthorized: true, ca } : { rejectUnauthorized: true },
+    };
+  }
+  if (explicit === "no-verify") {
+    return {
+      connectionString: stripUrlSslParams(url),
+      ssl: ca ? { rejectUnauthorized: false, ca } : { rejectUnauthorized: false },
+    };
+  }
+  if (/[?&]sslmode=(require|verify-full|verify-ca)\b/i.test(url)) {
+    const rejectUnauthorized =
+      process.env.PG_SSL_REJECT_UNAUTHORIZED === "false" ? false : true;
+    return {
+      connectionString: stripUrlSslParams(url),
+      ssl: ca ? { rejectUnauthorized, ca } : { rejectUnauthorized },
+    };
+  }
+  return { connectionString: url, ssl: false };
 }
 
 export class PgPoolClient implements SqlClient {
@@ -103,12 +156,20 @@ export class PgPoolClient implements SqlClient {
       5000,
       Number(process.env.PG_IDLE_TIMEOUT_MS ?? "30000") || 30_000,
     );
-    const ssl = shouldUsePgSsl(databaseUrl);
+    const rawStmtTimeout = process.env.PG_STATEMENT_TIMEOUT_MS;
+    const stmtTimeout =
+      rawStmtTimeout === undefined || rawStmtTimeout.trim() === ""
+        ? 30_000
+        : Math.floor(Number(rawStmtTimeout));
+    const statementTimeout =
+      Number.isFinite(stmtTimeout) && stmtTimeout > 0 ? stmtTimeout : undefined;
+    const { connectionString, ssl } = shouldUsePgSsl(databaseUrl);
     this.pool = new Pool({
-      connectionString: databaseUrl,
+      connectionString,
       max,
       connectionTimeoutMillis,
       idleTimeoutMillis,
+      ...(statementTimeout ? { statement_timeout: statementTimeout } : {}),
       ...(ssl ? { ssl } : {}),
     });
     this.pool.on("error", (err: Error) => {
@@ -130,6 +191,7 @@ export class PgPoolClient implements SqlClient {
 
   async withTransaction<T>(fn: (tx: SqlExecutor) => Promise<T>): Promise<T> {
     const client = await this.pool.connect();
+    let destroyClient = false;
     try {
       await client.query("BEGIN");
       const tx: SqlExecutor = {
@@ -145,11 +207,11 @@ export class PgPoolClient implements SqlClient {
       try {
         await client.query("ROLLBACK");
       } catch {
-        /* ignore rollback failure */
+        destroyClient = true;
       }
       throw err;
     } finally {
-      client.release();
+      client.release(destroyClient);
     }
   }
 

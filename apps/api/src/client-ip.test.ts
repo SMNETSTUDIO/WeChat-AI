@@ -84,11 +84,21 @@ describe("resolveClientIp with a proxy secret configured", () => {
 });
 
 describe("resolveClientIp with no proxy secret configured", () => {
-  // Legacy behaviour, kept so upgrading an existing Cloudflare deployment does
-  // not collapse every user into the edge's single bucket. Insecure by design;
-  // proxySecretWarning() is what tells the operator.
-  it("still honours forwarded headers", () => {
-    assert.equal(at({ "cf-connecting-ip": "203.0.113.9" }, ""), "203.0.113.9");
+  it("fails closed by ignoring spoofable forwarded headers by default", () => {
+    assert.equal(at({ "cf-connecting-ip": "203.0.113.9" }, ""), "10.0.0.1");
+    assert.equal(at({ "x-forwarded-for": "203.0.113.9" }, ""), "10.0.0.1");
+  });
+
+  it("honours forwarded headers only when trustProxyHeaders is explicitly true", () => {
+    assert.equal(
+      resolveClientIp({
+        headers: { "cf-connecting-ip": "203.0.113.9" },
+        socketIp: "10.0.0.1",
+        proxySecret: "",
+        trustProxyHeaders: true,
+      }),
+      "203.0.113.9",
+    );
   });
 
   it("does not treat an absent secret as a matching secret", () => {
@@ -101,11 +111,17 @@ describe("resolveClientIp with no proxy secret configured", () => {
 });
 
 describe("proxySecretWarning", () => {
-  it("warns while the origin trusts headers on sight", () => {
-    assert.match(String(proxySecretWarning("")), /ORIGIN_PROXY_SECRET/);
+  it("stays quiet under fail-closed default when proxy headers are untrusted", () => {
+    assert.equal(proxySecretWarning(""), null);
+    assert.equal(proxySecretWarning("", false), null);
+  });
+
+  it("warns when trustProxyHeaders is true without ORIGIN_PROXY_SECRET", () => {
+    assert.match(String(proxySecretWarning("", true)), /ORIGIN_PROXY_SECRET/);
   });
 
   it("stays quiet once a secret is set", () => {
     assert.equal(proxySecretWarning(SECRET), null);
+    assert.equal(proxySecretWarning(SECRET, true), null);
   });
 });

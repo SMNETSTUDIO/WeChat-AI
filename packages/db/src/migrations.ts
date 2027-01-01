@@ -33,49 +33,30 @@ function splitSqlStatements(sql: string): string[] {
  */
 export async function runMigrations(pg: SqlClient): Promise<string[]> {
   const applied: string[] = [];
-  const useLock = pg.dialect === "pg";
-  if (useLock) {
-    await pg.query("SELECT pg_advisory_lock($1)", [MIGRATION_ADVISORY_LOCK_KEY]);
-  }
-  try {
-    await pg.query(`
+  await pg.withTransaction(async (tx) => {
+    if (pg.dialect === "pg") {
+      await tx.query("SELECT pg_advisory_xact_lock($1)", [MIGRATION_ADVISORY_LOCK_KEY]);
+    }
+    await tx.query(`
       CREATE TABLE IF NOT EXISTS schema_migrations (
         id TEXT PRIMARY KEY,
         applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       )
     `);
-    const existingRes = await pg.query<{ id: string }>("SELECT id FROM schema_migrations");
+    const existingRes = await tx.query<{ id: string }>("SELECT id FROM schema_migrations");
     const done = new Set(existingRes.rows.map((r) => String(r.id)));
 
     for (const m of MIGRATIONS) {
       if (done.has(m.id)) continue;
-      if (typeof pg.exec === "function") {
-        await pg.exec(m.sql);
-        await pg.query(
-          "INSERT INTO schema_migrations (id) VALUES ($1) ON CONFLICT (id) DO NOTHING",
-          [m.id],
-        );
-      } else {
-        await pg.withTransaction(async (tx) => {
-          for (const stmt of splitSqlStatements(m.sql)) {
-            await tx.query(stmt);
-          }
-          await tx.query(
-            "INSERT INTO schema_migrations (id) VALUES ($1) ON CONFLICT (id) DO NOTHING",
-            [m.id],
-          );
-        });
+      for (const stmt of splitSqlStatements(m.sql)) {
+        await tx.query(stmt);
       }
+      await tx.query(
+        "INSERT INTO schema_migrations (id) VALUES ($1) ON CONFLICT (id) DO NOTHING",
+        [m.id],
+      );
       applied.push(m.id);
     }
-  } finally {
-    if (useLock) {
-      try {
-        await pg.query("SELECT pg_advisory_unlock($1)", [MIGRATION_ADVISORY_LOCK_KEY]);
-      } catch {
-        /* ignore unlock error on closed conn */
-      }
-    }
-  }
+  });
   return applied;
 }

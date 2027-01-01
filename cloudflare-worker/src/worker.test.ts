@@ -102,4 +102,26 @@ describe("cloudflare-worker fetch handler", () => {
       globalThis.fetch = origFetch;
     }
   });
+
+  it("hides internal error detail and sets security headers on 502", async () => {
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async () => {
+      throw new Error("internal socket failure 10.0.0.99:8787");
+    }) as typeof fetch;
+    try {
+      const res = await worker.fetch(
+        new Request("https://lb.example.com/api/v1/health"),
+        { ORIGINS: "https://o1.example.com" },
+      );
+      assert.equal(res.status, 502);
+      const body = (await res.json()) as Record<string, unknown>;
+      assert.equal(body.detail, undefined);
+      assert.equal(JSON.stringify(body).includes("10.0.0.99"), false);
+      assert.equal(res.headers.get("cache-control"), "no-store");
+      assert.equal(res.headers.get("x-content-type-options"), "nosniff");
+      assert.equal(res.headers.get("cross-origin-opener-policy"), "same-origin");
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });

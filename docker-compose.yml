@@ -12,8 +12,17 @@ services:
       - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - wechat-ai-pgdata:/var/lib/postgresql/data
+    networks:
+      - backend
     security_opt:
       - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: ${POSTGRES_MEM_LIMIT:-1g}
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-wechat_ai} -d ${POSTGRES_DB:-wechat_ai}"]
       interval: 10s
@@ -27,13 +36,24 @@ services:
     image: redis:7-alpine
     container_name: wechat-ai-redis
     restart: unless-stopped
-    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "256mb", "--maxmemory-policy", "volatile-lru"]
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD in .env when using redis profile}
+    command: ["sh", "-c", "exec redis-server --save '' --appendonly no --maxmemory 256mb --maxmemory-policy volatile-lru --requirepass \"$REDIS_PASSWORD\""]
     ports:
       - "127.0.0.1:${REDIS_PORT:-6379}:6379"
+    networks:
+      - backend
     security_opt:
       - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: ${REDIS_MEM_LIMIT:-384m}
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -53,6 +73,10 @@ services:
     # override WECHAT_AI_BIND=0.0.0.0 only when explicitly exposing directly.
     ports:
       - "${WECHAT_AI_BIND:-127.0.0.1}:${WECHAT_AI_PORT:-8787}:8787"
+    networks:
+      - backend
+      - tools
+      - egress
     env_file:
       - .env
     environment:
@@ -95,6 +119,9 @@ services:
     # Internal network only — never publish unauthenticated sidecar port to 0.0.0.0.
     expose:
       - "7860"
+    networks:
+      - tools
+      - egress
     read_only: true
     tmpfs:
       - /tmp
@@ -131,6 +158,13 @@ services:
       timeout: 8s
       retries: 3
       start_period: 25s
+
+networks:
+  backend:
+    internal: true
+  tools:
+    internal: true
+  egress:
 
 volumes:
   wechat-ai-pgdata:

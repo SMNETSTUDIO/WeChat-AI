@@ -196,9 +196,10 @@ async def test_uses_shared_client_and_concurrency_semaphore(backend, monkeypatch
         seen["client"] = shared
         return shared
 
-    def spy_semaphore(limit: int) -> asyncio.Semaphore:
+    def spy_semaphore(limit: int, *, pool: str = "default") -> asyncio.Semaphore:
         seen["limit"] = limit
-        return http_client.get_concurrency_semaphore(limit)
+        seen["pool"] = pool
+        return http_client.get_concurrency_semaphore(limit, pool=pool)
 
     monkeypatch.setattr(web_search, "get_shared_client", spy_client)
     monkeypatch.setattr(web_search, "get_concurrency_semaphore", spy_semaphore)
@@ -213,7 +214,7 @@ async def test_uses_shared_client_and_concurrency_semaphore(backend, monkeypatch
         max_results=3,
         settings=parallel_settings(MAX_CONCURRENT_REQUESTS=7),
     )
-    assert seen == {"client": shared, "limit": 7}
+    assert seen == {"client": shared, "limit": 7, "pool": "search"}
 
 
 @pytest.mark.asyncio

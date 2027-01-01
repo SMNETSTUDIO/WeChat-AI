@@ -56,27 +56,38 @@ class BodySizeLimitMiddleware:
             await self.app(scope, receive, send)
             return
 
+        import asyncio
+
         chunks: list[bytes] = []
         received = 0
-        while True:
-            msg = await receive()
-            if msg["type"] == "http.disconnect":
-                return
-            if msg["type"] != "http.request":
-                break
-            body = msg.get("body") or b""
-            if body:
-                received += len(body)
-                if received > self.max_bytes:
-                    resp = JSONResponse(
-                        status_code=413,
-                        content={"detail": "request body too large"},
-                    )
-                    await resp(scope, receive, send)
-                    return
-                chunks.append(body)
-            if not msg.get("more_body", False):
-                break
+        try:
+            async with asyncio.timeout(10.0):
+                while True:
+                    msg = await receive()
+                    if msg["type"] == "http.disconnect":
+                        return
+                    if msg["type"] != "http.request":
+                        break
+                    body = msg.get("body") or b""
+                    if body:
+                        received += len(body)
+                        if received > self.max_bytes:
+                            resp = JSONResponse(
+                                status_code=413,
+                                content={"detail": "request body too large"},
+                            )
+                            await resp(scope, receive, send)
+                            return
+                        chunks.append(body)
+                    if not msg.get("more_body", False):
+                        break
+        except TimeoutError:
+            resp = JSONResponse(
+                status_code=408,
+                content={"detail": "request body read timeout"},
+            )
+            await resp(scope, receive, send)
+            return
 
         full_body = b"".join(chunks)
         sent = False

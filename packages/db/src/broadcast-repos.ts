@@ -306,7 +306,7 @@ export async function saveBroadcastJob(
 ): Promise<void> {
   await db.ensureMigrated();
   job.updatedAt = nowIso();
-  await db.pg.query(
+  const res = await db.pg.query(
     `UPDATE broadcast_jobs
         SET updated_at = $2,
             status = $3,
@@ -316,7 +316,8 @@ export async function saveBroadcastJob(
             error = $7,
             started_at = $8,
             finished_at = $9
-      WHERE id = $1`,
+      WHERE id = $1
+        AND ($3::text <> 'running' OR status IN ('pending', 'running'))`,
     [
       job.id,
       job.updatedAt,
@@ -329,6 +330,10 @@ export async function saveBroadcastJob(
       job.finishedAt ?? null,
     ],
   );
+  if (job.status === "running" && res.rowCount === 0) {
+    const latest = await getBroadcastJob(db, job.id, false);
+    if (latest) job.status = latest.status;
+  }
 }
 
 export async function listBroadcastJobs(
@@ -441,14 +446,24 @@ export async function cancelBroadcastJob(
   db: RedisStore,
   jobId: string,
 ): Promise<BroadcastJob | null> {
-  const job = await getBroadcastJob(db, jobId, false);
-  if (!job) return null;
-  if (job.status !== "pending" && job.status !== "running") {
-    throw new Error(`cannot cancel job in status ${job.status}`);
+  await db.ensureMigrated();
+  const now = nowIso();
+  const res = await db.pg.query(
+    `UPDATE broadcast_jobs
+        SET status = 'cancelled',
+            finished_at = $2,
+            updated_at = $2
+      WHERE id = $1
+        AND status IN ('pending', 'running')
+      RETURNING id, created_by, created_at, updated_at, status, text, scope, bot_ids_json, targets_json, stats_json, failures_json, cursor_idx, error, started_at, finished_at`,
+    [jobId, now],
+  );
+  if (!res.rows[0]) {
+    const existing = await getBroadcastJob(db, jobId, false);
+    if (!existing) return null;
+    throw new Error(`cannot cancel job in status ${existing.status}`);
   }
-  job.status = "cancelled";
-  job.finishedAt = nowIso();
-  await saveBroadcastJob(db, job);
+  const job = mapJobRow(res.rows[0], false);
   const active = await db.redis.get(K.broadcastActive);
   if (active === jobId) {
     await setBroadcastActive(db, null);

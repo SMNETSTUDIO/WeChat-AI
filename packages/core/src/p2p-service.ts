@@ -452,6 +452,9 @@ export class P2PService {
       this.opts.sessionIdleSec,
     );
     if (!result.ok) {
+      if (result.reason === "blocked") {
+        return localOnly("无法同意：存在黑名单限制，请求已关闭。");
+      }
       return localOnly("没有待处理的对话请求。");
     }
     const { request } = result;

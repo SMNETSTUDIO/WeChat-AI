@@ -2073,16 +2073,30 @@ export class BotWorkerManager {
       return;
     }
 
-    void client
-      .startTyping({ toUserId: peerId, contextToken })
-      .catch(() => undefined);
+    const MAX_PER_PEER_QUEUE = 16;
+    const MAX_INBOUND_TEXT_CHARS = 16_000;
+    const boundedText =
+      trimmed.length > MAX_INBOUND_TEXT_CHARS
+        ? trimmed.slice(0, MAX_INBOUND_TEXT_CHARS)
+        : trimmed;
+
+    const peerKey = `${botId}|${peerId}`;
+    const existingQ = this.peerQueues.get(peerKey);
+    if (existingQ && existingQ.length >= MAX_PER_PEER_QUEUE) {
+      this.inboxDropped++;
+      this.lastInboxDropAt = new Date().toISOString();
+      this.opts.log?.(
+        `[worker] peer queue full (${MAX_PER_PEER_QUEUE}), drop msg bot=${botId} peer=${peerId}`,
+      );
+      return;
+    }
 
     const job: LocalInboundJob = {
       id: `job_${Date.now().toString(36)}_${randomUUID().replace(/-/g, "").slice(0, 8)}`,
       botId,
       peerId,
       contextToken,
-      text: trimmed,
+      text: boundedText,
       mediaOnly,
       enqueuedAt: new Date().toISOString(),
       ...(mediaRefs.length ? { mediaRefs } : {}),
@@ -2102,8 +2116,7 @@ export class BotWorkerManager {
       }),
     });
 
-    const peerKey = `${botId}|${peerId}`;
-    let q = this.peerQueues.get(peerKey);
+    let q = existingQ;
     if (!q) {
       q = [];
       this.peerQueues.set(peerKey, q);
@@ -2113,6 +2126,9 @@ export class BotWorkerManager {
     if (this.totalQueued > this.inboxPeak) {
       this.inboxPeak = this.totalQueued;
     }
+    void client
+      .startTyping({ toUserId: peerId, contextToken })
+      .catch(() => undefined);
     this.pushReadyPeer(peerKey);
     const w = this.inboxWaiters.shift();
     if (w) w();
@@ -2458,19 +2474,25 @@ export class BotWorkerManager {
       });
     } catch (err) {
       this.jobsFailed++;
+      const safeErr = String((err as Error)?.message ?? err)
+        .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi, "$1[REDACTED]")
+        .replace(/\b(sk-[A-Za-z0-9_-]{8,})\b/g, "[REDACTED]")
+        .replace(/(:\/\/[^:/?#\s]+:)[^@/?#\s]+@/g, "$1***@")
+        .replace(/([?&](?:api_?key|token|password|secret)=)[^&\s#]+/gi, "$1[REDACTED]")
+        .slice(0, 300);
       this.opts.log?.(
-        `[worker] chat failed peer=${job.peerId}: ${(err as Error).message}`,
+        `[worker] chat failed peer=${job.peerId}: ${safeErr}`,
       );
       emitActivity({
         type: "worker.fail",
         level: "error",
         source: this.workerId,
-        summary: `chat fail bot=${job.botId} peer=${job.peerId}: ${(err as Error).message}`,
+        summary: `chat fail bot=${job.botId} peer=${job.peerId}: ${safeErr}`,
         data: {
           botId: job.botId,
           peerId: job.peerId,
           jobId: job.id,
-          error: (err as Error).message,
+          error: safeErr,
           ms: Date.now() - t0,
         },
       });

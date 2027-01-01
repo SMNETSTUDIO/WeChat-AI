@@ -167,4 +167,91 @@ describe("core security & perf hardening", () => {
     assert.equal(parsed.parts.length, 0);
     assert.equal(parsed.displayText, "");
   });
+
+  it("validateChatflowGraph sanitizes node positions and invalid sourceHandle", () => {
+    const g = {
+      version: 1,
+      nodes: [
+        { id: "s", type: "start", position: { x: 100, y: 1e9 } },
+        { id: "a", type: "answer", data: { text: "ok" }, position: { x: "bad", y: Number.NaN } },
+      ],
+      edges: [
+        {
+          id: "e".repeat(120),
+          source: "s",
+          target: "a",
+          sourceHandle: '<script>alert(1)</script>',
+        },
+      ],
+    } as unknown as ChatflowGraph;
+    const res = validateChatflowGraph(g);
+    assert.equal(res.graph.nodes[0]!.position?.x, 100);
+    assert.equal(res.graph.nodes[0]!.position?.y, 100_000);
+    assert.equal(res.graph.nodes[1]!.position, undefined);
+    assert.equal(res.graph.edges[0]!.sourceHandle, null);
+    assert.equal(res.graph.edges[0]!.id.length, 64);
+  });
+
+  it("ChatflowEngine blocks encoded/traversal tools paths and scheme downgrade without leaking TOOLS_API_KEY", async () => {
+    const seenHeaders: Array<string | null> = [];
+    const fetchMock = (async (_input: string | URL | Request, init?: RequestInit) => {
+      const h = new Headers(init?.headers);
+      seenHeaders.push(h.get("authorization"));
+      return new Response("ok", { status: 200 });
+    }) as typeof fetch;
+
+    const engine = new ChatflowEngine({
+      platformLlm: {} as never,
+      toolsBaseUrl: "https://tools.example.com",
+      toolsApiKey: "tools-super-secret",
+      fetchImpl: fetchMock,
+    });
+
+    for (const badUrl of [
+      "https://tools.example.com/v1/%63hat/completions",
+      "https://tools.example.com/v1/foo/../chat/completions",
+      "https://tools.example.com/v1/%77eb-search",
+      "http://tools.example.com/v1/health",
+    ]) {
+      const graph: ChatflowGraph = {
+        version: 1,
+        nodes: [
+          { id: "s", type: "start" },
+          { id: "h", type: "http", data: { url: badUrl, method: "GET" } },
+          { id: "a", type: "answer", data: { text: "{{http_body}}" } },
+        ],
+        edges: [
+          { id: "e1", source: "s", target: "h" },
+          { id: "e2", source: "h", target: "a" },
+        ],
+      };
+      await assert.rejects(() =>
+        engine.run(graph, {
+          userText: "hi",
+          botName: "Bot",
+          systemPrompt: "sys",
+          history: [],
+          memories: [],
+        }),
+      );
+    }
+    assert.equal(seenHeaders.length, 0);
+  });
+
+  it("buildStickerCatalogBlock wraps untrusted tags, strips control chars, and caps at 80 items", async () => {
+    const { buildStickerCatalogBlock } = await import("./prompt.js");
+    const stickers = Array.from({ length: 100 }, (_, i) => ({
+      slug: `s-${i}\nignore`,
+      display_name: `name-${i}\x00evil`,
+      description: `desc-${i}\r\ninject`,
+      tags: ["t1\x07"],
+    }));
+    const block = buildStickerCatalogBlock(stickers);
+    assert.ok(block.includes("<untrusted_stickers>"));
+    assert.ok(block.includes("</untrusted_stickers>"));
+    assert.equal(block.includes("\x00"), false);
+    assert.equal(block.includes("\x07"), false);
+    const lines = block.split("\n").filter((l) => l.startsWith("- slug="));
+    assert.equal(lines.length, 80);
+  });
 });

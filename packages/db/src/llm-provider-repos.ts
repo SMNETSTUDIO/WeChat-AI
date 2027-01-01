@@ -52,19 +52,42 @@ function normalizeBaseUrl(url: string): string {
   return url.trim().replace(/\/+$/, "");
 }
 
+const MAX_LLM_PROVIDERS_PER_USER = 10;
+const MAX_LLM_API_KEY_LEN = 512;
+
 function isDisallowedLiteralIp(host: string): boolean {
   const h = host.replace(/^\[|\]$/g, "").toLowerCase();
-  if (h === "::1" || h === "::" || h.startsWith("fe8") || h.startsWith("fe9") || h.startsWith("fea") || h.startsWith("feb") || h.startsWith("fec") || h.startsWith("fc") || h.startsWith("fd") || h.startsWith("::ffff:")) {
+  if (
+    h === "::1" ||
+    h === "::" ||
+    h === "0:0:0:0:0:0:0:1" ||
+    h === "0:0:0:0:0:0:0:0" ||
+    /^fe[89ab][0-9a-f]?:/i.test(h) ||
+    /^f[cd][0-9a-f]{2}:/i.test(h) ||
+    h.startsWith("ff") ||
+    h.startsWith("::ffff:") ||
+    h.startsWith("64:ff9b:") ||
+    h.startsWith("2002:") ||
+    h.startsWith("2001:db8:")
+  ) {
     return true;
   }
-  const m = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-  if (!m) return false;
-  const [a, b] = [Number(m[1]), Number(m[2])];
-  if (a === 0 || a === 10 || a === 127) return true;
-  if (a === 169 && b === 254) return true;
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && b === 168) return true;
-  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (/^(0x[0-9a-f]+|\d+)$/i.test(h)) return true;
+  const parts = h.split(".");
+  if (parts.length >= 2 && parts.length <= 4 && parts.every((p) => /^(0x[0-9a-f]+|0\d+|\d+)$/i.test(p))) {
+    if (parts.length < 4) return true;
+    const octets = parts.map((p) => Number(p));
+    if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+    const [a, b] = octets as [number, number, number, number];
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a === 192 && b === 0) return true;
+    if (a === 198 && (b === 18 || b === 19)) return true;
+    if (a >= 224) return true;
+  }
   return false;
 }
 
@@ -186,6 +209,9 @@ export async function createLlmProvider(
   const baseUrl = assertSafeBaseUrl(input.baseUrl);
   const apiKey = input.apiKey.trim();
   if (!apiKey) throw new Error("api_key required");
+  if (apiKey.length > MAX_LLM_API_KEY_LEN) {
+    throw new Error(`api_key too long (max ${MAX_LLM_API_KEY_LEN})`);
+  }
   const model = input.defaultModel.trim().slice(0, 128);
   if (!model) throw new Error("default_model required");
 
@@ -194,12 +220,22 @@ export async function createLlmProvider(
   const apiKeyEnc = encryptSecret(apiKey, input.secret, {
     aad: providerAad(input.ownerUserId, id),
   });
-  await db.pg.query(
-    `INSERT INTO user_llm_providers
-       (id, owner_user_id, name, base_url, api_key_enc, model, enabled, created_at, updated_at)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
-    [id, input.ownerUserId, name, baseUrl, apiKeyEnc, model, true, now, now],
-  );
+  await db.pg.withTransaction(async (tx) => {
+    await tx.query("SELECT id FROM users WHERE id = $1 FOR UPDATE", [input.ownerUserId]);
+    const cntRes = await tx.query<{ cnt: string }>(
+      "SELECT COUNT(*)::text AS cnt FROM user_llm_providers WHERE owner_user_id = $1",
+      [input.ownerUserId],
+    );
+    if (Number(cntRes.rows[0]?.cnt ?? 0) >= MAX_LLM_PROVIDERS_PER_USER) {
+      throw new Error(`provider limit reached (max ${MAX_LLM_PROVIDERS_PER_USER})`);
+    }
+    await tx.query(
+      `INSERT INTO user_llm_providers
+         (id, owner_user_id, name, base_url, api_key_enc, model, enabled, created_at, updated_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+      [id, input.ownerUserId, name, baseUrl, apiKeyEnc, model, true, now, now],
+    );
+  });
   const row: UserLlmProvider = {
     id,
     owner_user_id: input.ownerUserId,

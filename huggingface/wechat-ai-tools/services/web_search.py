@@ -16,6 +16,7 @@ from services.http_client import (
     ResponseTooLargeError,
     get_concurrency_semaphore,
     get_shared_client,
+    iter_raw_chunks,
     read_response_bytes_bounded,
     request_json_bounded,
 )
@@ -75,6 +76,21 @@ def _run_ddg_sync(query: str, limit: int, timeout_s: float) -> list[dict[str, An
         return list(ddgs.text(query, max_results=limit))
 
 
+_MAX_TITLE_CHARS = 300
+_MAX_SNIPPET_CHARS = 1000
+
+
+def _normalize_result(title: Any, url: Any, snippet: Any) -> dict[str, str] | None:
+    u = str(url or "").strip()
+    if not u or not _is_http_url(u):
+        return None
+    return {
+        "title": str(title or "")[:_MAX_TITLE_CHARS],
+        "url": u,
+        "snippet": str(snippet or "")[:_MAX_SNIPPET_CHARS],
+    }
+
+
 async def _search_ddg(query: str, limit: int, settings: Settings) -> list[dict[str, str]]:
     try:
         import duckduckgo_search  # noqa: F401
@@ -82,7 +98,7 @@ async def _search_ddg(query: str, limit: int, settings: Settings) -> list[dict[s
         raise SearchError("duckduckgo-search not installed") from exc
 
     timeout_s = max(1.0, settings.search_timeout_ms / 1000.0)
-    sem = get_concurrency_semaphore(settings.max_concurrent_requests)
+    sem = get_concurrency_semaphore(settings.max_concurrent_requests, pool="search")
     try:
         async with sem:
             raw = await asyncio.wait_for(
@@ -97,14 +113,18 @@ async def _search_ddg(query: str, limit: int, settings: Settings) -> list[dict[s
         raise SearchError(f"search failed: {type(exc).__name__}") from exc
 
     results: list[dict[str, str]] = []
-    for item in raw[:limit]:
-        results.append(
-            {
-                "title": str(item.get("title") or ""),
-                "url": str(item.get("href") or item.get("link") or ""),
-                "snippet": str(item.get("body") or item.get("snippet") or ""),
-            }
+    for item in raw:
+        if len(results) >= limit:
+            break
+        if not isinstance(item, dict):
+            continue
+        row = _normalize_result(
+            item.get("title"),
+            item.get("href") or item.get("link"),
+            item.get("body") or item.get("snippet"),
         )
+        if row:
+            results.append(row)
     return results
 
 
@@ -124,7 +144,7 @@ async def _search_searxng(
     timeout = max(1.0, settings.search_timeout_ms / 1000.0)
     max_bytes = min(1_048_576, max(65_536, settings.max_response_bytes))
     params = {"q": query, "format": "json", "categories": "general"}
-    sem = get_concurrency_semaphore(settings.max_concurrent_requests)
+    sem = get_concurrency_semaphore(settings.max_concurrent_requests, pool="search")
     client = get_shared_client()
     token = deny_private_ctx.set(settings.upstream_deny_private)
     try:
@@ -137,7 +157,7 @@ async def _search_searxng(
                 timeout=timeout,
                 max_bytes=max_bytes,
             )
-    except (UnsafeUpstreamError, ResponseTooLargeError, httpx.HTTPError, ValueError) as exc:
+    except (UnsafeUpstreamError, ResponseTooLargeError, httpx.HTTPError, ValueError, TimeoutError) as exc:
         log.warning("searxng search failed: %s", type(exc).__name__)
         raise SearchError(f"search failed: {type(exc).__name__}") from exc
     finally:
@@ -147,14 +167,18 @@ async def _search_searxng(
         raise SearchError(f"search failed: HTTP {status}")
 
     out: list[dict[str, str]] = []
-    for item in (data.get("results") or [])[:limit]:
-        out.append(
-            {
-                "title": str(item.get("title") or ""),
-                "url": str(item.get("url") or ""),
-                "snippet": str(item.get("content") or item.get("snippet") or ""),
-            }
+    for item in (data.get("results") or []):
+        if len(out) >= limit:
+            break
+        if not isinstance(item, dict):
+            continue
+        row = _normalize_result(
+            item.get("title"),
+            item.get("url"),
+            item.get("content") or item.get("snippet"),
         )
+        if row:
+            out.append(row)
     return out
 
 
@@ -172,7 +196,7 @@ async def _search_tavily(
         "max_results": limit,
         "include_answer": False,
     }
-    sem = get_concurrency_semaphore(settings.max_concurrent_requests)
+    sem = get_concurrency_semaphore(settings.max_concurrent_requests, pool="search")
     client = get_shared_client()
     token = deny_private_ctx.set(True)
     try:
@@ -185,7 +209,7 @@ async def _search_tavily(
                 timeout=timeout,
                 max_bytes=max_bytes,
             )
-    except (UnsafeUpstreamError, ResponseTooLargeError, httpx.HTTPError, ValueError) as exc:
+    except (UnsafeUpstreamError, ResponseTooLargeError, httpx.HTTPError, ValueError, TimeoutError) as exc:
         log.warning("tavily search failed: %s", type(exc).__name__)
         raise SearchError(f"search failed: {type(exc).__name__}") from exc
     finally:
@@ -195,14 +219,18 @@ async def _search_tavily(
         raise SearchError(f"search failed: HTTP {status}")
 
     out: list[dict[str, str]] = []
-    for item in (data.get("results") or [])[:limit]:
-        out.append(
-            {
-                "title": str(item.get("title") or ""),
-                "url": str(item.get("url") or ""),
-                "snippet": str(item.get("content") or ""),
-            }
+    for item in (data.get("results") or []):
+        if len(out) >= limit:
+            break
+        if not isinstance(item, dict):
+            continue
+        row = _normalize_result(
+            item.get("title"),
+            item.get("url"),
+            item.get("content"),
         )
+        if row:
+            out.append(row)
     return out
 
 
@@ -279,6 +307,7 @@ async def _search_parallel(
         "Content-Type": "application/json",
         # The endpoint answers a single request with either JSON or one SSE event.
         "Accept": "application/json, text/event-stream",
+        "Accept-Encoding": "gzip, deflate, identity",
         "MCP-Protocol-Version": _PARALLEL_MCP_PROTOCOL,
         "User-Agent": "wechat-ai-tools/1.0",
     }
@@ -297,26 +326,69 @@ async def _search_parallel(
         },
     }
 
-    sem = get_concurrency_semaphore(settings.max_concurrent_requests)
+    sem = get_concurrency_semaphore(settings.max_concurrent_requests, pool="search")
     client = get_shared_client()
     token = deny_private_ctx.set(True)
+    message: dict[str, Any] | None = None
+    status = 0
+    content_type = ""
+    raw = b""
     try:
         async with sem:
-            async with client.stream(
-                "POST",
-                _PARALLEL_MCP_URL,
-                json=payload,
-                headers=headers,
-                timeout=timeout,
-            ) as resp:
-                status = resp.status_code
-                content_type = resp.headers.get("content-type", "")
-                raw = await read_response_bytes_bounded(resp, max_bytes)
+            async with asyncio.timeout(timeout):
+                async with client.stream(
+                    "POST",
+                    _PARALLEL_MCP_URL,
+                    json=payload,
+                    headers=headers,
+                    timeout=timeout,
+                ) as resp:
+                    status = resp.status_code
+                    content_type = resp.headers.get("content-type", "")
+                    encoding = (resp.headers.get("content-encoding") or "").strip().lower()
+                    if (
+                        "text/event-stream" in content_type.lower()
+                        and encoding in ("", "identity")
+                        and status < 400
+                    ):
+                        buf = bytearray()
+                        data_lines: list[str] = []
+                        async for chunk in iter_raw_chunks(resp):
+                            if len(buf) + len(chunk) > max_bytes:
+                                raise ResponseTooLargeError("upstream response exceeded size limit")
+                            buf.extend(chunk)
+                            while b"\n" in buf:
+                                nl = buf.index(b"\n")
+                                line = bytes(buf[:nl]).rstrip(b"\r").decode("utf-8", errors="replace")
+                                del buf[: nl + 1]
+                                if line.startswith("data:"):
+                                    data_lines.append(line[5:].lstrip())
+                                elif not line.strip() and data_lines:
+                                    parsed = json.loads("\n".join(data_lines))
+                                    data_lines.clear()
+                                    if isinstance(parsed, dict) and ("result" in parsed or "error" in parsed):
+                                        message = parsed
+                                        break
+                            if message is not None:
+                                break
+                        if message is None and buf:
+                            tail_line = bytes(buf).rstrip(b"\r").decode("utf-8", errors="replace")
+                            if tail_line.startswith("data:"):
+                                data_lines.append(tail_line[5:].lstrip())
+                        if message is None and data_lines:
+                            parsed = json.loads("\n".join(data_lines))
+                            if isinstance(parsed, dict) and ("result" in parsed or "error" in parsed):
+                                message = parsed
+                        if message is None:
+                            raise ValueError("no JSON-RPC message in SSE stream")
+                    else:
+                        raw = await read_response_bytes_bounded(resp, max_bytes)
     except (
         UnsafeUpstreamError,
         ResponseTooLargeError,
         httpx.HTTPError,
         ValueError,
+        TimeoutError,
         ExceptionGroup,
     ) as exc:
         name = _root_error_name(exc)
@@ -329,7 +401,8 @@ async def _search_parallel(
         raise SearchError(f"search failed: HTTP {status}")
 
     try:
-        message = _parse_jsonrpc_reply(raw, content_type)
+        if message is None:
+            message = _parse_jsonrpc_reply(raw, content_type)
         if message.get("error") is not None:
             raise SearchError("search failed: Parallel reported an error")
         result = message.get("result")
@@ -363,7 +436,7 @@ async def _search_parallel(
         )
         out.append(
             {
-                "title": title if isinstance(title, str) else "",
+                "title": (title if isinstance(title, str) else "")[:_MAX_TITLE_CHARS],
                 "url": url,
                 "snippet": snippet[:_PARALLEL_SNIPPET_MAX_CHARS],
             }

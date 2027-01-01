@@ -23,6 +23,30 @@ export interface StaticPage {
   contentType: string;
   /** Pre-compressed variants, best-first. Empty when compression is disabled or binary. */
   encoded: EncodedBody[];
+  /** Per-page SHA-256 CSP for HTML pages (no 'unsafe-inline' in script-src). */
+  csp?: string;
+}
+
+function buildHtmlCsp(html: string): string {
+  const hashes = new Set<string>();
+  const scriptRe = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = scriptRe.exec(html)) !== null) {
+    const attrs = m[1] || "";
+    const content = m[2] || "";
+    if (/\bsrc\s*=/i.test(attrs)) continue;
+    if (/\btype\s*=\s*["']?application\/(?:ld\+)?json["']?/i.test(attrs)) continue;
+    if (!content) continue;
+    const normalized = content.replace(/\r\n?/g, "\n");
+    const digest = crypto.createHash("sha256").update(normalized, "utf8").digest("base64");
+    hashes.add(`'sha256-${digest}'`);
+  }
+  const scriptSrc = ["'self'", ...hashes].join(" ");
+  return (
+    `default-src 'self'; script-src ${scriptSrc}; style-src 'self' 'unsafe-inline'; ` +
+    "img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self' https:; " +
+    "object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+  );
 }
 
 function parseAcceptEncodingQ(raw: string): Map<string, number> {
@@ -292,6 +316,7 @@ export function loadStaticAssets(
       etag,
       contentType: "text/html; charset=utf-8",
       encoded: precompress(html, hash),
+      csp: buildHtmlCsp(html),
     });
   }
 

@@ -161,7 +161,16 @@ describe("ota-apply applyOtaJob security and apply", () => {
       );
       assert.equal((await fake.getStatus("w1"))?.error, "release_signature_invalid");
 
-      await fake.setMeta({ ...meta, packSha256: "0".repeat(64) });
+      await assert.rejects(
+        () => fake.setMeta({ ...meta, packSha256: "0".repeat(64) }),
+        /pack_sha256_mismatch/,
+      );
+      const tampered = { ...meta, packSha256: "0".repeat(64) };
+      await fake.db.pg.query(
+        "UPDATE ota_releases SET meta_json = $1::jsonb WHERE version = $2",
+        [JSON.stringify(tampered), meta.version],
+      );
+      await fake.db.cache.del("ota:current");
       assert.equal(
         await applyOtaJob(
           {
@@ -178,6 +187,51 @@ describe("ota-apply applyOtaJob security and apply", () => {
         "failed",
       );
       assert.equal((await fake.getStatus("w1"))?.error, "release_pack_sha256_mismatch");
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses swap before touching files when requiresInstall is true and allowInstall is false", async () => {
+    const root = makeFakeRepo();
+    const fake = createFakeOtaDb(sharedDb);
+    try {
+      const code = Buffer.from("export const v = 99;\n", "utf8");
+      const codeHash = createHash("sha256").update(code).digest("hex");
+      const pkg = Buffer.from('{"version":"1.0.2"}', "utf8");
+      const pkgHash = createHash("sha256").update(pkg).digest("hex");
+      await putBlobChunks(fake.db, codeHash, code);
+      await putBlobChunks(fake.db, pkgHash, pkg);
+      const meta = buildReleaseMeta({
+        version: "1.0.2",
+        files: [
+          { path: "apps/api/src/index.ts", sha256: codeHash, size: code.length },
+          { path: "package.json", sha256: pkgHash, size: pkg.length },
+        ],
+        createdBy: "ci",
+      });
+      meta.signature = signReleaseMeta(meta, privPem);
+      assert.equal(meta.requiresInstall, true);
+      await fake.setMeta(meta);
+
+      const res = await applyOtaJob(
+        {
+          db: fake.db,
+          workerId: "w-inst",
+          repoRoot: root,
+          appVersion: "1.0.0",
+          stagingDir: ".wa-update-staging",
+          allowInstall: false,
+          signingPubkey: pubPem,
+        },
+        makeJob("1.0.2"),
+      );
+      assert.equal(res, "failed");
+      assert.equal(
+        fs.readFileSync(path.join(root, "apps", "api", "src", "index.ts"), "utf8"),
+        "export const v = 1;\n",
+      );
+      assert.equal(fs.existsSync(path.join(root, ".wa-version")), false);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }

@@ -124,4 +124,40 @@ describe("static-pages", () => {
     }
     assert.ok(totalInline >= 5, `expected at least 5 inline scripts checked, got ${totalInline}`);
   });
+
+  it("emits per-page SHA-256 CSP matching inline scripts with no unsafe-inline in script-src", async () => {
+    const { createHash } = await import("node:crypto");
+    const scriptRe = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
+    for (const route of ["/", "/app", "/docs", "/admin", "/chatflow"]) {
+      const page = loaded.pages.get(route);
+      assert.ok(page, `missing page for route ${route}`);
+      const csp = page.csp || "";
+      assert.ok(csp.length > 0, `${route} missing csp`);
+      const scriptSrc =
+        csp
+          .split(";")
+          .map((s) => s.trim())
+          .find((s) => s.startsWith("script-src ")) ?? "";
+      assert.ok(scriptSrc.length > 0, `${route} missing script-src in ${csp}`);
+      assert.ok(
+        !scriptSrc.includes("'unsafe-inline'"),
+        `${route} script-src must not allow unsafe-inline: ${csp}`,
+      );
+      assert.ok(csp.includes("object-src 'none'"), `${route} missing object-src 'none': ${csp}`);
+
+      const html = String(page.body);
+      for (const m of html.matchAll(scriptRe)) {
+        const attrs = m[1] ?? "";
+        const body = m[2] ?? "";
+        if (/\bsrc\s*=/i.test(attrs)) continue;
+        if (/\btype\s*=\s*["']?application\/ld\+json["']?/i.test(attrs)) continue;
+        if (!body.trim()) continue;
+        const expectedHash = `'sha256-${createHash("sha256").update(body, "utf8").digest("base64")}'`;
+        assert.ok(
+          scriptSrc.includes(expectedHash),
+          `${route} script-src missing hash ${expectedHash}`,
+        );
+      }
+    }
+  });
 });

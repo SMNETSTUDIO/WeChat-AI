@@ -3,6 +3,7 @@ import {
   ILinkClient,
   ILinkError,
   resolveQrOpenUrl,
+  validateILinkBaseUrl,
   type QrcodeStatusResponse,
 } from "@wechat-ai/ilink";
 import {
@@ -352,7 +353,7 @@ export class BotLoginSessionManager {
       ownerUserId: session.view.ownerUserId,
       displayName,
       accountRef: status.account_id ?? status.ilink_bot_id,
-      baseUrl: status.baseurl,
+      baseUrl: validateILinkBaseUrl(status.baseurl) ?? undefined,
       botToken: status.bot_token!,
     });
     await writeAudit(this.db, "bot_login", session.view.ownerUserId, {
@@ -377,6 +378,8 @@ export class BotLoginSessionManager {
     if (!existing) {
       throw new Error("bot not found during rebind");
     }
+    const safeNewBase = validateILinkBaseUrl(status.baseurl);
+    const safeOldBase = validateILinkBaseUrl(existing.base_url);
     // Keep display name & ownership; refresh token + optional account refs
     const displayName = existing.display_name || session.view.displayName;
     await upsertBotAccount(this.db, {
@@ -385,7 +388,7 @@ export class BotLoginSessionManager {
       displayName,
       accountRef:
         status.account_id ?? status.ilink_bot_id ?? existing.account_ref ?? undefined,
-      baseUrl: status.baseurl ?? existing.base_url ?? undefined,
+      baseUrl: safeNewBase ?? safeOldBase ?? undefined,
       botToken: status.bot_token!,
     });
     await writeAudit(this.db, "bot_rebind", session.view.ownerUserId, {

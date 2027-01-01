@@ -390,9 +390,9 @@ export class ChatflowEngine {
           );
           if (this.opts.toolsApiKey && !hasAuth) {
             try {
-              const host = new URL(url).host.toLowerCase();
-              const toolsHostPort = this.toolsHostPort();
-              if (toolsHostPort && host === toolsHostPort) {
+              const parsedUrl = new URL(url);
+              const toolsOrigin = this.toolsOrigin();
+              if (toolsOrigin && parsedUrl.origin.toLowerCase() === toolsOrigin) {
                 headers.Authorization = `Bearer ${this.opts.toolsApiKey}`;
               }
             } catch {
@@ -553,6 +553,16 @@ export class ChatflowEngine {
     return this.opts.platformLlm;
   }
 
+  private toolsOrigin(): string | null {
+    const base = (this.opts.toolsBaseUrl || "").trim();
+    if (!base) return null;
+    try {
+      return new URL(base).origin.toLowerCase();
+    } catch {
+      return null;
+    }
+  }
+
   private toolsHost(): string | null {
     const base = (this.opts.toolsBaseUrl || "").trim();
     if (!base) return null;
@@ -571,6 +581,29 @@ export class ChatflowEngine {
     } catch {
       return null;
     }
+  }
+
+  private canonicalizePath(pathname: string): string | null {
+    let decoded = pathname;
+    for (let i = 0; i < 3; i++) {
+      let next: string;
+      try {
+        next = decodeURIComponent(decoded);
+      } catch {
+        return null;
+      }
+      if (next === decoded) break;
+      decoded = next;
+    }
+    if (decoded.includes("\\") || decoded.includes("\0")) return null;
+    const normalized = decoded.replace(/\/{2,}/g, "/");
+    const segs: string[] = [];
+    for (const seg of normalized.split("/")) {
+      if (!seg || seg === ".") continue;
+      if (seg === "..") segs.pop();
+      else segs.push(seg);
+    }
+    return "/" + segs.join("/").toLowerCase();
   }
 
   private async assertHttpAllowed(
@@ -613,20 +646,33 @@ export class ChatflowEngine {
         );
       }
     }
+    const toolsOrigin = this.toolsOrigin();
     const toolsHostPort = this.toolsHostPort();
-    const isToolsTarget = Boolean(
+    const sameHostPort = Boolean(
       toolsHostPort && parsed.host.toLowerCase() === toolsHostPort,
     );
+    if (sameHostPort && toolsOrigin && parsed.origin.toLowerCase() !== toolsOrigin) {
+      throw new ChatflowError(
+        "http_blocked",
+        "http node scheme mismatch with TOOLS_BASE_URL",
+      );
+    }
+    const isToolsTarget = Boolean(
+      toolsOrigin && parsed.origin.toLowerCase() === toolsOrigin,
+    );
     if (isToolsTarget) {
-      const p = parsed.pathname.toLowerCase();
-      if (p.startsWith("/v1/chat/completions")) {
+      const p = this.canonicalizePath(parsed.pathname);
+      if (!p) {
+        throw new ChatflowError("http_blocked", "http node invalid path encoding");
+      }
+      if (p === "/v1/chat/completions" || p.startsWith("/v1/chat/completions/")) {
         throw new ChatflowError(
           "http_blocked",
           "http node cannot call tools /v1/chat/completions directly (use llm node)",
         );
       }
       if (
-        p.startsWith("/v1/web-search") &&
+        (p === "/v1/web-search" || p.startsWith("/v1/web-search/")) &&
         !(this.opts.webSearchEnabled && personaWebSearchEnabled)
       ) {
         throw new ChatflowError(

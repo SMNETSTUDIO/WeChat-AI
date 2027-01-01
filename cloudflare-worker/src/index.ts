@@ -39,6 +39,30 @@ function isAuthorizedHealthProbe(request: Request, env: LbEnv): boolean {
   return false;
 }
 
+function withEdgeSecurityHeaders(res: Response, noStore = false): Response {
+  const headers = new Headers(res.headers);
+  if (!headers.has("X-Content-Type-Options")) {
+    headers.set("X-Content-Type-Options", "nosniff");
+  }
+  if (!headers.has("X-Frame-Options")) {
+    headers.set("X-Frame-Options", "DENY");
+  }
+  if (!headers.has("Referrer-Policy")) {
+    headers.set("Referrer-Policy", "strict-origin-when-cross-origin");
+  }
+  if (!headers.has("Cross-Origin-Opener-Policy")) {
+    headers.set("Cross-Origin-Opener-Policy", "same-origin");
+  }
+  if (noStore) {
+    headers.set("Cache-Control", "no-store");
+  }
+  return new Response(res.body, {
+    status: res.status,
+    statusText: res.statusText,
+    headers,
+  });
+}
+
 export default {
   async fetch(
     request: Request,
@@ -52,19 +76,19 @@ export default {
       const states = getOrCreateStates(origins);
       const healthyCount = states.filter((s) => s.healthy).length;
       if (!isAuthorizedHealthProbe(request, env)) {
-        return Response.json(
-          {
+        return withEdgeSecurityHeaders(
+          Response.json({
             ok: states.length === 0 || healthyCount > 0,
             service: "wechat-ai-lb",
             healthyCount,
             totalCount: states.length,
-          },
-          { headers: { "Cache-Control": "no-store" } },
+          }),
+          true,
         );
       }
       const client = normalizeAdsenseClient(env.ADSENSE_CLIENT);
-      return Response.json(
-        {
+      return withEdgeSecurityHeaders(
+        Response.json({
           ok: states.length === 0 || healthyCount > 0,
           service: "wechat-ai-lb",
           mode: "non_blocking_probe",
@@ -80,35 +104,44 @@ export default {
             lastCheck: s.lastCheck,
             failCount: s.failCount,
           })),
-        },
-        { headers: { "Cache-Control": "no-store" } },
+        }),
+        true,
       );
     }
 
     // Edge-served ads.txt (AdSense site verification / authorization)
     const adsTxt = tryServeAdsTxt(request, env);
-    if (adsTxt) return adsTxt;
+    if (adsTxt) return withEdgeSecurityHeaders(adsTxt);
 
     if (request.headers.get("Upgrade")?.toLowerCase() === "websocket") {
-      return new Response("WebSocket not supported", { status: 426 });
+      return withEdgeSecurityHeaders(
+        new Response("WebSocket not supported", { status: 426 }),
+        true,
+      );
     }
 
     // Reject scheme-relative or backslash paths at the edge immediately.
     if (url.pathname.startsWith("//") || url.pathname.includes("\\")) {
-      return new Response("Bad Request", { status: 400 });
+      return withEdgeSecurityHeaders(
+        new Response("Bad Request", { status: 400 }),
+        true,
+      );
     }
 
     const origins = parseOrigins(env.ORIGINS);
     if (!origins.length) {
-      return new Response(
-        JSON.stringify({
-          error: "ORIGINS not configured",
-          hint: "Set wrangler vars ORIGINS to comma-separated node base URLs",
-        }),
-        {
-          status: 503,
-          headers: { "Content-Type": "application/json" },
-        },
+      return withEdgeSecurityHeaders(
+        new Response(
+          JSON.stringify({
+            error: "ORIGINS not configured",
+            hint: "Set wrangler vars ORIGINS to comma-separated node base URLs",
+          }),
+          {
+            status: 503,
+            headers: { "Content-Type": "application/json" },
+          },
+        ),
+        true,
       );
     }
 
@@ -149,7 +182,6 @@ export default {
       request.method === "OPTIONS";
     const attempts = canRetry ? order : order.slice(0, 1);
 
-    let lastErr: unknown;
     for (const origin of attempts) {
       try {
         const res = await proxyRequest(request, origin.url, env);
@@ -159,7 +191,6 @@ export default {
           canRetry &&
           attempts.length > 1
         ) {
-          lastErr = new Error(`upstream ${res.status}`);
           origin.failCount += 1;
           if (origin.failCount >= 2) origin.healthy = false;
           await res.body?.cancel().catch(() => {});
@@ -172,21 +203,22 @@ export default {
           origin.healthy = true;
           origin.failCount = 0;
         }
-        return maybeInjectAdsense(request, res, env);
-      } catch (err) {
+        return withEdgeSecurityHeaders(await maybeInjectAdsense(request, res, env));
+      } catch {
         origin.failCount += 1;
         if (origin.failCount >= 2) origin.healthy = false;
-        lastErr = err;
       }
     }
 
-    const msg = lastErr instanceof Error ? lastErr.message : String(lastErr);
-    return new Response(
-      JSON.stringify({ error: "all origins failed", detail: msg }),
-      {
-        status: 502,
-        headers: { "Content-Type": "application/json" },
-      },
+    return withEdgeSecurityHeaders(
+      new Response(
+        JSON.stringify({ error: "all origins failed" }),
+        {
+          status: 502,
+          headers: { "Content-Type": "application/json" },
+        },
+      ),
+      true,
     );
   },
 };

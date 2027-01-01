@@ -388,6 +388,13 @@ export async function createConnectRequest(
   const expiresAt = new Date(now.getTime() + ttl * 1000).toISOString();
 
   return db.pg.withTransaction(async (tx) => {
+    const lockIds = [...new Set([from.userId, to.userId].filter(Boolean))].sort();
+    if (lockIds.length) {
+      await tx.query(
+        "SELECT id FROM users WHERE id = ANY($1::text[]) ORDER BY id ASC FOR UPDATE",
+        [lockIds],
+      );
+    }
     // Drop expired requests/sessions for either endpoint before checking busy state.
     await tx.query("DELETE FROM p2p_connect_requests WHERE expires_at <= $1", [createdAt]);
     await tx.query("DELETE FROM p2p_sessions WHERE expires_at <= $1", [createdAt]);
@@ -754,7 +761,7 @@ export async function acceptConnectRequest(
   idleTtlSec: number,
 ): Promise<
   | { ok: true; session: P2PSession; request: ConnectRequest }
-  | { ok: false; reason: "no_request" | "not_target" }
+  | { ok: false; reason: "no_request" | "not_target" | "blocked" }
 > {
   await db.ensureMigrated();
   const now = new Date();
@@ -778,6 +785,27 @@ export async function acceptConnectRequest(
     const request = mapConnectRequestRow(reqRes.rows[0]);
     if (request.to.botId !== botId || request.to.peerId !== peerId) {
       return { ok: false as const, reason: "not_target" as const };
+    }
+
+    const lockIds = [...new Set([request.from.userId, request.to.userId].filter(Boolean))].sort();
+    if (lockIds.length) {
+      await tx.query(
+        "SELECT id FROM users WHERE id = ANY($1::text[]) ORDER BY id ASC FOR UPDATE",
+        [lockIds],
+      );
+    }
+
+    if (request.from.userId && request.to.userId && request.from.userId !== request.to.userId) {
+      const blocked = await tx.query(
+        `SELECT 1 FROM user_blocks
+          WHERE (blocker_user_id = $1 AND blocked_user_id = $2)
+             OR (blocker_user_id = $2 AND blocked_user_id = $1)
+          LIMIT 1`,
+        [request.from.userId, request.to.userId],
+      );
+      if (blocked.rows.length > 0) {
+        return { ok: false as const, reason: "blocked" as const };
+      }
     }
 
     await endSessionsAndRequestsForPeerTx(tx, request.from.botId, request.from.peerId);

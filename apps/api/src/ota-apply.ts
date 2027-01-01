@@ -212,7 +212,7 @@ async function runPnpmInstall(
 ): Promise<void> {
   const pnpmBin = process.platform === "win32" ? "pnpm.cmd" : "pnpm";
   await new Promise<void>((resolve, reject) => {
-    const child = spawn(pnpmBin, ["install", "--frozen-lockfile"], {
+    const child = spawn(pnpmBin, ["install", "--frozen-lockfile", "--ignore-scripts"], {
       cwd: repoRoot,
       env: buildMinimalPnpmEnv(),
       stdio: ["ignore", "pipe", "pipe"],
@@ -457,8 +457,30 @@ export async function applyOtaJob(
       }
     }
 
+    const needsInstall =
+      release.requiresInstall || needsInstallFromNeeded(needed, release);
+    if (needsInstall && !opts.allowInstall) {
+      throw new Error("install_required_but_ota_allow_install_false");
+    }
+
     // Atomic swap with rollback tracking
     const swapped: Array<{ dest: string; bak: string | null }> = [];
+    const rollbackSwapped = async () => {
+      log?.(`[ota] rolling back ${swapped.length} file(s)`);
+      for (let i = swapped.length - 1; i >= 0; i--) {
+        const entry = swapped[i]!;
+        try {
+          if (entry.bak) {
+            const old = await fsp.readFile(entry.bak);
+            await safeWriteFile(entry.dest, old);
+          } else {
+            await fsp.unlink(entry.dest).catch(() => {});
+          }
+        } catch {
+          /* best effort rollback */
+        }
+      }
+    };
     try {
       for (const { n, data } of normalizedEntries) {
         const dest = path.join(rootReal, ...n.split("/"));
@@ -486,46 +508,30 @@ export async function applyOtaJob(
         await safeWriteFile(dest, data);
         swapped.push({ dest, bak: bakPath });
       }
+
+      if (needsInstall) {
+        await patchStatus("installing", {
+          message: "pnpm_install",
+          changedFiles: needed.length,
+          progress: {
+            done: needed.length,
+            total: needed.length,
+            bytesDone: bytesTotal,
+            bytesTotal,
+          },
+        });
+        log?.(`[ota] running pnpm install --frozen-lockfile --ignore-scripts`);
+        await runPnpmInstall(rootReal, log);
+      }
+
+      // Write version stamp (read before APP_VERSION env on next boot)
+      await safeWriteFile(
+        path.join(rootReal, ".wa-version"),
+        Buffer.from(`${job.version}\n`, "utf8"),
+      );
     } catch (swapErr) {
-      log?.(`[ota] swap failed, rolling back ${swapped.length} file(s)`);
-      for (let i = swapped.length - 1; i >= 0; i--) {
-        const entry = swapped[i]!;
-        try {
-          if (entry.bak) {
-            const old = await fsp.readFile(entry.bak);
-            await safeWriteFile(entry.dest, old);
-          } else {
-            await fsp.unlink(entry.dest).catch(() => {});
-          }
-        } catch {
-          /* best effort rollback */
-        }
-      }
+      await rollbackSwapped();
       throw swapErr;
-    }
-
-    // Write version stamp (read before APP_VERSION env on next boot)
-    await safeWriteFile(
-      path.join(rootReal, ".wa-version"),
-      Buffer.from(`${job.version}\n`, "utf8"),
-    );
-
-    if (release.requiresInstall || needsInstallFromNeeded(needed, release)) {
-      if (!opts.allowInstall) {
-        throw new Error("install_required_but_ota_allow_install_false");
-      }
-      await patchStatus("installing", {
-        message: "pnpm_install",
-        changedFiles: needed.length,
-        progress: {
-          done: needed.length,
-          total: needed.length,
-          bytesDone: bytesTotal,
-          bytesTotal,
-        },
-      });
-      log?.(`[ota] running pnpm install --frozen-lockfile`);
-      await runPnpmInstall(rootReal, log);
     }
 
     await patchStatus("restarting", {

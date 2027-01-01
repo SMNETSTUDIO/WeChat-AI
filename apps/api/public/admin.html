@@ -5744,7 +5744,8 @@
       try {
         if (tab === "bots") {
           if (params.filter) {
-            state.botFilter = params.filter;
+            const allowedBotFilters = ["all", "noworker", "notoken", "pending", "inactive", "ok", "pinned", "noted"];
+            state.botFilter = allowedBotFilters.includes(params.filter) ? params.filter : "all";
             state.page.bots = 1;
           }
           if (params.q != null) {
@@ -7030,7 +7031,10 @@
         const raw = localStorage.getItem("wa_admin_filters");
         if (!raw) return;
         const o = JSON.parse(raw);
-        if (o.botFilter) state.botFilter = o.botFilter;
+        if (o.botFilter) {
+          const allowedBotFilters = ["all", "noworker", "notoken", "pending", "inactive", "ok", "pinned", "noted"];
+          state.botFilter = allowedBotFilters.includes(o.botFilter) ? o.botFilter : "all";
+        }
         if (o.userFilter) state.userFilter = o.userFilter;
         if (o.personaFilter) state.personaFilter = o.personaFilter;
         if (o.botSort) state.botSort = o.botSort;
@@ -11177,7 +11181,7 @@
         const msg =
           labels[bf] ||
           (bf !== "all"
-            ? `当前筛选「${bf}」下无匹配（共 ${state.bots.length} 台已加载）`
+            ? `当前筛选「${esc(bf)}」下无匹配（共 ${state.bots.length} 台已加载）`
             : "无匹配机器人");
         return `${msg} · <button type="button" class="linkish" data-bots-clear-filter>查看全部 ${state.bots.length}</button>`;
       };

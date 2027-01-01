@@ -24,6 +24,8 @@ interface Entry<T> {
 export class TtlCache<T> {
   private map = new Map<string, Entry<T>>();
   private inflight = new Map<string, Promise<T>>();
+  private keyGen = new Map<string, number>();
+  private globalGen = 0;
   private readonly ttlMs: number;
   private readonly max: number;
 
@@ -68,16 +70,20 @@ export class TtlCache<T> {
     this.map.set(key, { value, exp: Date.now() + this.ttlMs });
   }
 
-  /** Single-flight read-through helper. */
+  /** Single-flight read-through helper guarded against concurrent del()/clear(). */
   async getOrLoad(key: string, load: () => Promise<T>): Promise<T> {
     const hit = this.get(key);
     if (hit !== undefined) return hit;
     if (!enabled) return load();
     const pending = this.inflight.get(key);
     if (pending) return pending;
+    const myGlobal = this.globalGen;
+    const myKey = this.keyGen.get(key) ?? 0;
     const p = load()
       .then((val) => {
-        this.set(key, val);
+        if (this.globalGen === myGlobal && (this.keyGen.get(key) ?? 0) === myKey) {
+          this.set(key, val);
+        }
         return val;
       })
       .finally(() => {
@@ -88,20 +94,26 @@ export class TtlCache<T> {
   }
 
   del(key: string): void {
+    const nextGen = (this.keyGen.get(key) ?? 0) + 1;
+    if (this.keyGen.size >= this.max * 2) this.keyGen.clear();
+    this.keyGen.set(key, nextGen);
     this.map.delete(key);
     this.inflight.delete(key);
   }
 
   clear(): void {
+    this.globalGen += 1;
+    this.keyGen.clear();
     this.map.clear();
     this.inflight.clear();
   }
 }
 
-export const sessionCache = new TtlCache<{ userId: string; createdAt?: string }>(
-  envMs("REDIS_L1_SESSION_MS", 45_000),
-  8000,
-);
+export const sessionCache = new TtlCache<{
+  userId: string;
+  createdAt?: string;
+  expiresAt?: number;
+}>(envMs("REDIS_L1_SESSION_MS", 45_000), 8000);
 
 export const userCache = new TtlCache<unknown>(
   envMs("REDIS_L1_USER_MS", 30_000),

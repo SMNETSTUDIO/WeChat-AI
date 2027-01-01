@@ -377,3 +377,38 @@ export async function atomicDeleteMemory(
   return { found: true, remaining: kept.length };
 }
 
+/** Atomic read-owner, delete lease, and remove botId from previous owner's bot set. */
+const LUA_FORCE_RELEASE_LEASE = `
+local owner = redis.call("GET", KEYS[1])
+redis.call("DEL", KEYS[1])
+if owner and owner ~= "" then
+  redis.call("SREM", ARGV[1] .. owner .. ARGV[2], ARGV[3])
+end
+return owner
+`;
+
+export async function atomicForceReleaseLease(
+  db: RedisStore,
+  leaseKey: string,
+  workerBotsPrefix: string,
+  workerBotsSuffix: string,
+  botId: string,
+): Promise<string | null> {
+  if (hasEval(db)) {
+    const res = await db.redis.eval(
+      LUA_FORCE_RELEASE_LEASE,
+      1,
+      leaseKey,
+      workerBotsPrefix,
+      workerBotsSuffix,
+      botId,
+    );
+    return typeof res === "string" ? res : null;
+  }
+  const owner = await db.redis.get(leaseKey);
+  await db.redis.del(leaseKey);
+  if (owner) {
+    await db.redis.srem(`${workerBotsPrefix}${owner}${workerBotsSuffix}`, botId);
+  }
+  return owner;
+}

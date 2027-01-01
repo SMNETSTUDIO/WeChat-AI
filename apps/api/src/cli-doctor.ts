@@ -146,6 +146,18 @@ async function main(): Promise<void> {
     }
   }
 
+  console.log("\nSecrets");
+  const credSecret = (
+    process.env.BOT_TOKEN_SECRET ||
+    process.env.LLM_PROVIDER_SECRET ||
+    ""
+  ).trim();
+  if (credSecret.length < 8) {
+    warn("BOT_TOKEN_SECRET / LLM_PROVIDER_SECRET 未配置（生产环境将拒绝明文保存机器人凭证）");
+  } else {
+    ok("BOT_TOKEN_SECRET / LLM_PROVIDER_SECRET configured");
+  }
+
   console.log(exitCode === 0 ? "\nDoctor: PASS" : "\nDoctor: ISSUES FOUND");
   await db.close();
   process.exit(exitCode);

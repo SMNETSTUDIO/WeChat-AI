@@ -132,6 +132,8 @@ export interface AppConfig {
    * trusted for rate limiting. Empty = unverified (see client-ip.ts).
    */
   originProxySecret: string;
+  /** Explicit opt-in to trust CF-Connecting-IP / X-Forwarded-For without ORIGIN_PROXY_SECRET. */
+  trustProxyHeaders: boolean;
   sessionCookieName: string;
   adminIds: Set<string>;
   cookieSecure: boolean;
@@ -496,6 +498,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     repoRoot,
     publicBaseUrl,
     originProxySecret: (env.ORIGIN_PROXY_SECRET ?? "").trim(),
+    trustProxyHeaders: env.TRUST_PROXY_HEADERS === "true",
     sessionCookieName: env.SESSION_COOKIE_NAME ?? "wa_session",
     adminIds: parseAdminIds(env.LINUXDO_ADMIN_IDS),
     cookieSecure:

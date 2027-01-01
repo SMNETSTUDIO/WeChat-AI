@@ -129,3 +129,51 @@ async def test_body_size_limit_enforced_for_chunked_transfer():
             assert r.status_code == 413
     finally:
         app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_bounded_read_gzip_and_content_encoding_guards():
+    import gzip
+    import httpx
+    from services.http_client import ResponseTooLargeError, read_response_bytes_bounded
+
+    small_gz = gzip.compress(b'{"ok":true}')
+    resp_ok = httpx.Response(
+        200,
+        headers={"content-encoding": "gzip"},
+        stream=httpx.ByteStream(small_gz),
+    )
+    assert await read_response_bytes_bounded(resp_ok, 1024) == b'{"ok":true}'
+
+    # Highly compressible payload that fits compressed but exceeds max_bytes decompressed
+    bomb_gz = gzip.compress(b"A" * 50_000)
+    assert len(bomb_gz) < 2048
+    resp_bomb = httpx.Response(
+        200,
+        headers={"content-encoding": "gzip"},
+        stream=httpx.ByteStream(bomb_gz),
+    )
+    with pytest.raises(ResponseTooLargeError):
+        await read_response_bytes_bounded(resp_bomb, 4096)
+
+    for enc in ("br", "zstd"):
+        resp_bad = httpx.Response(
+            200,
+            headers={"content-encoding": enc},
+            stream=httpx.ByteStream(b"abc"),
+        )
+        with pytest.raises(ResponseTooLargeError):
+            await read_response_bytes_bounded(resp_bad, 1024)
+
+
+def test_normalize_result_rejects_bad_schemes_and_truncates():
+    from services.web_search import _normalize_result
+
+    assert _normalize_result("x", "javascript:alert(1)", "s") is None
+    assert _normalize_result("x", "file:///etc/passwd", "s") is None
+    assert _normalize_result("x", "ftp://example.com/a", "s") is None
+    item = _normalize_result("t" * 500, "https://example.com/p", "s" * 2000)
+    assert item is not None
+    assert len(item["title"]) == 300
+    assert len(item["snippet"]) == 1000
+    assert item["url"] == "https://example.com/p"

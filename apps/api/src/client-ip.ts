@@ -29,6 +29,8 @@ export interface ClientIpInput {
   socketIp?: string;
   /** `ORIGIN_PROXY_SECRET`; empty when the operator has not configured one. */
   proxySecret: string;
+  /** Explicit opt-in (`TRUST_PROXY_HEADERS=true`) when behind a trusted reverse proxy without shared secret. */
+  trustProxyHeaders?: boolean;
 }
 
 function first(v: string | string[] | undefined): string | undefined {
@@ -61,14 +63,9 @@ export function isTrustedProxy(input: ClientIpInput): boolean {
 /**
  * The address to rate-limit against.
  *
- * Behind a verified proxy: the client IP the Worker forwarded. Otherwise: the
- * socket, whatever headers claim.
- *
- * When no secret is configured the forwarded headers are still honoured, purely
- * so upgrading does not silently collapse an existing Cloudflare deployment
- * into one shared bucket (every user throttling every other user). That path is
- * the insecure one and `warnIfProxySecretMissing` says so at boot — configure
- * the secret on both ends to close it.
+ * Fails closed: forwarded IP headers are only honored when either
+ * `ORIGIN_PROXY_SECRET` matches or the operator explicitly opts in with
+ * `TRUST_PROXY_HEADERS=true`. Otherwise only the socket peer address is used.
  */
 export function resolveClientIp(input: ClientIpInput): string {
   const forwarded =
@@ -80,19 +77,27 @@ export function resolveClientIp(input: ClientIpInput): string {
     return input.socketIp || "unknown";
   }
 
-  return forwarded || input.socketIp || "unknown";
+  if (input.trustProxyHeaders && forwarded) {
+    return forwarded;
+  }
+
+  return input.socketIp || "unknown";
 }
 
 /**
- * One line at boot when the origin is accepting forwarded IPs on trust.
- * Silent once a secret is set, and silent for single-node deployments that
- * never see a proxy header at all — nothing to warn about there.
+ * One line at boot when forwarded headers are explicitly trusted without a shared secret.
  */
-export function proxySecretWarning(proxySecret: string): string | null {
+export function proxySecretWarning(
+  proxySecret: string,
+  trustProxyHeaders?: boolean,
+): string | null {
   if (proxySecret) return null;
-  return (
-    "[security] ORIGIN_PROXY_SECRET is unset — CF-Connecting-IP / X-Forwarded-For " +
-    "are trusted without proof, so a forged header bypasses the auth rate limits. " +
-    "Set it here and in the Worker (wrangler secret put ORIGIN_PROXY_SECRET)."
-  );
+  if (trustProxyHeaders) {
+    return (
+      "[security] TRUST_PROXY_HEADERS=true without ORIGIN_PROXY_SECRET — " +
+      "ensure the origin is unreachable directly from the internet, or set " +
+      "ORIGIN_PROXY_SECRET on both origin and proxy."
+    );
+  }
+  return null;
 }

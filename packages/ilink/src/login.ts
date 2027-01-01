@@ -23,6 +23,24 @@ export interface LoginOptions {
   signal?: AbortSignal;
 }
 
+/** Validate an iLink API base URL strictly against *.weixin.qq.com over HTTPS. */
+export function validateILinkBaseUrl(raw: string | undefined | null): string | null {
+  const s = String(raw ?? "").trim();
+  if (!s) return null;
+  try {
+    const u = new URL(s);
+    if (u.protocol !== "https:") return null;
+    if (u.username || u.password) return null;
+    if (u.search || u.hash) return null;
+    if (u.port && u.port !== "443") return null;
+    const host = u.hostname.toLowerCase().replace(/\.+$/, "");
+    if (host !== "weixin.qq.com" && !host.endsWith(".weixin.qq.com")) return null;
+    return u.origin;
+  } catch {
+    return null;
+  }
+}
+
 /** Normalize scan link for user / web UI (strictly https/http parsed URL). */
 export function resolveQrOpenUrl(qr: QrcodeResponse): string | undefined {
   for (const candidate of [qr.qrcode_img_content, qr.qrcode_url]) {
@@ -120,21 +138,10 @@ export async function loginWithQrcode(
       }
       let safeBaseUrl: string | undefined;
       if (status.baseurl) {
-        if (isAllowedMediaUrl(status.baseurl, { cdnBaseUrl: status.baseurl }) &&
-            /^https:\/\//i.test(status.baseurl) &&
-            status.baseurl.toLowerCase().includes(".weixin.qq.com")) {
-          safeBaseUrl = status.baseurl;
-          client.setBaseUrl(status.baseurl);
-        } else {
-          try {
-            const h = new URL(status.baseurl).hostname.toLowerCase();
-            if (h.endsWith(".weixin.qq.com") && status.baseurl.startsWith("https://")) {
-              safeBaseUrl = status.baseurl;
-              client.setBaseUrl(status.baseurl);
-            }
-          } catch {
-            /* ignore untrusted baseurl */
-          }
+        const validated = validateILinkBaseUrl(status.baseurl);
+        if (validated && isAllowedMediaUrl(validated, { cdnBaseUrl: validated })) {
+          safeBaseUrl = validated;
+          client.setBaseUrl(validated);
         }
       }
       client.setBotToken(status.bot_token);

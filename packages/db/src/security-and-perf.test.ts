@@ -23,8 +23,15 @@ import {
 } from "./p2p-repos.js";
 import { MAX_PASSWORD_LEN, verifyPassword } from "./password.js";
 import {
+  consumeInviteCode,
+  createInviteCode,
+  revokeInviteCode,
+} from "./invite-repos.js";
+import { redactDatabaseUrl } from "./pg-client.js";
+import {
   countAdmins,
   createAppSession,
+  createLocalUser,
   createPersona,
   createSticker,
   destroyAppSession,
@@ -34,11 +41,13 @@ import {
   getBotCursor,
   getStickerBlob,
   insertMessage,
+  isSuperAdmin,
   listProactivePeersForBots,
   listRecentMessages,
   saveBotCredentials,
   setBotCursor,
   setPeerProactiveEnabled,
+  setUserAdmin,
   approvePeer,
   ensurePeer,
   upsertBotAccount,
@@ -352,5 +361,172 @@ describe("CacheLayer L2 behavior and fail-open", () => {
     assert.equal(await failOpen.getBuffer("x"), null);
     await failOpen.setJson("x", { a: 1 }, 60);
     await failOpen.del("x");
+  });
+});
+
+describe("DB security hardening regressions", () => {
+  it("redacts passwords in userinfo and query parameters of database URLs", () => {
+    const redacted = redactDatabaseUrl(
+      "postgresql://app:s3cret%21@db.example.com:5432/wechat?password=qpass&sslpassword=spass&sslmode=require",
+    );
+    assert.equal(redacted.includes("s3cret"), false);
+    assert.equal(redacted.includes("qpass"), false);
+    assert.equal(redacted.includes("spass"), false);
+  });
+
+  it("discards stale in-flight TtlCache.getOrLoad result after delete or clear", async () => {
+    const cache = new TtlCache<string>(10_000, 32);
+    let resolveFirst!: (v: string) => void;
+    const p1 = cache.getOrLoad(
+      "k",
+      () =>
+        new Promise<string>((resolve) => {
+          resolveFirst = resolve;
+        }),
+    );
+    cache.del("k");
+    resolveFirst("stale");
+    assert.equal(await p1, "stale");
+    assert.equal(cache.get("k"), undefined);
+
+    let resolveSecond!: (v: string) => void;
+    const p2 = cache.getOrLoad(
+      "k2",
+      () =>
+        new Promise<string>((resolve) => {
+          resolveSecond = resolve;
+        }),
+    );
+    cache.clear();
+    resolveSecond("stale2");
+    assert.equal(await p2, "stale2");
+    assert.equal(cache.get("k2"), undefined);
+  });
+
+  it("enforces adminIds reservation, requireBootstrap, super-admin pinning, session h_ guard, prod bot creds, and invite quota/revoke guards", async () => {
+    const prevNodeEnv = process.env.NODE_ENV;
+    const prevBotSecret = process.env.BOT_TOKEN_SECRET;
+    const prevLlmSecret = process.env.LLM_PROVIDER_SECRET;
+    process.env.BOT_TOKEN_SECRET = "test-bot-secret-master-01";
+    const db = openDatabase({ databaseUrl: "pglite://memory", redisUrl: "" });
+    try {
+      const adminIds = new Set(["BossAdmin"]);
+      await assert.rejects(
+        () =>
+          createLocalUser(
+            db,
+            { username: "bossadmin", passwordHash: "scrypt$1$1$1$AA$BB" },
+            adminIds,
+            { firstUserIsAdmin: true },
+          ),
+        /username_reserved/,
+      );
+
+      const first = await createLocalUser(
+        db,
+        { username: "founder", passwordHash: "scrypt$1$1$1$AA$BB", name: "x".repeat(120) },
+        new Set(),
+        { firstUserIsAdmin: true, requireBootstrap: true },
+      );
+      assert.equal(first.is_admin, 1);
+      assert.equal(first.name.length, 64);
+      assert.equal(await isSuperAdmin(db, first.id), true);
+
+      await assert.rejects(
+        () =>
+          createLocalUser(
+            db,
+            { username: "second", passwordHash: "scrypt$1$1$1$AA$BB" },
+            new Set(),
+            { firstUserIsAdmin: true, requireBootstrap: true },
+          ),
+        /bootstrap_completed/,
+      );
+
+      // Simulate legacy admin without is_super_admin set, then promote another user
+      await db.pg.query("UPDATE users SET is_super_admin = FALSE WHERE id = $1", [first.id]);
+      const regular = await createLocalUser(
+        db,
+        { username: "member", passwordHash: "scrypt$1$1$1$AA$BB" },
+        new Set(),
+        { firstUserIsAdmin: false },
+      );
+      await setUserAdmin(db, regular.id, true);
+      assert.equal(await isSuperAdmin(db, first.id), true);
+      assert.equal(await isSuperAdmin(db, regular.id), false);
+
+      // Raw hashed session id from DB must never authenticate
+      await createAppSession(db, first.id, 3600);
+      const sessRow = await db.pg.query<{ id_hash: string }>("SELECT id_hash FROM sessions LIMIT 1");
+      assert.ok(sessRow.rows[0]!.id_hash.startsWith("h_"));
+      assert.equal(await getAppSession(db, sessRow.rows[0]!.id_hash), null);
+
+      // Bot credentials: cross-bot AAD mismatch and v1 legacy ciphertext rejected; plaintext refused in production
+      await upsertBotAccount(db, { id: "botA", ownerUserId: first.id, displayName: "A" });
+      await upsertBotAccount(db, { id: "botB", ownerUserId: first.id, displayName: "B" });
+      await saveBotCredentials(db, {
+        botId: "botA",
+        botToken: "secret-a",
+        savedAt: new Date().toISOString(),
+      });
+      const encRow = await db.pg.query<{ bot_token_enc: string }>(
+        "SELECT bot_token_enc FROM bot_credentials WHERE bot_id = 'botA'",
+      );
+      await db.pg.query(
+        "INSERT INTO bot_credentials (bot_id, bot_token_enc, saved_at) VALUES ('botB', $1, NOW())",
+        [encRow.rows[0]!.bot_token_enc],
+      );
+      assert.equal(await getBotCredentials(db, "botB"), null);
+      assert.throws(() =>
+        decryptSecret("v1.deadbeef.deadbeef.deadbeef", "test-bot-secret-master-01", {
+          aad: "bot:botA",
+          domain: "bot-credentials",
+          requireAad: true,
+        }),
+      );
+
+      process.env.NODE_ENV = "production";
+      delete process.env.BOT_TOKEN_SECRET;
+      delete process.env.LLM_PROVIDER_SECRET;
+      await assert.rejects(() =>
+        saveBotCredentials(db, {
+          botId: "botA",
+          botToken: "plain-in-prod",
+          savedAt: new Date().toISOString(),
+        }),
+      );
+
+      // Concurrent invite generation honors quotaMax and redeemed codes cannot be revoked
+      const settings = {
+        quotaWindowHours: 24,
+        quotaMax: 2,
+        maxPendingPerUser: 10,
+        codeTtlSec: 3600,
+        codeLength: 10,
+      };
+      const results = await Promise.all(
+        Array.from({ length: 5 }, () =>
+          createInviteCode(db, {
+            inviterUserId: first.id,
+            inviterUsername: first.username,
+            settings,
+          }),
+        ),
+      );
+      const created = results.filter((r) => r.ok);
+      assert.equal(created.length, 2);
+      const code = created[0]!.invite.code;
+      const consumed = await consumeInviteCode(db, code, regular.id);
+      assert.ok(consumed);
+      assert.equal(await revokeInviteCode(db, first.id, code), false);
+    } finally {
+      if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = prevNodeEnv;
+      if (prevBotSecret === undefined) delete process.env.BOT_TOKEN_SECRET;
+      else process.env.BOT_TOKEN_SECRET = prevBotSecret;
+      if (prevLlmSecret === undefined) delete process.env.LLM_PROVIDER_SECRET;
+      else process.env.LLM_PROVIDER_SECRET = prevLlmSecret;
+      await db.close();
+    }
   });
 });

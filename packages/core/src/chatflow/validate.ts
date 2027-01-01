@@ -107,18 +107,38 @@ export function validateChatflowGraph(
     ok: true,
     graph: {
       version: 1,
-      nodes: g.nodes.map((n) => ({
-        id: String(n.id).trim(),
-        type: n.type,
-        label: n.label,
-        data: n.data && typeof n.data === "object" ? n.data : {},
-      })),
-      edges: g.edges.map((e, i) => ({
-        id: String(e.id || `e${i}`),
-        source: e.source,
-        target: e.target,
-        sourceHandle: e.sourceHandle ?? null,
-      })),
+      nodes: g.nodes.map((n) => {
+        const rawPos = (n as { position?: unknown }).position;
+        let position: { x: number; y: number } | undefined;
+        if (rawPos && typeof rawPos === "object") {
+          const px = Number((rawPos as { x?: unknown }).x);
+          const py = Number((rawPos as { y?: unknown }).y);
+          if (Number.isFinite(px) && Number.isFinite(py)) {
+            position = {
+              x: Math.max(-100_000, Math.min(100_000, px)),
+              y: Math.max(-100_000, Math.min(100_000, py)),
+            };
+          }
+        }
+        return {
+          id: String(n.id).trim(),
+          type: n.type,
+          label: n.label,
+          ...(position ? { position } : {}),
+          data: n.data && typeof n.data === "object" ? n.data : {},
+        };
+      }),
+      edges: g.edges.map((e, i) => {
+        const rawHandle = e.sourceHandle;
+        const sourceHandle =
+          rawHandle === "true" || rawHandle === "false" ? rawHandle : null;
+        return {
+          id: String(e.id || `e${i}`).slice(0, 64),
+          source: String(e.source).trim(),
+          target: String(e.target).trim(),
+          sourceHandle,
+        };
+      }),
     },
     startId: starts[0]!.id,
     answerIds: answers.map((a) => a.id),

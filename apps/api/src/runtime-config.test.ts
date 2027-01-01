@@ -95,6 +95,9 @@ describe("runtime settings spec", () => {
       "adminIds",
       "repoRoot",
       "appVersion",
+      "trustProxyHeaders",
+      "otaEnabled",
+      "otaAllowInstall",
     ];
     for (const k of forbidden) {
       assert.ok(
@@ -136,6 +139,7 @@ describe("runtime settings spec", () => {
       // must stay byte-identical to the Worker's secret; editing one side from
       // the panel would silently drop every request back to socket-IP buckets
       "originProxySecret",
+      "trustProxyHeaders",
       // cookie / URL surface
       "sessionCookieName",
       "cookieSecure",
@@ -144,7 +148,9 @@ describe("runtime settings spec", () => {
       // derived, not directly settable
       "appVersion",
       "uploadBodyLimit",
-      // OTA security-critical filesystem path and signing key must stay env-only
+      // OTA security-critical switches, filesystem path, and signing key must stay env-only
+      "otaEnabled",
+      "otaAllowInstall",
       "otaStagingDir",
       "otaSigningPubkey",
       // no consumer: the default persona comes from the DB is_default flag

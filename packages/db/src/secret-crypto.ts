@@ -16,10 +16,10 @@ const PREFIX_V2 = "v2";
 const IV_LEN = 12;
 const TAG_LEN = 16;
 
-const SALT = createHash("sha256").update("wechat-ai-llm-provider-v1").digest();
+const LEGACY_SALT = createHash("sha256").update("wechat-ai-llm-provider-v1").digest();
 
 const keyCache = new Map<string, Buffer>();
-const KEY_CACHE_MAX = 16;
+const KEY_CACHE_MAX = 32;
 
 function secretCandidates(secret: string): string[] {
   return String(secret || "")
@@ -28,16 +28,23 @@ function secretCandidates(secret: string): string[] {
     .filter(Boolean);
 }
 
-function deriveKey(secret: string): Buffer {
+function saltForDomain(domain?: string): Buffer {
+  const d = (domain || "").trim();
+  if (!d) return LEGACY_SALT;
+  return createHash("sha256").update(`wechat-ai-${d}-v2`).digest();
+}
+
+function deriveKey(secret: string, domain?: string): Buffer {
   // Never keep raw secrets as Map keys.
-  const cacheId = createHash("sha256").update(secret).digest("hex");
+  const d = (domain || "").trim();
+  const cacheId = createHash("sha256").update(`${d}\0${secret}`).digest("hex");
   const hit = keyCache.get(cacheId);
   if (hit) {
     keyCache.delete(cacheId);
     keyCache.set(cacheId, hit);
     return hit;
   }
-  const key = scryptSync(secret, SALT, 32);
+  const key = scryptSync(secret, saltForDomain(d), 32);
   if (keyCache.size >= KEY_CACHE_MAX) {
     const oldest = keyCache.keys().next().value;
     if (oldest) keyCache.delete(oldest);
@@ -49,7 +56,7 @@ function deriveKey(secret: string): Buffer {
 export function encryptSecret(
   plain: string,
   secret: string,
-  opts?: { aad?: string },
+  opts?: { aad?: string; domain?: string },
 ): string {
   const keys = secretCandidates(secret);
   const primary = keys[0] ?? "";
@@ -57,7 +64,7 @@ export function encryptSecret(
     throw new Error("LLM_PROVIDER_SECRET too short (min 8)");
   }
   if (!plain) throw new Error("empty secret");
-  const key = deriveKey(primary);
+  const key = deriveKey(primary, opts?.domain);
   const iv = randomBytes(IV_LEN);
   const cipher = createCipheriv("aes-256-gcm", key, iv, {
     authTagLength: TAG_LEN,
@@ -81,7 +88,7 @@ export function encryptSecret(
 export function decryptSecret(
   encoded: string,
   secret: string,
-  opts?: { aad?: string },
+  opts?: { aad?: string; domain?: string; requireAad?: boolean },
 ): string {
   const keys = secretCandidates(secret);
   if (!keys.length || keys[0]!.length < 8) {
@@ -94,6 +101,9 @@ export function decryptSecret(
   ) {
     throw new Error("invalid encrypted secret format");
   }
+  if (opts?.requireAad && parts[0] !== PREFIX_V2) {
+    throw new Error("legacy v1 secret rejected (AAD required)");
+  }
   const iv = Buffer.from(parts[1]!, "base64url");
   const tag = Buffer.from(parts[2]!, "base64url");
   const data = Buffer.from(parts[3]!, "base64url");
@@ -101,24 +111,27 @@ export function decryptSecret(
     throw new Error("invalid encrypted secret parameters");
   }
 
+  const domains = opts?.domain ? [opts.domain, ""] : [""];
   let lastErr: unknown;
   for (const candidate of keys) {
     if (candidate.length < 8) continue;
-    try {
-      const key = deriveKey(candidate);
-      const decipher = createDecipheriv("aes-256-gcm", key, iv, {
-        authTagLength: TAG_LEN,
-      });
-      if (parts[0] === PREFIX_V2) {
-        if (!opts?.aad) throw new Error("missing AAD for v2 secret");
-        decipher.setAAD(Buffer.from(opts.aad, "utf8"));
+    for (const domain of domains) {
+      try {
+        const key = deriveKey(candidate, domain);
+        const decipher = createDecipheriv("aes-256-gcm", key, iv, {
+          authTagLength: TAG_LEN,
+        });
+        if (parts[0] === PREFIX_V2) {
+          if (!opts?.aad) throw new Error("missing AAD for v2 secret");
+          decipher.setAAD(Buffer.from(opts.aad, "utf8"));
+        }
+        decipher.setAuthTag(tag);
+        return Buffer.concat([decipher.update(data), decipher.final()]).toString(
+          "utf8",
+        );
+      } catch (err) {
+        lastErr = err;
       }
-      decipher.setAuthTag(tag);
-      return Buffer.concat([decipher.update(data), decipher.final()]).toString(
-        "utf8",
-      );
-    } catch (err) {
-      lastErr = err;
     }
   }
   throw lastErr instanceof Error ? lastErr : new Error("secret decrypt failed");

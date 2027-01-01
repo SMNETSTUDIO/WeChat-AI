@@ -143,27 +143,31 @@ async def chat_completions(
     url = f"{base_url}/chat/completions"
     timeout = max(1.0, settings.upstream_timeout_ms / 1000.0)
     max_resp = max(65_536, int(settings.max_response_bytes or 4 * 1024 * 1024))
+    import asyncio
+
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
+        "Accept-Encoding": "gzip, deflate, identity",
         "User-Agent": "wechat-ai-tools/1.0",
     }
 
-    sem = get_concurrency_semaphore(settings.max_concurrent_requests)
+    sem = get_concurrency_semaphore(settings.max_concurrent_requests, pool="llm")
     client = get_shared_client()
     token = deny_private_ctx.set(settings.upstream_deny_private)
     try:
         async with sem:
-            async with client.stream(
-                "POST", url, json=payload, headers=headers, timeout=timeout
-            ) as resp:
-                status = resp.status_code
-                raw = await read_response_bytes_bounded(resp, max_resp)
+            async with asyncio.timeout(timeout):
+                async with client.stream(
+                    "POST", url, json=payload, headers=headers, timeout=timeout
+                ) as resp:
+                    status = resp.status_code
+                    raw = await read_response_bytes_bounded(resp, max_resp)
     except UnsafeUpstreamError as exc:
         raise UpstreamLlmError(str(exc), status_code=400) from exc
     except ResponseTooLargeError as exc:
         raise UpstreamLlmError(str(exc), status_code=502) from exc
-    except httpx.TimeoutException as exc:
+    except (httpx.TimeoutException, TimeoutError) as exc:
         raise UpstreamLlmError("upstream LLM timeout", status_code=504) from exc
     except httpx.RequestError as exc:
         log.warning("upstream request error: %s", type(exc).__name__)

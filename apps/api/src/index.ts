@@ -417,6 +417,9 @@ async function main(): Promise<void> {
       cacheTag: "html-shell",
     });
     reply.header("Vary", "Accept-Encoding");
+    if (page.csp) {
+      reply.header("Content-Security-Policy", page.csp);
+    }
     if (ifNoneMatchHits(req.headers["if-none-match"], etag)) {
       return reply.code(304).send();
     }
@@ -537,8 +540,21 @@ async function main(): Promise<void> {
   });
 
   await app.listen({ host: cfg.host, port: cfg.port });
-  const proxyWarning = proxySecretWarning(cfg.originProxySecret);
+  const proxyWarning = proxySecretWarning(
+    cfg.originProxySecret,
+    cfg.trustProxyHeaders,
+  );
   if (proxyWarning) console.warn(proxyWarning);
+  const botCredSecret = (
+    process.env.BOT_TOKEN_SECRET ||
+    process.env.LLM_PROVIDER_SECRET ||
+    ""
+  ).trim();
+  if (botCredSecret.length < 8) {
+    console.warn(
+      "[security] BOT_TOKEN_SECRET / LLM_PROVIDER_SECRET is unset (or <8 chars) — bot credentials cannot be encrypted at rest (writes refused when NODE_ENV=production).",
+    );
+  }
   void upgradeStaticCompression(staticAssets).then(
     () => console.log("[static] shells and assets recompressed (brotli q11)"),
     (err) => console.warn("[static] recompress failed (serving q5):", err),

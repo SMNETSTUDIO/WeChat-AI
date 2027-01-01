@@ -16,14 +16,47 @@ function asStr(v: string | Buffer): string {
   return Buffer.isBuffer(v) ? v.toString("utf8") : v;
 }
 
+const DEFAULT_MAX_ENTRIES = 50_000;
+
 class MemoryRedisHub {
   readonly entries = new Map<string, Entry>();
   readonly subscribers = new Map<string, Set<MemoryRedis>>();
   private readonly sweepTimer: ReturnType<typeof setInterval>;
+  private readonly maxEntries: number;
+  private refCount = 0;
 
-  constructor() {
+  constructor(maxEntries = DEFAULT_MAX_ENTRIES) {
+    this.maxEntries = Math.max(100, maxEntries);
     this.sweepTimer = setInterval(() => this.sweepExpired(), 30_000);
     this.sweepTimer.unref?.();
+  }
+
+  retain(): void {
+    this.refCount++;
+  }
+
+  release(): void {
+    this.refCount = Math.max(0, this.refCount - 1);
+    if (this.refCount === 0) {
+      this.stop();
+    }
+  }
+
+  ensureCapacity(key: string): void {
+    if (this.entries.has(key) || this.entries.size < this.maxEntries) return;
+    this.sweepExpired();
+    while (this.entries.size >= this.maxEntries) {
+      let victim: string | undefined;
+      for (const k of this.entries.keys()) {
+        if (!k.includes(":lock") && !k.includes(":lease")) {
+          victim = k;
+          break;
+        }
+      }
+      if (!victim) victim = this.entries.keys().next().value;
+      if (!victim) break;
+      this.entries.delete(victim);
+    }
   }
 
   getEntry(key: string): Entry | undefined {
@@ -78,10 +111,12 @@ export class MemoryRedis extends EventEmitter {
   status = "ready";
   private readonly hub: MemoryRedisHub;
   private readonly ownedChannels = new Set<string>();
+  private released = false;
 
   constructor(hub?: MemoryRedisHub) {
     super();
     this.hub = hub ?? new MemoryRedisHub();
+    this.hub.retain();
   }
 
   duplicate(): MemoryRedis {
@@ -101,6 +136,10 @@ export class MemoryRedis extends EventEmitter {
     this.status = "end";
     this.hub.unsubscribeAll(this);
     this.ownedChannels.clear();
+    if (!this.released) {
+      this.released = true;
+      this.hub.release();
+    }
   }
 
   // ── Synchronous command execution (used by direct calls, pipeline, and atomic helpers) ──
@@ -123,6 +162,7 @@ export class MemoryRedis extends EventEmitter {
     let keepTtl = false;
     let expiresAt: number | null = null;
     let hasTtl = false;
+    let expireImmediately = false;
     for (let i = 0; i < args.length; i++) {
       const flag = String(args[i] ?? "").toUpperCase();
       if (flag === "NX") nx = true;
@@ -130,21 +170,30 @@ export class MemoryRedis extends EventEmitter {
       else if (flag === "KEEPTTL") keepTtl = true;
       else if (flag === "EX" && i + 1 < args.length) {
         const sec = Number(args[++i]);
+        hasTtl = true;
         if (Number.isFinite(sec) && sec > 0) {
           expiresAt = Date.now() + sec * 1000;
-          hasTtl = true;
+        } else {
+          expireImmediately = true;
         }
       } else if (flag === "PX" && i + 1 < args.length) {
         const ms = Number(args[++i]);
+        hasTtl = true;
         if (Number.isFinite(ms) && ms > 0) {
           expiresAt = Date.now() + ms;
-          hasTtl = true;
+        } else {
+          expireImmediately = true;
         }
       }
     }
     const existing = this.hub.getEntry(key);
     if (nx && existing) return null;
     if (xx && !existing) return null;
+    if (expireImmediately) {
+      this.hub.entries.delete(key);
+      return "OK";
+    }
+    this.hub.ensureCapacity(key);
     const finalExpiry = keepTtl && !hasTtl && existing ? existing.expiresAt : expiresAt;
     const stored = Buffer.isBuffer(value) ? Buffer.from(value) : String(value);
     this.hub.entries.set(key, { kind: "str", value: stored, expiresAt: finalExpiry });

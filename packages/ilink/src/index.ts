@@ -24,7 +24,7 @@ export {
   mediaKindLabel,
   sniffMediaMime,
 } from "./media.js";
-export { loginWithQrcode, resolveQrOpenUrl } from "./login.js";
+export { loginWithQrcode, resolveQrOpenUrl, validateILinkBaseUrl } from "./login.js";
 export type { LoginOptions, LoginResult } from "./login.js";
 export { buildILinkHeaders, randomWechatUinHeader } from "./headers.js";
 export { ITEM_TYPE, UPLOAD_MEDIA_TYPE } from "./types.js";

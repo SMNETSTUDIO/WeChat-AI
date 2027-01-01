@@ -466,6 +466,24 @@ CREATE TABLE IF NOT EXISTS worker_weights (
 );
 `,
   },
+  {
+    id: "002_security_hardening",
+    sql: `
+WITH ranked AS (
+  SELECT version,
+         ROW_NUMBER() OVER (ORDER BY created_at DESC, version DESC) AS rn
+    FROM ota_releases
+   WHERE is_current = TRUE
+)
+UPDATE ota_releases
+   SET is_current = FALSE
+ WHERE version IN (SELECT version FROM ranked WHERE rn > 1);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_ota_releases_current
+  ON ota_releases ((1))
+  WHERE is_current = TRUE;
+`,
+  },
 ];
 
 export const SCHEMA_SQL = MIGRATIONS[0]!.sql;

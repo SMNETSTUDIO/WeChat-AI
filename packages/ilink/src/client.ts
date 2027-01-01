@@ -998,6 +998,7 @@ export class ILinkClient {
       const res = await fetch(url, {
         method: "GET",
         headers: buildILinkHeaders(auth ? this.botToken : undefined, false),
+        redirect: "error",
         signal: ctrl.signal,
       });
       const text = await this.readBoundedText(res);
@@ -1041,6 +1042,7 @@ export class ILinkClient {
         method: "POST",
         headers: buildILinkHeaders(this.botToken, true),
         body: JSON.stringify(body),
+        redirect: "error",
         signal: ctrl.signal,
       });
       const text = await this.readBoundedText(res);

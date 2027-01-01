@@ -109,9 +109,7 @@ export type RuntimeSettingKey =
   | "broadcastIntervalMs"
   | "broadcastMaxText"
   | "broadcastHistory"
-  // ota / node labels
-  | "otaEnabled"
-  | "otaAllowInstall"
+  // node labels (otaEnabled / otaAllowInstall are env-only)
   | "nodeLabel"
   | "nodeRegion"
   // admin activity stream
@@ -984,16 +982,7 @@ export const SETTING_SPECS: SettingSpec[] = [
     max: 10000,
   },
 
-  // ── OTA 与节点标签 ──
-  { key: "otaEnabled", env: "OTA_ENABLED", group: "ota", label: "启用 OTA 更新", type: "bool" },
-  {
-    key: "otaAllowInstall",
-    env: "OTA_ALLOW_INSTALL",
-    group: "ota",
-    label: "OTA 允许执行安装",
-    type: "bool",
-    hint: "锁文件/package.json 变化时才会触发 pnpm install",
-  },
+  // ── 节点标签 (otaEnabled / otaAllowInstall 仅限环境变量配置) ──
   { key: "nodeLabel", env: "NODE_LABEL", group: "ota", label: "节点标签", type: "string" },
   { key: "nodeRegion", env: "NODE_REGION", group: "ota", label: "节点区域", type: "string" },
 

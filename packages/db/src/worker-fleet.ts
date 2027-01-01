@@ -1186,11 +1186,10 @@ export async function forceReleaseBotLease(
   db: RedisStore,
   botId: string,
 ): Promise<void> {
-  const owner = await db.redis.get(K.botLease(botId));
-  const pipe = db.redis.pipeline();
-  pipe.del(K.botLease(botId));
-  if (owner) pipe.srem(K.workerBots(owner), botId);
-  await pipe.exec();
+  const { atomicForceReleaseLease } = await import("./lua.js");
+  const sample = K.workerBots("__WID__");
+  const [prefix, suffix = ""] = sample.split("__WID__");
+  await atomicForceReleaseLease(db, K.botLease(botId), prefix!, suffix, botId);
 }
 
 export async function registerWorker(

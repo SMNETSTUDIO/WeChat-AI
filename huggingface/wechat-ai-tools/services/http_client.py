@@ -10,9 +10,10 @@ import httpx
 
 from services.security import PinnedNetworkBackend, UnsafeUpstreamError
 
+import zlib
+
 _shared_client: httpx.AsyncClient | None = None
-_shared_sem: asyncio.Semaphore | None = None
-_shared_sem_limit: int = 0
+_shared_sems: dict[str, tuple[int, asyncio.Semaphore]] = {}
 
 
 def build_pinned_client() -> httpx.AsyncClient:
@@ -44,34 +45,83 @@ def get_shared_client() -> httpx.AsyncClient:
     return _shared_client
 
 
-def get_concurrency_semaphore(limit: int) -> asyncio.Semaphore:
-    global _shared_sem, _shared_sem_limit
+def get_concurrency_semaphore(limit: int, *, pool: str = "default") -> asyncio.Semaphore:
     cap = max(1, int(limit or 32))
-    if _shared_sem is None or _shared_sem_limit != cap:
-        _shared_sem = asyncio.Semaphore(cap)
-        _shared_sem_limit = cap
-    return _shared_sem
+    existing = _shared_sems.get(pool)
+    if existing is None or existing[0] != cap:
+        sem = asyncio.Semaphore(cap)
+        _shared_sems[pool] = (cap, sem)
+        return sem
+    return existing[1]
 
 
 class ResponseTooLargeError(RuntimeError):
     pass
 
 
+async def iter_raw_chunks(resp: httpx.Response):
+    """Yield raw response chunks, supporting pre-buffered httpx MockTransport responses."""
+    if resp.is_stream_consumed:
+        content = getattr(resp, "_content", None)
+        if content is not None:
+            if content:
+                yield content
+            return
+    async for chunk in resp.aiter_raw():
+        yield chunk
+
+
 async def read_response_bytes_bounded(
     resp: httpx.Response, max_bytes: int
 ) -> bytes:
-    """Stream response bytes up to max_bytes to prevent OOM from oversized upstreams."""
+    """
+    Stream raw response bytes with bounded incremental decompression so gzip/deflate
+    bombs cannot OOM the worker before byte caps trigger.
+    """
     cl = resp.headers.get("content-length")
     if cl and cl.isdigit() and int(cl) > max_bytes:
         raise ResponseTooLargeError("upstream response exceeded size limit")
-    chunks: list[bytes] = []
-    total = 0
-    async for chunk in resp.aiter_bytes():
-        total += len(chunk)
-        if total > max_bytes:
+
+    encoding = (resp.headers.get("content-encoding") or "").strip().lower()
+    if encoding in ("", "identity"):
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in iter_raw_chunks(resp):
+            total += len(chunk)
+            if total > max_bytes:
+                raise ResponseTooLargeError("upstream response exceeded size limit")
+            chunks.append(chunk)
+        return b"".join(chunks)
+
+    if encoding == "gzip":
+        decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    elif encoding == "deflate":
+        decompressor = zlib.decompressobj()
+    else:
+        raise ResponseTooLargeError(f"unsupported content-encoding: {encoding}")
+
+    out: list[bytes] = []
+    raw_total = 0
+    dec_total = 0
+    async for raw_chunk in iter_raw_chunks(resp):
+        raw_total += len(raw_chunk)
+        if raw_total > max_bytes:
             raise ResponseTooLargeError("upstream response exceeded size limit")
-        chunks.append(chunk)
-    return b"".join(chunks)
+        remaining = max_bytes - dec_total
+        data = decompressor.decompress(raw_chunk, remaining + 1)
+        dec_total += len(data)
+        if dec_total > max_bytes or decompressor.unconsumed_tail:
+            raise ResponseTooLargeError("upstream decompressed response exceeded size limit")
+        if data:
+            out.append(data)
+    remaining = max_bytes - dec_total
+    tail = decompressor.flush()
+    dec_total += len(tail)
+    if dec_total > max_bytes:
+        raise ResponseTooLargeError("upstream decompressed response exceeded size limit")
+    if tail:
+        out.append(tail)
+    return b"".join(out)
 
 
 async def request_json_bounded(
@@ -84,13 +134,17 @@ async def request_json_bounded(
     **kwargs: Any,
 ) -> tuple[int, dict[str, Any] | None, str]:
     """
-    Execute an HTTP request streaming the response body with a strict byte cap.
+    Execute an HTTP request streaming the response body with a strict byte cap
+    and overall deadline.
     Returns (status_code, parsed_json_if_ok, raw_text_snippet_if_error).
     """
+    headers = dict(kwargs.pop("headers", None) or {})
+    headers.setdefault("Accept-Encoding", "gzip, deflate, identity")
     try:
-        async with client.stream(method, url, timeout=timeout, **kwargs) as resp:
-            raw = await read_response_bytes_bounded(resp, max_bytes)
-            status = resp.status_code
+        async with asyncio.timeout(timeout):
+            async with client.stream(method, url, timeout=timeout, headers=headers, **kwargs) as resp:
+                raw = await read_response_bytes_bounded(resp, max_bytes)
+                status = resp.status_code
     except UnsafeUpstreamError:
         raise
     if status >= 400:

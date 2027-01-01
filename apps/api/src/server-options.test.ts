@@ -6,6 +6,7 @@ import { loadConfig, type AppConfig, type LogLevel } from "./config.js";
 import {
   buildFastifyOptions,
   registerRequestLogging,
+  registerSecurityHeaders,
 } from "./server-options.js";
 
 /** Collects the JSON lines pino writes, so we can assert on real output. */
@@ -69,7 +70,11 @@ async function buildApp(cfg: AppConfig) {
   const sink = new LineSink();
   const app = Fastify(buildFastifyOptions(cfg, { logStream: sink }));
   registerRequestLogging(app, cfg);
+  registerSecurityHeaders(app, cfg);
   app.get("/ok", async () => ({ ok: true }));
+  app.get("/html", async (_req, reply) =>
+    reply.type("text/html; charset=utf-8").send("<html></html>"),
+  );
   app.get("/health", async () => ({ ok: true }));
   app.get("/health/ready", async (_req, reply) =>
     reply.code(503).send({ ok: false }),
@@ -244,14 +249,34 @@ describe("request logging", () => {
     });
   });
 
-  it("prefers the Cloudflare client IP", async () => {
+  it("ignores unverified Cloudflare client IP by default and honours it only when trusted", async () => {
     await withServer(cfgWith(), async (app, sink) => {
+      const res = await app.inject({
+        method: "GET",
+        url: "/ok",
+        headers: { "cf-connecting-ip": "203.0.113.7" },
+      });
+      assert.equal(sink.requestLines()[0]!.ip, "127.0.0.1");
+      assert.equal(res.headers["cross-origin-opener-policy"], "same-origin");
+    });
+    await withServer(cfgWith({ trustProxyHeaders: true }), async (app, sink) => {
       await app.inject({
         method: "GET",
         url: "/ok",
         headers: { "cf-connecting-ip": "203.0.113.7" },
       });
       assert.equal(sink.requestLines()[0]!.ip, "203.0.113.7");
+    });
+    await withServer(cfgWith(), async (app) => {
+      const res = await app.inject({ method: "GET", url: "/html" });
+      const csp = String(res.headers["content-security-policy"] || "");
+      const scriptSrc = csp
+        .split(";")
+        .map((s) => s.trim())
+        .find((s) => s.startsWith("script-src ")) ?? "";
+      assert.ok(scriptSrc.length > 0, `missing script-src in CSP: ${csp}`);
+      assert.ok(!scriptSrc.includes("'unsafe-inline'"), `unsafe-inline in script-src: ${csp}`);
+      assert.ok(csp.includes("object-src 'none'"), `missing object-src none: ${csp}`);
     });
   });
 
