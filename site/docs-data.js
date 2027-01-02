@@ -20,7 +20,7 @@ window.WECHAT_AI_DOCS = {
     },
     {
       "id": "quality-security",
-      "zh": "质量、安全与架构",
+      "zh": "质量与安全",
       "en": "Quality & Security"
     }
   ],
@@ -929,46 +929,6 @@ window.WECHAT_AI_DOCS = {
       "html": "<blockquote class=\"doc-callout\"><p><strong>简体中文 | English</strong> — Please read in the language you prefer.</p></blockquote>\n<hr />\n<h2 id=\"supported-versions-支持的版本\">Supported Versions / 支持的版本<a class=\"doc-anchor\" href=\"#security--supported-versions-支持的版本\" aria-label=\"Section link\">#</a></h2>\n<p>WeChat-AI is self-hosted. Security fixes are released for the latest minor branch and applied by upgrading your container image or source deployment. Optional Ed25519-verified OTA updates are disabled by default (<code>OTA_ENABLED=false</code>).</p>\n<p>WeChat-AI 为自托管项目，安全修复会发布在最新次版本分支中，由部署方自行升级镜像或源码；可选的 Ed25519 验签 OTA 更新默认关闭（<code>OTA_ENABLED=false</code>）。</p>\n<div class=\"doc-table-wrap\"><table class=\"doc-table\"><thead><tr><th>Version / 版本</th><th>Supported / 支持</th></tr></thead><tbody><tr><td><code>0.13.x</code></td><td>Supported（✅）</td></tr><tr><td><code>&lt; 0.13</code></td><td>Unsupported（❌）</td></tr></tbody></table></div>\n<hr />\n<h2 id=\"reporting-a-vulnerability-报告安全漏洞\">Reporting a Vulnerability / 报告安全漏洞<a class=\"doc-anchor\" href=\"#security--reporting-a-vulnerability-报告安全漏洞\" aria-label=\"Section link\">#</a></h2>\n<p>Please report suspected vulnerabilities privately rather than opening a public issue:</p>\n<ul><li><strong>Preferred</strong>：Use GitHub Private Vulnerability Reporting on <code>SMNETSTUDIO/WeChat-AI</code> (Security → Advisories → Report a vulnerability).</li><li><strong>Email</strong>：<a href=\"mailto:smnetstudio@duck.com\"><code>smnetstudio@duck.com</code></a></li></ul>\n<p>请通过私有渠道提交安全漏洞，避免在修复前公开披露：</p>\n<ul><li><strong>推荐方式</strong>：在 GitHub 仓库 <code>SMNETSTUDIO/WeChat-AI</code> 的 Security → Advisories 中提交 Private Vulnerability Report。</li><li><strong>电子邮件</strong>：<a href=\"mailto:smnetstudio@duck.com\"><code>smnetstudio@duck.com</code></a></li></ul>\n<h3 id=\"response-expectations-响应预期\">Response Expectations / 响应预期<a class=\"doc-anchor\" href=\"#security--response-expectations-响应预期\" aria-label=\"Section link\">#</a></h3>\n<ul><li><strong>Acknowledgement / 确认响应</strong>：Within <strong>48 hours</strong>（48 小时内确认收到）。</li><li><strong>Status Updates / 进展同步</strong>：At least once per week until resolved（修复前每周至少同步一次进展）。</li><li><strong>Accepted Reports / 确认漏洞</strong>：Assigned a severity rating, tracked privately, and fixed in an upcoming patch release with advisory notes（私有跟踪、按严重度排期并发布安全补丁与公告）。</li><li><strong>Declined Reports / 不予采纳</strong>：Includes a clear technical explanation（提供明确的技术说明）。</li></ul>\n<hr />\n<h2 id=\"deployment-security-baseline-部署安全基线\">Deployment Security Baseline / 部署安全基线<a class=\"doc-anchor\" href=\"#security--deployment-security-baseline-部署安全基线\" aria-label=\"Section link\">#</a></h2>\n<ul><li>Always set a strong <strong><code>BOT_TOKEN_SECRET</code></strong> in production (<code>NODE_ENV=production</code>) for <code>AES-256-GCM</code> <code>v2</code> AAD credential encryption.</li><li>Set matching <strong><code>ORIGIN_PROXY_SECRET</code></strong> on both Cloudflare Worker and origin nodes (origins default to fail-closed IP trust).</li><li>Keep <code>OTA_ENABLED=false</code> and <code>OTA_ALLOW_INSTALL=false</code> unless you actively sign manifests with <code>OTA_SIGNING_PUBKEY</code>.</li><li>Set strong <code>POSTGRES_PASSWORD</code> and (when using <code>--profile redis</code>) <code>REDIS_PASSWORD</code>; do not expose PostgreSQL, Redis, or <code>wechat-ai-tools</code> ports publicly.</li></ul>",
       "searchText": "Security Policy / 安全策略 简体中文 English — Please read in the language you prefer. --- Supported Versions / 支持的版本 WeChat-AI is self-hosted. Security fixes are released for the latest minor branch and applied by upgrading your container image or source deployment. Optional Ed25519-verified OTA updates are disabled by default OTA_ENABLED=false . WeChat-AI 为自托管项目，安全修复会发布在最新次版本分支中，由部署方自行升级镜像或源码；可选的 Ed25519 验签 OTA 更新默认关闭（ OTA_ENABLED=false ）。 Version / 版本 Supported / 支持 :--- :--- 0.13.x Supported（✅） < 0.13 Unsupported（❌） --- Reporting a Vulnerability / 报告安全漏洞 Please report suspected vulnerabilities privately rather than opening a public issue: - Preferred ：Use GitHub Private Vulnerability Reporting on SMNETSTUDIO/WeChat-AI Security → Advisories → Report a vulnerability . - Email ： smnetstudio@duck.com mailto:smnetstudio@duck.com 请通过私有渠道提交安全漏洞，避免在修复前公开披露： - 推荐方式 ：在 GitHub 仓库 SMNETSTUDIO/WeChat-AI 的 Security → Advisories 中提交 Private Vulnerability Report。 - 电子邮件 ： smnetstudio@duck.com mailto:smnetstudio@duck.com Response Expectations / 响应预期 - Acknowledgement / 确认响应 ：Within 48 hours （48 小时内确认收到）。 - Status Updates / 进展同步 ：At least once per week until resolved（修复前每周至少同步一次进展）。 - Accepted Reports / 确认漏洞 ：Assigned a severity rating, tracked privately, and fixed in an upcoming patch release with advisory notes（私有跟踪、按严重度排期并发布安全补丁与公告）。 - Declined Reports / 不予采纳 ：Includes a clear technical explanation（提供明确的技术说明）。 --- Deployment Security Baseline / 部署安全基线 - Always set a strong BOT_TOKEN_SECRET in production NODE_ENV=production for AES-256-GCM v2 AAD credential encryption. - Set matching ORIGIN_PROXY_SECRET on both Cloudflare Worker and origin nodes origins default to fail-closed IP trust . - Keep OTA_ENABLED=false and OTA_ALLOW_INSTALL=false unless you actively sign manifests with OTA_SIGNING_PUBKEY . - Set strong POSTGRES_PASSWORD and when using --profile redis REDIS_PASSWORD ; do not expose PostgreSQL, Redis, or wechat-ai-tools ports publicly.",
       "githubUrl": "https://github.com/SMNETSTUDIO/WeChat-AI/blob/master/SECURITY.md"
-    },
-    {
-      "slug": "adr-0001",
-      "category": "quality-security",
-      "path": "docs/adr/0001-ilink-direct.md",
-      "labelZh": "ADR-0001 iLink",
-      "labelEn": "ADR-0001 iLink",
-      "summaryZh": "直连腾讯 iLink Bot HTTP API 的架构决策记录",
-      "summaryEn": "Architecture decision record for direct Tencent iLink integration",
-      "title": "ADR-0001: 直连 iLink，不依赖 OpenClaw Gateway",
-      "toc": [
-        {
-          "level": 2,
-          "id": "status",
-          "text": "Status"
-        },
-        {
-          "level": 2,
-          "id": "context",
-          "text": "Context"
-        },
-        {
-          "level": 2,
-          "id": "decision",
-          "text": "Decision"
-        },
-        {
-          "level": 2,
-          "id": "consequences",
-          "text": "Consequences"
-        },
-        {
-          "level": 2,
-          "id": "references",
-          "text": "References"
-        }
-      ],
-      "html": "<h2 id=\"status\">Status<a class=\"doc-anchor\" href=\"#adr-0001--status\" aria-label=\"Section link\">#</a></h2>\n<p>Accepted (2026-07-19)</p>\n<h2 id=\"context\">Context<a class=\"doc-anchor\" href=\"#adr-0001--context\" aria-label=\"Section link\">#</a></h2>\n<p>产品需要接入微信 ClawBot / OpenClaw 生态下的官方通道，并支持多人角色扮演。 曾考虑以 OpenClaw Gateway + <code>@tencent-weixin/openclaw-weixin</code> 为运行时。</p>\n<h2 id=\"decision\">Decision<a class=\"doc-anchor\" href=\"#adr-0001--decision\" aria-label=\"Section link\">#</a></h2>\n<p><strong>本系统直接调用腾讯 iLink Bot HTTP API</strong>（<code>https://ilinkai.weixin.qq.com</code>）：</p>\n<ul><li>扫码登录拿 <code>bot_token</code></li><li><code>getupdates</code> 长轮询收消息</li><li><code>sendmessage</code> 回复（必带 <code>context_token</code>）</li></ul>\n<p>会话、人设、记忆、LLM 均在本仓库实现。OpenClaw <strong>不是运行时依赖</strong>。</p>\n<h2 id=\"consequences\">Consequences<a class=\"doc-anchor\" href=\"#adr-0001--consequences\" aria-label=\"Section link\">#</a></h2>\n<ul><li>运维更轻：只需本服务 + LLM Key</li><li>需自行维护 iLink 适配与协议变更</li><li>多人隔离用 DB 行级 <code>(bot_account_id, peer_id[, persona_id])</code> 即可</li><li>协议细节以 PR0 实测与官方插件行为为准；社区文档可能滞后</li></ul>\n<h2 id=\"references\">References<a class=\"doc-anchor\" href=\"#adr-0001--references\" aria-label=\"Section link\">#</a></h2>\n<ul><li>OpenClaw WeChat channel docs (plugin path)</li><li>Community iLink protocol notes / <code>@tencent-weixin/openclaw-weixin</code> behavior</li></ul>",
-      "searchText": "ADR-0001: 直连 iLink，不依赖 OpenClaw Gateway Status Accepted 2026-07-19 Context 产品需要接入微信 ClawBot / OpenClaw 生态下的官方通道，并支持多人角色扮演。 曾考虑以 OpenClaw Gateway + @tencent-weixin/openclaw-weixin 为运行时。 Decision 本系统直接调用腾讯 iLink Bot HTTP API （ https://ilinkai.weixin.qq.com ）： - 扫码登录拿 bot_token - getupdates 长轮询收消息 - sendmessage 回复（必带 context_token ） 会话、人设、记忆、LLM 均在本仓库实现。OpenClaw 不是运行时依赖 。 Consequences - 运维更轻：只需本服务 + LLM Key - 需自行维护 iLink 适配与协议变更 - 多人隔离用 DB 行级 bot_account_id, peer_id , persona_id 即可 - 协议细节以 PR0 实测与官方插件行为为准；社区文档可能滞后 References - OpenClaw WeChat channel docs plugin path - Community iLink protocol notes / @tencent-weixin/openclaw-weixin behavior",
-      "githubUrl": "https://github.com/SMNETSTUDIO/WeChat-AI/blob/master/docs/adr/0001-ilink-direct.md"
     }
   ]
 };

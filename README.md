@@ -119,7 +119,7 @@ packages/llm       # OpenAI 兼容 chat + tools 网关客户端
 packages/core      # 会话、人设、记忆、路由、chatflow 引擎
 huggingface/       # wechat-ai-tools：唯一外网 AI/搜索出口（可独立部署）
 cloudflare-worker  # 主域名负载均衡 Cloudflare Worker LB
-docs/              # runbook、E2E 清单、ADR
+docs/              # 存储、部署、网关、运维与验收文档
 scripts/           # 构建 / 打包 / 验收脚本 build / pack / accept scripts
 ```
 

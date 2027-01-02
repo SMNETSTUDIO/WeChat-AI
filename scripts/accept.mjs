@@ -72,7 +72,6 @@ const required = [
   "docs/admin-api.md",
   "docs/ai-gateway.md",
   "docs/chatflow.md",
-  "docs/adr/0001-ilink-direct.md",
   "packages/ilink/src/client.ts",
   "packages/core/src/chat-service.ts",
   "packages/core/src/chatflow/engine.ts",

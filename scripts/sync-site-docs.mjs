@@ -19,7 +19,7 @@ const CATEGORIES = [
   { id: "getting-started", zh: "快速上手与部署", en: "Deploy & Auth" },
   { id: "edge-gateway", zh: "边缘网络与 AI 网关", en: "Edge & Gateway" },
   { id: "ops-api", zh: "编排、接口与运维", en: "Chatflow, API & Ops" },
-  { id: "quality-security", zh: "质量、安全与架构", en: "Quality & Security" },
+  { id: "quality-security", zh: "质量与安全", en: "Quality & Security" },
 ];
 
 const DOCS_MANIFEST = [
@@ -148,15 +148,6 @@ const DOCS_MANIFEST = [
     labelEn: "Security Policy",
     summaryZh: "支持版本、私有漏洞上报流程与部署安全基线",
     summaryEn: "Supported branches, private disclosure process, and hardening baseline",
-  },
-  {
-    slug: "adr-0001",
-    category: "quality-security",
-    path: "docs/adr/0001-ilink-direct.md",
-    labelZh: "ADR-0001 iLink",
-    labelEn: "ADR-0001 iLink",
-    summaryZh: "直连腾讯 iLink Bot HTTP API 的架构决策记录",
-    summaryEn: "Architecture decision record for direct Tencent iLink integration",
   },
 ];
 
