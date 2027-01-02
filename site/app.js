@@ -485,6 +485,7 @@ DATABASE_URL=postgresql://... REDIS_URL=redis://... pnpm db:from-redis -- --veri
     const meta = $("themeColor");
     if (meta) meta.setAttribute("content", next === "dark" ? "#000000" : "#fbfbfd");
     try {
+      localStorage.setItem("smnet_theme", next);
       localStorage.setItem("wa_site_theme", next);
     } catch (_) {}
   }
@@ -731,6 +732,7 @@ DATABASE_URL=postgresql://... REDIS_URL=redis://... pnpm db:from-redis -- --veri
     $("langToggle").addEventListener("click", () => {
       currentLang = currentLang === "en" ? "zh" : "en";
       try {
+        localStorage.setItem("smnet_lang", currentLang);
         localStorage.setItem("wa_site_lang", currentLang);
       } catch (_) {}
       applyStaticTranslations();

@@ -66,6 +66,7 @@
     const meta = $("themeColor");
     if (meta) meta.setAttribute("content", theme === "dark" ? "#000000" : "#fbfbfd");
     try {
+      localStorage.setItem("smnet_theme", theme);
       localStorage.setItem("wa_site_theme", theme);
     } catch (_) {}
   }
@@ -380,6 +381,7 @@
     $("langToggle").addEventListener("click", () => {
       currentLang = currentLang === "en" ? "zh" : "en";
       try {
+        localStorage.setItem("smnet_lang", currentLang);
         localStorage.setItem("wa_site_lang", currentLang);
       } catch (_) {}
       applyChromeTranslations();

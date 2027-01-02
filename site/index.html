@@ -54,7 +54,9 @@
   <script>
     (function () {
       try {
-        var savedTheme = localStorage.getItem("wa_site_theme");
+        var savedTheme =
+          localStorage.getItem("smnet_theme") ||
+          localStorage.getItem("wa_site_theme");
         var theme =
           savedTheme === "dark" || savedTheme === "light"
             ? savedTheme
@@ -64,7 +66,9 @@
         document.documentElement.setAttribute("data-theme", theme);
         var meta = document.getElementById("themeColor");
         if (meta) meta.setAttribute("content", theme === "dark" ? "#000000" : "#fbfbfd");
-        var savedLang = localStorage.getItem("wa_site_lang");
+        var savedLang =
+          localStorage.getItem("smnet_lang") ||
+          localStorage.getItem("wa_site_lang");
         var lang = savedLang === "en" ? "en" : "zh";
         document.documentElement.setAttribute("data-lang", lang);
         document.documentElement.lang = lang === "en" ? "en" : "zh-CN";
