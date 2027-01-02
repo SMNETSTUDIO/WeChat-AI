@@ -1,0 +1,214 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#fbfbfd" id="themeColor" />
+  <title>文档中心 — WeChat-AI</title>
+  <meta
+    name="description"
+    content="WeChat-AI 工程与运维文档中心：PostgreSQL + 可选 Redis 存储配置、Docker 多节点部署、Cloudflare Worker 负载均衡、AI 工具网关、Chatflow 编排与 REST API 参考。"
+  />
+  <meta property="og:title" content="文档中心 — WeChat-AI" />
+  <meta property="og:description" content="WeChat-AI 完整工程与运维文档，随源码同步维护。" />
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://smnetstudio.github.io/WeChat-AI/docs.html" />
+  <meta property="og:image" content="https://smnetstudio.github.io/WeChat-AI/og.jpg" />
+  <link rel="canonical" href="https://smnetstudio.github.io/WeChat-AI/docs.html" />
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600;700;800&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap"
+    rel="stylesheet"
+  />
+  <link rel="stylesheet" href="./styles.css" />
+  <link rel="stylesheet" href="./docs.css" />
+  <script>
+    (function () {
+      try {
+        var savedTheme = localStorage.getItem("wa_site_theme");
+        var theme =
+          savedTheme === "dark" || savedTheme === "light"
+            ? savedTheme
+            : window.matchMedia("(prefers-color-scheme: dark)").matches
+              ? "dark"
+              : "light";
+        document.documentElement.setAttribute("data-theme", theme);
+        var meta = document.getElementById("themeColor");
+        if (meta) meta.setAttribute("content", theme === "dark" ? "#000000" : "#fbfbfd");
+        var savedLang = localStorage.getItem("wa_site_lang");
+        var lang = savedLang === "en" ? "en" : "zh";
+        document.documentElement.setAttribute("data-lang", lang);
+        document.documentElement.lang = lang === "en" ? "en" : "zh-CN";
+      } catch (e) {
+        document.documentElement.setAttribute("data-theme", "light");
+        document.documentElement.setAttribute("data-lang", "zh");
+      }
+    })();
+  </script>
+</head>
+<body class="docs-body">
+  <!-- Unified SMNET Ecosystem Global Ribbon -->
+  <div class="eco-bar" aria-label="SMNET Studio ecosystem">
+    <div class="wrap eco-inner">
+      <nav class="eco-links" aria-label="Ecosystem sites">
+        <a href="https://smnetstudio.github.io/">SMNET Studio</a>
+        <a href="./index.html" aria-current="page">WeChat-AI</a>
+        <a href="https://smnetstudio.github.io/StarLive/">StarLive</a>
+      </nav>
+      <span class="eco-meta" id="docsEcoMeta">v0.13.1 · Docs</span>
+    </div>
+  </div>
+
+  <!-- Sticky Frosted Navigation -->
+  <header id="site-header">
+    <div class="wrap nav-inner">
+      <a class="brand" href="./index.html" aria-label="WeChat-AI Home">
+        <svg viewBox="0 0 64 64" aria-hidden="true">
+          <defs>
+            <linearGradient id="waDocsGrad" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="#2ea3ff" />
+              <stop offset="100%" stop-color="#0071e3" />
+            </linearGradient>
+          </defs>
+          <rect width="64" height="64" rx="16" fill="url(#waDocsGrad)" />
+          <path
+            d="M44.5 34.5c0 7.1-6.5 12.6-14.6 12.6-1.9 0-3.7-.3-5.4-.9l-6.3 3.1 1.5-5.6c-2.6-2.3-4.2-5.6-4.2-9.2 0-7.1 6.5-12.6 14.4-12.6 1.5 0 2.9.2 4.3.5"
+            fill="none"
+            stroke="#ffffff"
+            stroke-width="3.6"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          />
+          <path
+            d="M44 13.5l1.9 5.6 5.6 1.9-5.6 1.9-1.9 5.6-1.9-5.6-5.6-1.9 5.6-1.9z"
+            fill="#ffffff"
+          />
+        </svg>
+        <span>WeChat-AI</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Main navigation">
+        <a href="./index.html" data-docs-i18n="navHome">概览</a>
+        <a href="./index.html#architecture" data-docs-i18n="navArch">架构与存储</a>
+        <a href="./index.html#deploy" data-docs-i18n="navDeploy">快速部署</a>
+        <a href="./docs.html" class="is-active" data-docs-i18n="navDocs">文档中心</a>
+        <a href="./index.html#contact" data-docs-i18n="navContact">合作与社区</a>
+      </nav>
+
+      <div class="nav-actions">
+        <button class="icon-btn" id="langToggle" type="button" aria-label="Switch language">EN</button>
+        <button class="icon-btn" id="themeToggle" type="button" aria-label="切换浅色/深色主题" title="切换主题">
+          <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+          </svg>
+          <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4" />
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l1.41 1.41" />
+          </svg>
+        </button>
+        <a
+          class="btn btn-primary btn-xs"
+          href="https://github.com/SMNETSTUDIO/WeChat-AI"
+          target="_blank"
+          rel="noopener noreferrer"
+          aria-label="GitHub Repository"
+        >
+          <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z" />
+          </svg>
+          <span class="nav-gh-label">GitHub</span>
+        </a>
+        <button class="icon-btn docs-mobile-btn" id="docsMenuBtn" type="button" aria-label="展开文档目录" aria-expanded="false" aria-controls="docsSidebar">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+            <path d="M4 7h16M4 12h16M4 17h16" />
+          </svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <div class="docs-backdrop" id="docsBackdrop" aria-hidden="true"></div>
+
+  <!-- 3-Column Apple Developer Documentation Shell -->
+  <div class="docs-shell">
+    <!-- Left Sidebar -->
+    <aside class="docs-sidebar" id="docsSidebar" aria-label="Documentation navigation">
+      <div class="docs-sidebar-inner">
+        <div class="docs-search-box">
+          <svg class="docs-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="11" cy="11" r="7" />
+            <path d="m20 20-3.5-3.5" />
+          </svg>
+          <input
+            type="search"
+            id="docsSearchInput"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="搜索文档、环境变量、API..."
+            aria-label="Search documentation"
+          />
+          <kbd class="docs-kbd" id="docsSearchKbd">/</kbd>
+          <button class="docs-search-clear" id="docsSearchClear" type="button" aria-label="Clear search" hidden>×</button>
+        </div>
+
+        <nav id="docsNav" class="docs-nav"></nav>
+      </div>
+    </aside>
+
+    <!-- Center Reader -->
+    <main class="docs-main" id="docsMain">
+      <article class="docs-article">
+        <div class="docs-article-meta">
+          <div class="docs-meta-left">
+            <span class="docs-cat-kicker" id="docCategory">快速上手与部署</span>
+            <span class="docs-meta-sep" aria-hidden="true">·</span>
+            <code class="docs-path-pill" id="docPath">docs/storage.md</code>
+          </div>
+          <a class="docs-gh-link" id="docGithubLink" href="https://github.com/SMNETSTUDIO/WeChat-AI" target="_blank" rel="noopener noreferrer">
+            <span data-docs-i18n="viewSource">查看源文件</span>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M7 17 17 7M9 7h8v8" />
+            </svg>
+          </a>
+        </div>
+
+        <h1 class="docs-h1" id="docTitle">加载中...</h1>
+        <p class="docs-summary" id="docSummary"></p>
+        <div class="docs-divider" aria-hidden="true"></div>
+
+        <div class="docs-content" id="docContent"></div>
+
+        <nav class="docs-pager" id="docPager" aria-label="Previous and next documentation"></nav>
+      </article>
+    </main>
+
+    <!-- Right On-This-Page Rail -->
+    <aside class="docs-toc-rail" aria-label="On this page">
+      <div class="docs-toc-inner">
+        <div class="docs-toc-title" data-docs-i18n="onThisPage">本页目录</div>
+        <nav id="docsToc" class="docs-toc"></nav>
+      </div>
+    </aside>
+  </div>
+
+  <footer class="docs-footer">
+    <div class="wrap footer-inner">
+      <div class="footer-brand">
+        <strong>WeChat-AI</strong>
+        <span data-docs-i18n="footerSub">自托管微信角色扮演对话服务 · Apache-2.0 with Commons Clause</span>
+      </div>
+      <div class="footer-links">
+        <a href="./index.html" data-docs-i18n="navHome">概览</a>
+        <a href="https://github.com/SMNETSTUDIO/WeChat-AI" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="./docs.html#security" data-docs-i18n="securityLink">安全策略</a>
+        <a href="mailto:smnetstudio@duck.com">smnetstudio@duck.com</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="./docs-data.js"></script>
+  <script src="./docs.js"></script>
+</body>
+</html>

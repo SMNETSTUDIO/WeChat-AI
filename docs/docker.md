@@ -1,133 +1,174 @@
-# Docker 部署
+# Docker 部署指南
 
-## 前置条件
+WeChat-AI 提供完整的 `docker-compose.yml` 编排，默认包含加固的 `postgres:17-alpine` 与主服务 `wechat-ai`，并可通过 Profile 按需启用可选 Redis 缓存与独立 AI 工具网关。
 
-| 依赖 | 说明 |
-|------|------|
-| Docker + Compose | 本机或服务器已安装 |
-| PostgreSQL 14+ | **必填**。Compose 默认内置 `postgres` 服务，也可在 `.env` 将 `DATABASE_URL` 指向任意自建或云托管 PostgreSQL |
-| Redis / Valkey | **可选**。任意兼容 Redis 协议的服务（单机可留空；或 `docker compose --profile redis up -d`，或填外部 `REDIS_URL`） |
-| LINUX DO OAuth | Client ID/Secret + **公网回调地址** |
-| 平台 LLM（主站直连） | `LLM_API_KEY` / `LLM_BASE_URL` / `LLM_MODEL` |
-| 工具网关（用户自定义 API + 搜索） | `TOOLS_BASE_URL` / `TOOLS_API_KEY`；镜像见 `huggingface/wechat-ai-tools` |
+---
 
+## 前置依赖
+
+| 依赖 | 要求 | 说明 |
+| :--- | :--- | :--- |
+| Docker + Compose v2 | 必填 | 本机或服务器环境 |
+| PostgreSQL 14+ | 必填 | Compose 默认内置 `postgres:17-alpine`（数据卷 `wechat-ai-pgdata`），也可指向任意外部 PostgreSQL |
+| Redis / Valkey | 可选 | 单机部署可留空；或启用 `--profile redis`（内置 `redis:7-alpine`），或填写外部 `REDIS_URL` |
+| 工具网关 `wechat-ai-tools` | 可选 | 启用用户自定义模型与联网搜索时使用（`--profile tools` 或独立 Hugging Face Space） |
+| 平台 LLM 凭证 | 必填 | `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL`（主站直连） |
+| 认证配置 | 必填 | LINUX DO OAuth 应用或纯本地管理员模式（见 [`docs/oauth-linuxdo.md`](./oauth-linuxdo.md)） |
+
+---
+
+## Compose 服务与网络拓扑
+
+`docker-compose.yml` 默认启用内部网络隔离：
+
+| 服务 | Profile | 镜像 | 网络与暴露策略 |
+| :--- | :--- | :--- | :--- |
+| `postgres` | 默认 | `postgres:17-alpine` | 仅挂载于 `internal: true` 的 `backend` 网络；宿主机仅绑定 `127.0.0.1:${POSTGRES_PORT:-5432}` |
+| `redis` | `redis` | `redis:7-alpine` | 仅挂载于 `backend` 网络；宿主机仅绑定 `127.0.0.1:${REDIS_PORT:-6379}`；强制要求 `REDIS_PASSWORD` |
+| `wechat-ai` | 默认 | `wechat-ai:latest` | 连接 `backend` / `tools` / `egress`；默认仅绑定 `${WECHAT_AI_BIND:-127.0.0.1}:${WECHAT_AI_PORT:-8787}` |
+| `wechat-ai-tools` | `tools` | `wechat-ai-tools:latest` | 仅挂载于 `internal: true` 的 `tools` 网络与 `egress`，不向宿主机暴露公网端口；只读根文件系统 |
+
+所有服务均启用 `no-new-privileges:true`、资源限制（`mem_limit` / `pids_limit`）与日志轮转；业务容器以非 root 用户运行并丢弃全部 Linux Capabilities（`cap_drop: ALL`）。
+
+---
 
 ## 快速启动
 
+1. 复制并配置 `.env`（切勿提交至 Git）：
+
+   ```bash
+   cp .env.example .env
+   ```
+
+   生产环境关键环境变量：
+
+   ```env
+   # 内置 PostgreSQL（Compose 必填）
+   POSTGRES_DB=wechat_ai
+   POSTGRES_USER=wechat_ai
+   POSTGRES_PASSWORD=CHANGE_ME_STRONG_PASSWORD
+   DATABASE_URL=postgresql://wechat_ai:CHANGE_ME_STRONG_PASSWORD@postgres:5432/wechat_ai
+
+   # 生产环境 Bot 凭证加密密钥（NODE_ENV=production 必填，AES-256-GCM v2 AAD）
+   BOT_TOKEN_SECRET=REPLACE_WITH_LONG_RANDOM_SECRET
+
+   # 站点地址与 Cookie 安全策略
+   PUBLIC_BASE_URL=https://你的域名
+   LINUXDO_REDIRECT_URI=https://你的域名/api/v1/auth/callback
+   COOKIE_SECURE=true
+
+   # 平台 LLM（主站直连）
+   LLM_BASE_URL=https://api.openai.com/v1
+   LLM_API_KEY=sk-...
+   LLM_MODEL=gpt-4o-mini
+
+   # 位于 Cloudflare Worker 或反向代理后时强烈推荐配置
+   # ORIGIN_PROXY_SECRET=与Worker完全一致的随机长串
+
+   # 可选：启用 --profile redis 时必填
+   # REDIS_PASSWORD=CHANGE_ME_STRONG_PASSWORD
+   # REDIS_URL=redis://:CHANGE_ME_STRONG_PASSWORD@redis:6379
+
+   # 可选：启用 --profile tools 时必填
+   # TOOLS_API_KEY=CHANGE_ME_SHARED_SECRET
+   # TOOLS_BASE_URL=http://wechat-ai-tools:7860
+   # LLM_PROVIDER_SECRET=REPLACE_WITH_LONG_RANDOM_SECRET
+   ```
+
+2. 按需启动服务：
+
+   ```bash
+   # 单机极简（PostgreSQL + 主服务，零 Redis）
+   docker compose up -d --build
+
+   # 含可选 Redis 缓存
+   docker compose --profile redis up -d --build
+
+   # 同时启用 Redis 缓存与隔离式 AI 工具网关
+   docker compose --profile redis --profile tools up -d --build
+
+   # 推荐脚本：升版 + 生成 OTA 包 + 构建并启动
+   pnpm docker:up
+   ```
+
+3. 查看状态与日志：
+
+   ```bash
+   docker compose ps
+   docker compose logs -f wechat-ai
+   ```
+
+### 对外提供访问的路径
+
+| 路径 | 用途 |
+| :--- | :--- |
+| `/` | 产品功能落地页（含 OG 分享图 `/og.jpg`） |
+| `/app` | 用户中心（登录、扫码绑定机器人、人设与表情包广场、试聊） |
+| `/docs` | 面向终端用户的使用文档 |
+| `/admin` | 管理后台（仪表盘、用户与机器人、节点、广播、运行时设置） |
+| `/chatflow` | Chatflow 可视化编排编辑器 |
+| `/health` | 轻量进程存活探针 |
+| `/health/ready` | 就绪探针（校验 PostgreSQL 与必需工具网关） |
+
+---
+
+## 独立构建镜像
+
+### 构建主服务镜像
+
 ```bash
-cd /path/to/WeChat-AI
+# 升版 + 打包 OTA 通道包 + 自定义镜像标签构建
+pnpm docker:build -- -- docker build -t your-registry/wechat-ai:latest .
 
-# 配置环境变量（勿提交 .env）
-# 生产务必修改：
-#   PUBLIC_BASE_URL=https://你的域名
-#   LINUXDO_REDIRECT_URI=https://你的域名/api/v1/auth/callback
-#   DATABASE_URL / LLM_* / LINUXDO_CLIENT_*（REDIS_URL 可选，单机可留空）
-# 用户自定义 API + 搜索：TOOLS_BASE_URL / TOOLS_API_KEY
-#   docker compose --profile tools up -d --build
-#   TOOLS_BASE_URL=http://wechat-ai-tools:7860
-
-# 推荐：升版 + 打 OTA 包 + 构建（无需 Cookie）
-pnpm docker:up
-# 自定义镜像名：
-pnpm docker:build -- -- docker build -t your-dockerhub-user/wechat-ai:latest .
-
-# 包在 dist/release/<版本>/files.json
-# 浏览器登录 /admin → 部署节点 →「上传通道包」→ 再点节点「更新」
-
-docker compose logs -f wechat-ai
-```
-
-### 单独构建 tools 镜像
-
-```bash
-docker build -t wechat-ai-tools:latest -f huggingface/wechat-ai-tools/Dockerfile huggingface/wechat-ai-tools
-docker run --rm -p 7860:7860 -e TOOLS_API_KEY=secret -e ALLOW_REQUEST_UPSTREAM=true wechat-ai-tools:latest
-```
-
-详见 `docs/ai-gateway.md`、`huggingface/wechat-ai-tools/README.md`。
-
-
-> **版本与通道：** `pnpm docker:build` 默认：升版 → **本地 pack** → Docker。  
-> 通道发布只走网页：`/admin` → 上传 `files.json`（无 CLI Cookie）。  
-> 直接跑 `docker build` **不会**升版、也**不会**打通道包。
-
-| 地址 | 说明 |
-|------|------|
-| `/` | 功能介绍落地页（OG 分享图 `/og.jpg`） |
-| `/app` | 用户中心（LINUX DO 登录、加机器人） |
-| `/admin` | 管理后台（仪表盘 / Token） |
-| `/health` | 健康检查 |
-
-## 仅用 Dockerfile
-
-```bash
-# 升版 + docker build -t wechat-ai .
-pnpm docker:build -- --raw
-# 或自定义：node scripts/docker-build.mjs -- docker build -t wechat-ai:0.2.1 .
+# 仅升版并构建，不生成 OTA 包
+pnpm docker:build -- --no-channel
 
 docker run -d --name wechat-ai --restart unless-stopped \
   --env-file .env \
   -e WECHAT_AI_HOST=0.0.0.0 \
   -e WECHAT_AI_PORT=8787 \
-  -p 8787:8787 \
-  wechat-ai
+  -p 127.0.0.1:8787:8787 \
+  your-registry/wechat-ai:latest
 ```
 
-Bot token 与表情包均存 **PostgreSQL**（`bot_credentials` / `sticker_blobs`；使用内置 Compose Postgres 时落在 `wechat-ai-pgdata` 数据卷，使用外部 PG 则与外部库同生命周期）。
+> 直接执行 `docker build` 不会自动递增版本号或生成 OTA 通道包。
 
-## 生产环境检查清单
+### 单独构建工具网关镜像
 
-1. **LINUX DO** 应用回调与 `.env` 完全一致：  
-   `https://你的域名/api/v1/auth/callback`
-2. **`PUBLIC_BASE_URL`** = `https://你的域名`（无尾斜杠）
-3. **HTTPS** 时设置 `COOKIE_SECURE=true`
-4. **PostgreSQL** 已就绪（`DATABASE_URL` 必填）；**Redis**（`REDIS_URL`）可选，支持任意自建或云托管 Redis/Valkey 服务（`redis://` 或 TLS `rediss://`）
-5. Bot **token 已写入 PostgreSQL**（`bot_credentials`），重建应用容器不会丢登录
+```bash
+docker build -t wechat-ai-tools:latest \
+  -f huggingface/wechat-ai-tools/Dockerfile \
+  huggingface/wechat-ai-tools
 
-## 常用命令
+docker run --rm -p 127.0.0.1:7860:7860 \
+  -e TOOLS_API_KEY=CHANGE_ME_SHARED_SECRET \
+  -e ALLOW_REQUEST_UPSTREAM=true \
+  -e UPSTREAM_DENY_PRIVATE=true \
+  wechat-ai-tools:latest
+```
+
+工具网关详细契约见 [`docs/ai-gateway.md`](./ai-gateway.md) 与 [`huggingface/wechat-ai-tools/README.md`](../huggingface/wechat-ai-tools/README.md)。
+
+---
+
+## 常用运维命令
 
 ```bash
 docker compose ps
-docker compose logs -f
-docker compose restart
-docker compose down          # 停服务（保留 wechat-ai-pgdata 数据卷）
-docker compose down -v       # 危险：会删除本地 PostgreSQL 数据卷 wechat-ai-pgdata，使用内置 PG 时会导致数据丢失！
-pnpm docker:up                                # 升版+本地 pack+compose up --build
-pnpm docker:build -- -- docker build -t your-dockerhub-user/wechat-ai:latest .
-# 然后 /admin → 上传通道包 (files.json) → 更新节点
-pnpm docker:build -- --no-channel             # 只升版构建，不 pack
+docker compose logs -f wechat-ai
+docker compose restart wechat-ai
+docker compose down          # 停止服务并保留 wechat-ai-pgdata 数据卷
 ```
 
-## OTA 增量更新（多节点日常热修）
+> **数据安全警告**：日常重启或升级切勿执行 `docker compose down -v`，该参数会删除内置 PostgreSQL 数据卷 `wechat-ai-pgdata`。
 
-业务源码小改可不必每台 `docker build`：本地 pack → 管理后台上传通道包 → 对落后节点点「更新」。
+---
 
-```bash
-# 构建顺带打通道包
-pnpm docker:build -- -- docker build -t your-dockerhub-user/wechat-ai:latest .
-# 或仅 pack：
-pnpm release:pack
+## 反向代理示例
 
-# 浏览器 /admin → 部署节点 →「上传通道包」选 dist/release/<ver>/files.json
-# →「更新全部落后」
-```
+生产环境建议将域名接入 Cloudflare（代理与缓存规则见 [`docs/cloudflare.md`](./cloudflare.md)），并配置 `ORIGIN_PROXY_SECRET`。若仅使用本地可信反向代理且不经 Cloudflare Worker，可显式设置 `TRUST_PROXY_HEADERS=true` 并在反代层严格覆盖转发头；否则源站默认 **fail-closed**，仅采信 socket IP。
 
-| 项 | 说明 |
-|----|------|
-| 差量 | 按文件 sha256 比对，只下发变更文件 |
-| 重启 | 节点 `process.exit(0)`，依赖 `restart: unless-stopped` 拉起**同一容器**（可写层保留补丁） |
-| 版本 | 心跳 `version`：`.wa-version`（OTA 写入）→ `APP_VERSION` → 根 `package.json` |
-| 仍需镜像 | Node 基础镜像、系统包、Dockerfile、`OTA_ALLOW_INSTALL=false` 时的依赖大变 |
-
-环境变量：`OTA_ENABLED`（默认 `false`）、`OTA_ALLOW_INSTALL`、`APP_VERSION`（无 OTA 戳时可选）、`OTA_STAGING_DIR`。  
-**注意：** OTA 只改文件、不改环境变量；版本靠 `/app/.wa-version` 上报，无需、也不应靠 `APP_VERSION` 跟版。  
-`docker compose up --build` / 重建容器会丢掉仅靠 OTA 写入的补丁；长期仍以镜像为 source of truth。
-
-## 反代示例
-
-生产推荐把域名挂在 **Cloudflare**（橙云代理 + Cache Rules），见 **`docs/cloudflare.md`**（Business 缓存规则、忽略 Cookie、Purge 清单）。
-
-### Caddy（无 CF 时）
+### Caddy
 
 ```caddy
 your.domain.com {
@@ -135,7 +176,7 @@ your.domain.com {
 }
 ```
 
-### Nginx（无 CF 时，或 CF → Nginx → Node）
+### Nginx
 
 ```nginx
 server {
@@ -150,97 +191,93 @@ server {
     proxy_set_header X-Real-IP $remote_addr;
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     proxy_set_header X-Forwarded-Proto $scheme;
-    # Cloudflare 还原真实 IP 时可用：
+    # 经由 Cloudflare 回源时可透传真实客户端 IP（配合 ORIGIN_PROXY_SECRET 或可信反代开关）：
     # proxy_set_header CF-Connecting-IP $http_cf_connecting_ip;
   }
 }
 ```
 
-源站已输出 `Cache-Control` / `Cloudflare-CDN-Cache-Control`、HTML ETag、公开表情 `/cdn/s/:id?v=`。反代层**不必**再写 `proxy_cache`，除非你不用 Cloudflare。
-## 镜像说明
+---
 
-- 基础镜像：`node:22-bookworm-slim`
-- 包管理：pnpm monorepo
-- 启动：`pnpm --filter @wechat-ai/api start`（启动时自动执行 PostgreSQL `migrate(db)` + `seedPersonas(db)`；**API + Worker 同进程**）
-- 非 root 用户 `appuser` 运行
-- 健康检查：`GET /health`（进程） / `GET /health/ready`（检查 PostgreSQL 与已配置的 tools 网关）
+## OTA 增量更新（可选）
 
-## Worker 规模（单镜像）
+对于仅涉及源码的轻量更新，可按需启用受签名校验保护的 OTA 通道（默认关闭以遵循最小攻击面原则）：
 
-默认仍是 **一个容器跑全部**：HTTP + iLink 长轮询 + AI 回复。
+```bash
+# 生成发布包（可配置私钥进行 Ed25519 签名）
+pnpm release:pack
+# 或随构建生成：pnpm docker:build -- -- docker build -t your-registry/wechat-ai:latest .
+```
 
-| 环境变量 | 默认 | 说明 |
-|----------|------|------|
-| `MAX_BOTS_PER_WORKER` | `500` | 本进程最多同时 long-poll 的 bot 数 |
-| `REPLY_CONCURRENCY` | `16` | 同时进行的 LLM/发送任务数 |
-| `LEASE_TTL_SEC` | `45` | 租约 TTL（同镜像多副本时防重复 poll） |
+在 `/admin → 部署节点` 上传 `dist/release/<version>/files.json` 后，对落后节点执行更新（接口强制要求 `confirm` 字段等于目标 `workerId`）。
 
-机器人很多时优先调高 `MAX_BOTS_PER_WORKER` 与系统 `ulimit -n`（注意内存与出站连接数）。  
-默认 **单副本一体部署** 即可；同镜像多副本已支持（共享 PostgreSQL + Redis 租约分片 poll，Redis 支持任意自建或云托管 Redis/Valkey 服务）。
+| 机制 | 说明 |
+| :--- | :--- |
+| 开关控制 | `OTA_ENABLED`（默认 `false`）与 `OTA_ALLOW_INSTALL`（默认 `false`）均为 **env-only**，不可通过后台面板修改 |
+| 签名校验 | 配置 `OTA_SIGNING_PUBKEY`（Ed25519 公钥）后，节点应用前强制验签，失败自动回滚 |
+| 差量更新与重启 | 按文件 SHA-256 比对仅下发变更文件；依赖安装强制 `--frozen-lockfile --ignore-scripts`；应用后通过 `process.exit(0)` 由 `restart: unless-stopped` 拉起 |
+| 版本来源 | 心跳优先上报 `.wa-version`（OTA 写入），其次 `APP_VERSION` 与根 `package.json` |
 
-## 多节点同构部署（10+ 台）
+> 重建容器或执行 `docker compose up --build` 会覆盖仅写入容器可写层的 OTA 补丁；长期变更仍应以镜像构建为准。
 
-每台服务器跑**同一镜像**（API + Worker），共用一个 PostgreSQL 与 Redis（任意自建或云托管 Redis/Valkey 兼容服务）；用户只访问**主域名**。
+---
 
-### 应用 env（全站一致）
+## 多节点同构部署
+
+每台服务器运行同一镜像（API + Worker 同进程），共享同一 `DATABASE_URL`（PostgreSQL）与 `REDIS_URL`（任意兼容 Redis / Valkey 服务），用户统一访问主域名：
+
+### 全站一致变量
 
 ```env
 PUBLIC_BASE_URL=https://你的主域名
 LINUXDO_REDIRECT_URI=https://你的主域名/api/v1/auth/callback
 DATABASE_URL=postgresql://wechat_ai:密码@你的PG主机:5432/wechat_ai
-REDIS_URL=redis://:密码@你的Redis主机:6379   # TLS 托管实例用 rediss://...
+REDIS_URL=redis://:密码@你的Redis主机:6379
+BOT_TOKEN_SECRET=各节点完全一致的加密密钥
+ORIGIN_PROXY_SECRET=与Worker完全一致的共享密钥
 COOKIE_SECURE=true
 WORKER_ENABLED=true
 ```
 
-### 每节点不同
+### 各节点独立变量
 
 ```env
-WORKER_ID=node-01          # 必填且唯一
-NODE_LABEL=cn-east-1a      # 可选，管理后台展示
+WORKER_ID=node-01          # 必填且全局唯一
+NODE_LABEL=cn-east-1a      # 可选，后台展示标签
 NODE_REGION=cn-east        # 可选
+WECHAT_AI_BIND=0.0.0.0     # 仅允许 CF / 内网访问 8787 时放开宿主机绑定
 ```
 
-**不要**给每台设不同的 `PUBLIC_BASE_URL`。源站直连地址（IP:8787）只写在 Cloudflare Worker 的 `ORIGINS`，见 `cloudflare-worker/README.md`。
+各节点地址仅配置在 Cloudflare Worker 的 `ORIGINS` 中（详见 [`cloudflare-worker/README.md`](../cloudflare-worker/README.md)）。
 
-### 部署步骤摘要
+### 租约分片与再平衡参数
 
-1. 各机：`docker run ... --env-file .env -e WORKER_ID=node-0N -p 8787:8787 wechat-ai`  
-2. 配置并部署 `cloudflare-worker`，`ORIGINS=http://ip1:8787,http://ip2:8787,...`  
-3. 主域名绑到 Worker  
-4. 打开 `/admin` → **节点**：应看到各 `WORKER_ID` 心跳与租约 bot 数  
-
-| 探活 | 路径 |
-|------|------|
-| Docker / 轻量 | `GET /health` |
-| LB 就绪（含 PostgreSQL） | `GET /health/ready` |
-
-管理 API：`GET /api/v1/admin/nodes`（Cookie 管理员）。
-
-扫码加机器人会话状态存于 PostgreSQL（可选 Redis L2 缓存），HTTP 无需粘性会话。
-
-### 租约自动再平衡（rebalance）
-
-多节点默认 **开启**：租约偏多的进程会周期性 **主动释放** 多余 lease（不 pause bot），空闲节点下一轮 `claim` 捡走，使各节点 bot 数接近均分。
-
-| 环境变量 | 默认 | 说明 |
-|----------|------|------|
-| `REBALANCE_ENABLED` | `true` | 设为 `false` 关闭（租约粘在首占节点） |
-| `REBALANCE_INTERVAL_SEC` | `60` | 同一进程两次 shed 最小间隔 |
-| `REBALANCE_SLACK` | `2` | 允许高出均分多少个再释放 |
-| `REBALANCE_MAX_PER_TICK` | `50` | 每次最多释放数（避免瞬间空窗过大） |
-
-日志关键字：`[worker] rebalance shed N bot(s)`。约 `ceil(超额 / 50)` 分钟内收敛。
+| 环境变量 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `MAX_BOTS_PER_WORKER` | `500` | 单进程最大同时 long-poll 的 Bot 数 |
+| `REPLY_CONCURRENCY` | `16` | 单进程并发 LLM 与消息发送任务数 |
+| `LEASE_TTL_SEC` | `45` | Bot 轮询租约 TTL（秒） |
+| `REBALANCE_ENABLED` | `true` | 多节点负载自动再平衡开关 |
+| `REBALANCE_INTERVAL_SEC` | `60` | 单进程两次主动释放多余租约的最小间隔（秒） |
+| `REBALANCE_SLACK` | `2` | 超出目标份额多少个后触发释放 |
+| `REBALANCE_MAX_PER_TICK` | `50` | 单轮最多释放租约数 |
 
 ### 强制下线节点
 
-管理后台 **节点** 页 → **强制下线**：
+在 `/admin → 节点` 执行强制下线（需输入 `workerId` 确认）：
 
-1. 写入 Redis fence（`wa:worker:{id}:fence`）  
-2. 释放该 WORKER_ID 下全部 bot 租约  
-3. 从 `wa:workers:reg` 移除  
+1. 写入节点 fence 标记（`wa:worker:{id}:fence`）。
+2. 释放该 `WORKER_ID` 持有的全部 Bot 租约。
+3. 将其移出 `wa:workers:reg`，其余在线节点自动接管。
 
-目标进程下一轮 reconcile 发现 fence 后停止认领；其他节点 claim 这些 bot。  
-**解除下线** 后该节点可重新加入。  
+> 强制下线不会停止宿主机容器，也不会修改 Cloudflare Worker `ORIGINS`；如需同时摘除 HTTP 流量，请同步从 Worker `ORIGINS` 中移除该源站。
 
-这**不会** `docker stop`；若要从 LB 摘流量，还要从 Cloudflare Worker `ORIGINS` 去掉该源站。
+---
+
+## 镜像规格
+
+- 基础镜像：`node:22-bookworm-slim`
+- 包管理：`pnpm` monorepo
+- 运行用户：非 root 用户 `appuser`
+- 启动命令：`pnpm --filter @wechat-ai/api start`（自动执行 PostgreSQL 迁移与默认人设初始化，API 与 Worker 同进程运行）
+- 容器健康检查：`GET /health/ready`

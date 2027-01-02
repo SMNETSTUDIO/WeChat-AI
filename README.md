@@ -52,9 +52,11 @@ Browser ──► main domain CF Worker LB ──► Node-1…N (same image, sha
 ```bash
 pnpm install
 cp .env.example .env
-# 必填 Required: DATABASE_URL（PostgreSQL）、LLM_API_KEY（平台）、LINUXDO_* 、LINUXDO_ADMIN_IDS
+# 环境要求 / Requirements: Node.js 22+
+# 必填 Required: DATABASE_URL（PostgreSQL）、LLM_API_KEY（平台）、LINUXDO_* 、LINUXDO_ADMIN_IDS（或纯本地引导）
+# 生产必填 Prod required: BOT_TOKEN_SECRET（Bot 凭证 AES-256-GCM v2 加密）
 # 可选 Optional: REDIS_URL（任意自建/云托管 Redis/Valkey，单机可留空）
-# 用户自定义 LLM / 联网搜索：部署 huggingface/wechat-ai-tools，配置 TOOLS_BASE_URL + TOOLS_API_KEY
+# 用户自定义 LLM / 联网搜索：部署 huggingface/wechat-ai-tools，配置 TOOLS_BASE_URL + TOOLS_API_KEY + LLM_PROVIDER_SECRET
 
 pnpm db:migrate
 pnpm db:seed
@@ -67,8 +69,8 @@ pnpm dev
 | 路径 Path | 说明 Description |
 |-----------|------------------|
 | `/` | 功能落地页 + OG 分享图 Landing page |
-| `/app` | 用户中心 User center (LINUX DO login) |
-| `/docs` | 使用文档 Documentation |
+| `/app` | 用户中心 User center (LINUX DO / Local login) |
+| `/docs` | 面向用户的使用文档 End-user documentation |
 | `/admin` | 管理后台 Admin dashboard |
 | `/chatflow` | Chatflow 编辑器 Chatflow editor |
 
@@ -79,28 +81,33 @@ pnpm dev
 docker compose up -d --build
 ```
 
-详见 / See `docs/docker.md`。
+详见 / See [`docs/docker.md`](docs/docker.md)。
 
 ### 多节点 Multi-Node
 
-每台服务器运行**同一镜像**，共享同一个 PostgreSQL 与 Redis（任意自建或云托管 Redis/Valkey 兼容服务），用户只访问主域名。Cloudflare Worker 负责健康检查与轮询分流，源站地址只写在 Worker 的 `ORIGINS` 中。详见 / See `cloudflare-worker/README.md`。
+每台服务器运行**同一镜像**，共享同一个 PostgreSQL 与 Redis（任意自建或云托管 Redis/Valkey 兼容服务），用户只访问主域名。Cloudflare Worker 负责非阻塞健康检查与轮询分流，源站地址只写在 Worker 的 `ORIGINS` 中。详见 / See [`cloudflare-worker/README.md`](cloudflare-worker/README.md)。
 
-Each server runs the **same image**, shares one PostgreSQL database and Redis instance (any self-hosted or managed Redis/Valkey-compatible server); users only visit the main domain. A Cloudflare Worker handles health checks and round-robin, origin addresses live only in the Worker's `ORIGINS`.
+Each server runs the **same image**, shares one PostgreSQL database and Redis instance (any self-hosted or managed Redis/Valkey-compatible server); users only visit the main domain. A Cloudflare Worker handles non-blocking health probes and round-robin, origin addresses live only in the Worker's `ORIGINS`.
 
 ## 文档 Docs
+
+在线文档中心 / Online Docs Hub：**[smnetstudio.github.io/WeChat-AI/docs.html](https://smnetstudio.github.io/WeChat-AI/docs.html)**
 
 | 文档 Doc | 内容 Content |
 |----------|-------------|
 | [docs/storage.md](docs/storage.md) | PostgreSQL 与可选 Redis 存储配置 Storage setup |
-| [docs/oauth-linuxdo.md](docs/oauth-linuxdo.md) | LINUX DO OAuth 配置 |
-| [docs/docker.md](docs/docker.md) | Docker / 多节点部署 Multi-node deploy |
-| [docs/cloudflare.md](docs/cloudflare.md) | Cloudflare 缓存 Cache |
-| [cloudflare-worker/README.md](cloudflare-worker/README.md) | CF Worker 多源站 LB |
-| [docs/ai-gateway.md](docs/ai-gateway.md) | AI 网关（主站 ↔ HF）AI gateway |
-| [docs/chatflow.md](docs/chatflow.md) | Chatflow 编排 |
-| [docs/admin-api.md](docs/admin-api.md) | 管理 API |
-| [docs/runbook.md](docs/runbook.md) | 运维手册 Ops runbook |
+| [docs/docker.md](docs/docker.md) | Docker / 多节点部署与 OTA Multi-node deploy & OTA |
+| [docs/oauth-linuxdo.md](docs/oauth-linuxdo.md) | 认证与管理员初始化 Auth & admin bootstrap |
+| [cloudflare-worker/README.md](cloudflare-worker/README.md) | CF Worker 多源站负载均衡 Edge load balancer |
+| [docs/cloudflare.md](docs/cloudflare.md) | Cloudflare 边缘缓存与 CSP 兼容 Cache & CSP |
+| [docs/ai-gateway.md](docs/ai-gateway.md) | AI 网关（主站 ↔ 工具服务）AI gateway |
+| [docs/chatflow.md](docs/chatflow.md) | Chatflow 编排与出站防护 Orchestration & SSRF guard |
+| [docs/runtime-settings.md](docs/runtime-settings.md) | 运行时热配置 Runtime settings |
+| [docs/admin-api.md](docs/admin-api.md) | REST API 参考 REST API reference |
+| [docs/runbook.md](docs/runbook.md) | 生产运维手册 Production runbook |
+| [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md) | 验收门禁与能力矩阵 Acceptance & gates |
 | [docs/e2e-checklist.md](docs/e2e-checklist.md) | 真机验收清单 E2E checklist |
+| [SECURITY.md](SECURITY.md) | 安全策略与漏洞披露 Security policy |
 
 ## 仓库结构 Repository Structure
 

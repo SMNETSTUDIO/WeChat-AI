@@ -16,6 +16,8 @@
     "accept": "node scripts/accept.mjs",
     "cf:sync": "node scripts/sync-cf-worker.mjs",
     "cf:check": "node scripts/sync-cf-worker.mjs --check",
+    "docs:sync": "node scripts/sync-site-docs.mjs",
+    "docs:check": "node scripts/sync-site-docs.mjs --check",
     "release:pack": "node scripts/release-pack.mjs",
     "docker:build": "node scripts/docker-build.mjs",
     "docker:up": "node scripts/docker-build.mjs --up"

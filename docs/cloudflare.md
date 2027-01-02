@@ -1,193 +1,153 @@
-# Cloudflare Business 缓存适配
+# Cloudflare 边缘缓存与安全配置
 
-本项目源站（Fastify Docker）已输出 **Cloudflare 友好** 的缓存头。你只需在 Cloudflare Dashboard 配好 **Cache Rules** 与区域级开关，即可最大化边缘命中。
-
-相关代码：
-
-| 能力 | 位置 |
-|------|------|
-| HTML / OG 内存缓冲 + ETag | `apps/api/src/static-pages.ts`, `index.ts` |
-| 统一 Cache-Control | `apps/api/src/cache-headers.ts` |
-| 公开表情 CDN | `GET /cdn/s/:id?v={content_hash}` |
-| 默认 API `private, no-store` | `apps/api/src/routes.ts` `onSend` |
-| CORS 白名单 | `CORS_ORIGINS` + `PUBLIC_BASE_URL` |
-
-**本阶段不上 R2**；公开表情仍由源站 PostgreSQL blob（可选 Redis 缓存）提供，靠边缘长缓存降压。
+WeChat-AI 源站（Fastify）已输出面向 Cloudflare 边缘优化的 `Cache-Control`、`Cloudflare-CDN-Cache-Control`、`ETag` 与 `Cache-Tag` 响应头。在 Cloudflare Dashboard 中配置对应的 **Cache Rules** 与区域开关即可获得高命中率，同时保证鉴权接口与私有媒体绝不被共享缓存。
 
 ---
 
-## 1. 源站响应策略（已实现）
+## 1. 源站缓存策略
 
-| 路径 | Cache-Control | Cloudflare-CDN-Cache-Control | 鉴权 |
-|------|---------------|------------------------------|------|
-| `/` `/docs` | `public, max-age=300` | `max-age=3600, swr=86400` | 无 |
-| `/app` `/admin` | `public, max-age=60` | `max-age=3600, swr=86400` | 无（壳静态；数据走 API） |
-| `/og.jpg` | `public, max-age=86400, immutable` | `max-age=604800` | 无 |
-| `/cdn/s/:id?v=` | `public, max-age=31536000, immutable` | 同左 | **无**；仅 public+approved+enabled |
-| `/api/v1/auth/config` | `private, no-store` | — | 无（登录方式开关需实时） |
-| `/health` | `no-store` | — | 无 |
-| 其余 `/api/v1/**` | `private, no-store` | — | Cookie 会话 |
-| 鉴权表情图 | `private, no-store` | — | 登录 / admin |
+相关实现位于 `apps/api/src/cache-headers.ts` 与 `apps/api/src/static-pages.ts`：
 
-HTML 带 `ETag` + `Cache-Tag: html-shell`；公开表情带 `Cache-Tag: sticker-{id}`（便于定向 Purge）。
+| 路径 | `Cache-Control`（浏览器） | `Cloudflare-CDN-Cache-Control`（边缘） | 鉴权与备注 |
+| :--- | :--- | :--- | :--- |
+| `/`、`/docs` | `public, max-age=300` | `public, max-age=3600, stale-while-revalidate=86400` | 公开；带 `ETag` 与 `Cache-Tag: html-shell` |
+| `/app`、`/admin`、`/chatflow` | `public, max-age=60` | `public, max-age=3600, stale-while-revalidate=86400` | 静态外壳公开（数据走 `/api/v1/**`）；带 `ETag` 与 `Cache-Tag: html-shell` |
+| `/assets/*?v=<sha16>` | `public, max-age=31536000, immutable` | `public, max-age=31536000` | 公开自托管静态资源（内容哈希版本化） |
+| `/cdn/s/:id?v=<content_hash>` | `public, max-age=31536000, immutable` | `public, max-age=31536000` | 公开；仅限 `public` + `approved` + `enabled` 表情包；带 `Cache-Tag: sticker-{id}` |
+| `/og.jpg` | `public, max-age=86400` | `public, max-age=604800` | 公开社交分享图（无版本参数，不标记 `immutable`） |
+| 鉴权表情图（`/api/v1/.../stickers/:id/image`） | `private, max-age=300, must-revalidate` | — | 需登录或管理员权限；带 `ETag`，仅浏览器私有缓存 |
+| 登录二维码图像 | `private, no-store` | — | 含登录票据，严禁任何中间层缓存 |
+| `/api/v1/auth/config` | `private, no-store` | — | 登录方式开关需实时生效 |
+| 其余 `/api/v1/**` | `private, no-store` | — | Cookie 会话接口，严禁共享缓存 |
+| `/health`、`/health/ready` | `no-store` | — | 探活端点 |
 
----
-
-## 2. DNS / SSL
-
-1. 域名 A/AAAA/CNAME 橙云代理到源站  
-2. SSL/TLS → **Full (strict)**  
-   - 源站用有效证书，或 [Cloudflare Origin CA](https://developers.cloudflare.com/ssl/origin-configuration/origin-ca/)  
-3. Always Use HTTPS = On  
-4. 源站 `.env`：  
-   - `PUBLIC_BASE_URL=https://你的域名`  
-   - `COOKIE_SECURE=true`  
-   - `LINUXDO_REDIRECT_URI=https://你的域名/api/v1/auth/callback`  
-   - 可选 `CORS_ORIGINS=https://你的域名`（默认已含 PUBLIC_BASE_URL origin）
+公开表情图片由源站从 PostgreSQL `sticker_blobs`（可选 Redis L2 缓存）提供，通过长周期边缘缓存大幅降低回源压力。
 
 ---
 
-## 3. Cache Rules（按顺序创建，先匹配先生效）
+## 2. DNS 与 TLS 基础设置
 
-路径：**Caching → Cache Rules**（Business 推荐用 Cache Rules，而不是旧 Page Rules）。
+1. 将域名解析（或 Cloudflare Worker Custom Domain）启用橙云代理。
+2. **SSL/TLS** 设为 **Full (strict)**，源站使用有效证书或 Cloudflare Origin CA 证书。
+3. 开启 **Always Use HTTPS**。
+4. 源站 `.env` 配置：
 
-### Rule 1 — Bypass 动态 API
-
-- **Name:** `bypass-api-private`  
-- **When:**  
-  `starts_with(http.request.uri.path, "/api/v1/")`  
-  或方法为 `POST` / `PUT` / `PATCH` / `DELETE`  
-- **Then:** Cache eligibility = **Bypass cache**
-
-### Rule 2 — HTML 壳 Cache Everything + 忽略 Cookie
-
-- **Name:** `cache-html-shells`  
-- **When:**  
-  `http.request.uri.path in {"/" "/app" "/docs" "/admin"}`  
-- **Then:**  
-  - Eligible for cache  
-  - Edge TTL: **Respect origin**（或 Override 1 hour）  
-  - Browser TTL: Respect origin  
-  - **Cache key → Ignore query string**（可选）  
-  - **Cookie handling → Ignore presence of cookies**（**关键**：否则带 `wa_session` 永远 MISS）
-
-### Rule 3 — OG 图
-
-- **Name:** `cache-og`  
-- **When:** `http.request.uri.path eq "/og.jpg"`  
-- **Then:** Eligible for cache；Edge TTL Respect origin 或 7d；**Ignore cookies**
-
-### Rule 4 — 公开表情 CDN
-
-- **Name:** `cache-cdn-stickers`  
-- **When:** `starts_with(http.request.uri.path, "/cdn/s/")`  
-- **Then:** Eligible for cache；Edge TTL Respect origin；**Ignore cookies**  
-- Cache key **保留 query string**（`v=` 内容哈希）
-
-### Rule 5 — ~~auth/config 短缓存~~（已移除）
-
-> `/api/v1/auth/config` 现返回 `no-store`（登录方式开关需实时生效，不应缓存）。Cloudflare 默认尊重源站 `Cache-Control`，无 `public` 的响应不进共享缓存，故该路径**无需**任何缓存规则。
-
-### 默认
-
-未匹配规则时：尊重源站 `Cache-Control`；无 `public` 的不进共享缓存。
+   ```env
+   PUBLIC_BASE_URL=https://你的域名
+   COOKIE_SECURE=true
+   LINUXDO_REDIRECT_URI=https://你的域名/api/v1/auth/callback
+   ORIGIN_PROXY_SECRET=与Worker一致的共享密钥
+   # 可选：默认已包含 PUBLIC_BASE_URL 的 origin
+   # CORS_ORIGINS=https://你的域名
+   ```
 
 ---
 
-## 4. 区域级推荐（Business）
+## 3. Cache Rules（按优先级顺序配置）
 
-| 设置 | 建议 |
-|------|------|
-| HTTP/3 (QUIC) | On |
-| Brotli | On |
-| Tiered Cache | On |
-| Early Hints | 可选（当前 HTML 内联，收益有限） |
-| Auto Minify | **Off**（避免改 HTML 导致 ETag 与部署不一致） |
-| Rocket Loader | **Off** |
-| Polish | 可选；若开 WebP，注意 `Accept` 变体，或只对 `/cdn/s/*` 试 |
-| Mirage | 可选（移动列表） |
-| Cache Reserve | 可选（长尾表情） |
-| Argo Smart Routing | 源站距用户远时可选 |
-| WAF Managed Rules | On |
-| Rate limiting | 建议：`/api/v1/auth/*`、try-chat、上传 POST |
-| Bot Fight | 按需；勿误伤 OAuth 回调 |
+路径：**Caching → Cache Rules**。
+
+### Rule 1：Bypass 动态与鉴权 API
+
+- **名称**：`bypass-api-private`
+- **匹配条件**：`starts_with(http.request.uri.path, "/api/v1/")` 或请求方法为 `POST` / `PUT` / `PATCH` / `DELETE`
+- **动作**：Cache eligibility = **Bypass cache**
+
+### Rule 2：HTML 页面外壳缓存（忽略 Cookie）
+
+- **名称**：`cache-html-shells`
+- **匹配条件**：`http.request.uri.path in {"/" "/app" "/docs" "/admin" "/chatflow"}`
+- **动作**：
+  - Eligible for cache
+  - Edge TTL：**Respect origin**（或覆盖为 `1 hour`）
+  - Browser TTL：**Respect origin**
+  - Cache key：按需启用 **Ignore query string**
+  - **Cookie handling**：设为 **Ignore presence of cookies**（确保携带 `wa_session` 时仍可命中边缘缓存）
+
+### Rule 3：版本化静态资源与 OG 图
+
+- **名称**：`cache-static-assets`
+- **匹配条件**：`starts_with(http.request.uri.path, "/assets/")` 或 `http.request.uri.path eq "/og.jpg"`
+- **动作**：
+  - Eligible for cache
+  - Edge TTL：**Respect origin**
+  - Cookie handling：**Ignore presence of cookies**
+  - Cache key：**保留 query string**（以支持 `/assets/*?v=<sha16>` 精准失效）
+
+### Rule 4：公开表情包 CDN
+
+- **名称**：`cache-cdn-stickers`
+- **匹配条件**：`starts_with(http.request.uri.path, "/cdn/s/")`
+- **动作**：
+  - Eligible for cache
+  - Edge TTL：**Respect origin**
+  - Cookie handling：**Ignore presence of cookies**
+  - Cache key：**保留 query string**（`v=` 为内容哈希）
+
+未命中上述规则的路径默认尊重源站 `Cache-Control`；无 `public` 标记的响应不会进入共享缓存。
 
 ---
 
-## 5. 部署后刷新缓存
+## 4. 区域级推荐开关
 
-| 变更 | 做法 |
-|------|------|
-| 新版本 HTML（app/admin/docs/landing） | Purge by URL：`/` `/app` `/docs` `/admin`，或 Purge by Tag：`html-shell` |
-| 换图表情 | **无需 purge**：`?v={content_hash}` 自动新键 |
-| 下架 / 拒绝公开表情 | 源站 404；边缘可能仍 HIT 至 TTL → Purge URL 或 Tag `sticker-{id}` |
-| 紧急全站 | Purge Everything（会短暂升高源站压力） |
+| 设置项 | 推荐值 | 说明 |
+| :--- | :--- | :--- |
+| HTTP/3 (QUIC) | On | 降低弱网首字节耗时 |
+| Brotli | On | 源站已支持预压缩，边缘可继续透传 |
+| Tiered Cache | On | 提升多地区回源合并命中率 |
+| Auto Minify | **Off** | 避免改写 HTML 导致逐页 CSP SHA-256 哈希与 ETag 失配 |
+| Rocket Loader | **Off** | 避免注入第三方脚本破坏 CSP 策略 |
+| WAF Managed Rules | On | 基础 Web 应用防护 |
+| Rate Limiting | 推荐开启 | 建议覆盖 `/api/v1/auth/*`、试聊与上传接口 |
+| Bot Fight Mode | 按需开启 | 确认不会误拦 OAuth 回调请求 |
 
-API Purge 示例（可选）：
+> **关键安全提示**：`v0.13.1` 起全站 5 个页面均启用了逐页 **SHA-256 `script-src` CSP** 并移除 `'unsafe-inline'`，务必保持 **Auto Minify** 与 **Rocket Loader** 为关闭状态，以免 Cloudflare 改写内联脚本导致浏览器拦截页面运行。
+
+---
+
+## 5. 发布后刷新缓存
+
+| 变更类型 | 刷新方式 |
+| :--- | :--- |
+| 更新 HTML 页面外壳 | 按 URL 清理（`/`、`/app`、`/docs`、`/admin`、`/chatflow`）或按 Tag 清理 `html-shell` |
+| 更新静态资源或表情图片 | 无需手工清理（URL 自带 `?v=` 内容哈希自动生成新缓存键） |
+| 下架或驳回公开表情 | 源站已返回 404；按 URL 或 Tag `sticker-{id}` 定向 Purge 边缘副本 |
+
+API 定向 Purge 示例：
 
 ```bash
-# 需要 Zone ID + API Token (Cache Purge 权限)
 curl -X POST "https://api.cloudflare.com/client/v4/zones/$ZONE_ID/purge_cache" \
   -H "Authorization: Bearer $CF_API_TOKEN" \
   -H "Content-Type: application/json" \
-  --data '{"files":["https://你的域名/","https://你的域名/app","https://你的域名/docs","https://你的域名/admin"]}'
+  --data '{"files":["https://你的域名/","https://你的域名/app","https://你的域名/docs","https://你的域名/admin","https://你的域名/chatflow"]}'
 ```
 
 ---
 
-## 6. 验收 curl
+## 6. 验证命令
 
 ```bash
 HOST=https://你的域名
 
-# HTML：第二次应 CF-Cache-Status: HIT（即使带假 cookie）
+# HTML 外壳：第二次请求（即使携带 Cookie）应返回 CF-Cache-Status: HIT
 curl -sI "$HOST/" | grep -iE 'cf-cache-status|cache-control|etag|content-encoding'
 curl -sI "$HOST/app" -H "Cookie: wa_session=fake" | grep -i cf-cache-status
 
-# 公开表情
+# 公开已审表情包：应返回 immutable 与 HIT
 curl -sI "$HOST/cdn/s/$STICKER_ID?v=$HASH" | grep -iE 'cf-cache-status|cache-control'
-curl -sI "$HOST/cdn/s/$STICKER_ID?v=$HASH" | grep -i cf-cache-status   # HIT
+curl -sI "$HOST/cdn/s/$STICKER_ID?v=$HASH" | grep -i cf-cache-status
 
-# 私有 API
+# 私有 API：必须为 private, no-store 且不被缓存
 curl -sI "$HOST/api/v1/auth/me" -H "Cookie: wa_session=..." | grep -iE 'cache-control|cf-cache-status'
-# 期望: private, no-store；DYNAMIC 或 BYPASS
 
-# 压缩
-curl -sI -H 'Accept-Encoding: br' "$HOST/app" | grep -i content-encoding
-
-# 私有 / 未审表情不得公开
-curl -sI "$HOST/cdn/s/$PRIVATE_ID"   # 404
+# 未审或私有表情包必须返回 404
+curl -sI "$HOST/cdn/s/$PRIVATE_ID"
 ```
 
-Dashboard → Caching → Cache Analytics 可看 HIT 率。
-
 ---
 
-## 7. 反代注意
+## 7. 安全边界与多节点配合
 
-- 优先 **CF 橙云 → 源站 443/8787**，中间少一层  
-- **多节点负载均衡**：使用仓库内 **`cloudflare-worker/`**（静态 `ORIGINS` + 健康检查 + 轮询），主域名绑 Worker；详见 `cloudflare-worker/README.md`  
-- 若 Nginx 仅 TLS 终结再反代 Node：  
-  - 转发 `Host`、`X-Forwarded-Proto`、`CF-Connecting-IP`  
-  - **不要**强行剥掉 `Accept-Encoding` 导致双重压缩混乱  
-- 源站健康检查：`GET /health`（进程）或 `GET /health/ready`（含 PostgreSQL，推荐给 LB）  
-- 应用侧 `PUBLIC_BASE_URL` 始终为主域名；源站 IP 不必暴露在后台 UI
----
-
-## 8. 安全边界
-
-- `/cdn/s/*` **仅** `visibility=public` 且 `review_status=approved` 且 `enabled`  
-- 私有 / pending / rejected → 统一 404  
-- 用户 JSON、admin、try-chat、OAuth callback **永不**边缘共享缓存  
-- 广场列表含 `inLibrary` 个性化，**不**做公共 CDN 缓存（升级路径：拆无个性化的 public catalog API）
-
----
-
-## 9. 可选升级路径（未实现）
-
-1. 公开表情同步 **R2** + 自定义域，源站只写 meta  
-2. 拆 `GET /api/v1/public/square/*` 无 `inLibrary` 的目录接口短缓存  
-3. 内联 CSS/JS 拆出带 content-hash 的静态文件  
-4. Cache Reserve + Image Resizing  
-
-详见主 README / 本文件与 `docs/docker.md` 交叉引用。
+- `/cdn/s/*` 严格校验 `visibility = public`、`review_status = approved` 与 `enabled = true`，不满足时统一返回 `404`。
+- 用户 JSON、管理接口、试聊与 OAuth 回调绝不进入边缘共享缓存。
+- 多节点部署请使用仓库内的 [`cloudflare-worker/README.md`](../cloudflare-worker/README.md) 实现源站轮询负载均衡与真实 IP 密钥校验。

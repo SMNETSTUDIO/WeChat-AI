@@ -5,6 +5,11 @@ on:
     branches: [master]
     paths:
       - "site/**"
+      - "docs/**"
+      - "cloudflare-worker/README.md"
+      - "huggingface/wechat-ai-tools/README.md"
+      - "SECURITY.md"
+      - "scripts/sync-site-docs.mjs"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 
@@ -22,6 +27,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+      - run: node scripts/sync-site-docs.mjs
       - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:

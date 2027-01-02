@@ -1,113 +1,84 @@
-# E2E 验收清单
+# E2E 真机验收清单
 
-环境：已配置 `.env`、完成 `db:migrate` + `db:seed`、至少一个 Bot 登录、LLM 可用。
+**前置条件**：已配置 `.env`（含 `DATABASE_URL`、`BOT_TOKEN_SECRET`、`LLM_*`）、完成数据库迁移与种子初始化、至少绑定一个测试微信 Bot。
 
-## A. 安装与诊断
+---
+
+## A. 安装、构建与离线门禁
 
 - [ ] `pnpm install` 成功
-- [ ] `pnpm db:migrate` / `pnpm db:seed` 成功
-- [ ] `pnpm diag` 在配置正确时 PASS（弱 token / 无 bot 仅警告）
-- [ ] `pnpm test` 全部通过
+- [ ] `pnpm accept` 全部通过（类型检查、单元测试、CF Worker 同步、在线文档同步与结构检查）
+- [ ] `pnpm db:migrate` / `pnpm db:seed` / `pnpm diag` 全部通过
+- [ ] `GET /health/ready` 返回 `200` 且内容为 `{ "ok": true, "status": "ready" }`
 
-## B. Admin
+## B. 认证与管理后台
 
-- [ ] 打开 `http://127.0.0.1:8787/admin` 可加载
-- [ ] 填入正确 Token 后总览卡片有数据
-- [ ] 可见默认人设 `catgirl` / `girlfriend`
-- [ ] 可创建新人设并出现在列表
-- [ ] 可发布人设新版本
+- [ ] 打开 `/app` 支持 LINUX DO OAuth 或本地账号登录；无用户且未配管理员时，首个本地注册免邀请码并自动成为超级管理员
+- [ ] 打开 `/admin`，使用管理员会话 Cookie（`wa_session`）正常加载仪表盘，分别展示 **PostgreSQL** 与可选 **Redis 缓存** 健康状态
+- [ ] 可见默认人设 `catgirl` / `girlfriend`，支持创建新人设与发布新版本
+- [ ] 普通管理员访问 `/admin` 无法操作超管专属接口（节点管理、运行时设置、广播与数据流均返回 `403`）
 
-## C. Bot 与多人
+## C. Bot 绑定与多用户隔离
 
-- [ ] `pnpm ilink:login` 扫码成功，Admin → Bot 可见账号
-- [ ] 微信用户 A 发消息后，Admin → 用户出现 pending
-- [ ] 批准 A 后，A 收到角色扮演回复（默认猫娘风格）
-- [ ] 用户 B 同时发消息：会话与记忆不与 A 串味
-- [ ] Admin 将 A 分配为女友人设，A 回复风格变化
-- [ ] A 发送 `/角色 xxx` 收到「仅后台分配」提示
-- [ ] 未批准用户收到开通引导（或被忽略）
+- [ ] 用户中心扫码添加机器人成功；凭证过期后可通过「重新扫码」恢复且保留历史好友与记忆
+- [ ] 微信用户 A 发消息后，后台与用户中心均出现待批准记录
+- [ ] 批准 A 后，A 收到默认角色扮演回复；未批准用户按配置收到引导或被忽略
+- [ ] 用户 B 同时发消息，会话历史与长期记忆与 A 完全隔离
+- [ ] 切换 A 的分配人设后回复风格即时变化；发送 `/角色 xxx` 收到仅后台分配提示
 
-## D. 记忆
+## D. 长期记忆与多 Bot
 
-- [ ] A 陈述偏好（如「我叫小明」）后，多轮后记忆列表出现相关事实（每 N 轮抽取）
-- [ ] 重启 `pnpm dev` 后 A 的记忆仍在
-- [ ] Admin 重置 A 记忆后列表清空
+- [ ] A 陈述偏好（如「我叫小明」）多轮后写入长期记忆，服务重启后仍然存在
+- [ ] 删除单条记忆或重置记忆后列表即时更新
+- [ ] 绑定第二个 Bot 后，两个 Bot 的好友与记忆互不干扰
 
-## E. 多 Bot（可选）
+## E. 限流与输入状态
 
-- [ ] 第二次 `pnpm ilink:login -- --name bot2` 增加第二个 Bot
-- [ ] 两个 Bot 的 peer 互不混淆
+- [ ] 短时间连续发消息触发限流提示
+- [ ] 收到消息后微信显示「对方正在输入中」，回复送达、限流、拒绝或异常退出后指示器均及时消失
+- [ ] 多气泡回复期间气泡之间保持输入状态；票据按用户缓存复用
 
-## F. 限流与体验
+## F. 入站媒体（语音与图片）
 
-- [ ] 同一用户短时间连发超限，收到「发得太快」提示
-- [ ] typing 调用失败不影响正常回复（best-effort）
+- [ ] `VOICE_TRANSCRIPT_ENABLED=true`（默认）时，带转写语音按文本正常对话；设为 `false` 后提示打字且不消耗模型
+- [ ] `VISION_ENABLED=false`（默认）时，发送图片直接提示不支持且不调用任何模型
+- [ ] `VISION_ENABLED=true` 且配置 `VISION_MODEL` 后，支持 `caption` 模式描述图片并在后续追问中保留 `[图片]` 上下文
+- [ ] 超出 `VISION_MAX_IMAGES` 或 `INBOUND_MEDIA_MAX_BYTES` 的附件优雅降级，不拖垮回复
 
-### F.1 输入状态（getconfig + status 1/2）
+## G. 安全基线
 
-- [ ] 发消息后微信显示「对方正在输入中」
-- [ ] 回复送达后指示器**消失**（不是等服务端超时）
-- [ ] 多气泡回复期间指示器在气泡之间持续显示
-- [ ] 被限流 / 未批准被拒 / 用户互聊中继后，指示器也停止
-- [ ] 抓包确认每个 peer 只有一次 `getconfig`（票据缓存生效），之后只有 `sendtyping`
-- [ ] `sendtyping` 携带 `typing_ticket` 与 `status`
-- [ ] 人为让 `getconfig` 失败（改 baseUrl）→ 回复仍正常送达
+- [ ] 未登录访问受保护 `/api/v1/*` 接口返回 `401`
+- [ ] 生产环境缺失 `BOT_TOKEN_SECRET` 时拒绝保存明文 Bot 凭证；`bot_credentials` 表中均为 `v2` AAD 密文
+- [ ] 会话仅保存 SHA-256 哈希，不暴露明文 token
+- [ ] 未配置匹配 `ORIGIN_PROXY_SECRET` 时，伪造 `CF-Connecting-IP` / `X-Forwarded-For` 无法绕过源站限流
+- [ ] 浏览器访问 `/`、`/app`、`/docs`、`/admin`、`/chatflow` 均无 CSP 报错，无外部 CDN 请求
+- [ ] 审计日志与错误响应不泄露 API Key、数据库密码或内部源站地址
 
-### F.2 入站媒体
+## H. P2P 用户互聊（`@用户名`）
 
-- [ ] `VISION_ENABLED=false` 时发图 → 回「看不了图片」，且**没有**产生 LLM 调用
-- [ ] `VISION_ENABLED=true` 且模型支持视觉时发图 → 回复据实描述图中内容
-- [ ] 发图 + 文字说明 → 两者一起进入同一轮对话
-- [ ] 一条消息发 3+ 张图 → 只识别 `VISION_MAX_IMAGES` 张，其余按「看不了」告知
-- [ ] 超过 `INBOUND_MEDIA_MAX_BYTES` 的图 → 降级为「看不了」，回复不失败
-- [ ] 发视频 / 文件 → 按类型回话，且模型**没有**编造内容
-- [ ] 发带转写的微信语音 → 按文字正常对话，不出现「我听不到」
-- [ ] `VOICE_TRANSCRIPT_ENABLED=false` 后同一条语音 → 回「没听清，麻烦打字」，且不走 LLM
-- [ ] 该开关与 `VISION_ENABLED` 互不影响（图片关、语音开是默认组合）
-- [ ] 发图后下一轮追问 → 历史里是 `[图片]` 占位符，上下文没丢
-- [ ] chatflow 模式人设收到图 → 看到 `[图片]` 占位符，不报错
+- [ ] 双方均在用户中心生成绑定码并在微信执行 `/绑定 CODE`，`/我的身份` 显示正确用户名
+- [ ] 双方均曾向机器人发送消息（存在 `context_token`）后，A 发送整条 `@B用户名` 可触发请求
+- [ ] B 回复 `/同意` 后消息双向中继且带 `[用户名]` 前缀，`/断开` 后恢复 AI 对话
+- [ ] 拉黑、取消请求与非整条消息包含 `@user` 的边界行为正确
 
-## G. 安全
+## I. AI 工具网关（自定义模型与联网搜索）
 
-- [ ] 无 Token 访问 `/api/v1/*` 返回 401
-- [ ] Token 不出现在审计全文中；仅存 PostgreSQL `bot_credentials` 表（加密存储）
+前置：已启动 `huggingface/wechat-ai-tools`，并配置 `TOOLS_BASE_URL`、`TOOLS_API_KEY`、`LLM_PROVIDER_SECRET`。
 
-## H. 用户对话（@LINUX DO）
+- [ ] `/app → 我的模型` 可增删改及启停连接，列表仅显示掩码 Key
+- [ ] 使用自定义模型对话时，主站仅向 `TOOLS_BASE_URL` 发起请求，不直连用户 `base_url`
+- [ ] 开启联网搜索（含 `SEARCH_PROVIDER=parallel` 免密钥 MCP 模式）后正确触发 `/v1/web-search`
+- [ ] Fork 他人人设时不会复制 `llmProviderId`
 
-- [ ] 用户中心可生成绑定码；微信 `/绑定 CODE` 成功；`/我的身份` 显示用户名
-- [ ] 双方均绑定且各聊过机器人后，A 发 `@B用户名`，B 收到请求
-- [ ] B `/同意` 后互发文字，内容带 `[用户名]` 前缀
-- [ ] `/断开` 后普通消息恢复 AI 角色扮演
-- [ ] 未绑定 / 无 context_token 的目标：发起方收到明确错误提示
-- [ ] `hello @user` 不触发请求（整条消息匹配）
+## J. Chatflow 可视化编排
 
-## I. AI 网关（自定义模型 / 联网搜索）
+- [ ] 人设切换至 `chatflow` 模式并打开 `/chatflow?persona=<id>`，支持拖拽、连线、50 步撤销 / 重做并保存
+- [ ] 非本人人设为只读态，无法覆盖保存
+- [ ] 网页试聊 `chatflow` 人设强制使用平台模型上游，不消耗作者额度
+- [ ] `http` 节点请求未授权域名、内网 IP 或云元数据域名时被拦截（`http_blocked`）
+- [ ] `chatflow` 人设不触发空闲主动联系（跳过原因为 `chatflow_no_proactive`）
+- [ ] 缺少 `answer`、存在多个 `start` 或超出 `CHATFLOW_MAX_NODES` 时保存接口返回 `400`
 
-前置：已部署 `huggingface/wechat-ai-tools`，主站配置 `TOOLS_BASE_URL` / `TOOLS_API_KEY` / `LLM_PROVIDER_SECRET`。
+---
 
-- [ ] `/app` → **我的模型**：可添加连接（名称 / Base URL / Key / 模型），列表显示掩码 Key
-- [ ] 可停用 / 启用 / 删除连接
-- [ ] 未配置 `LLM_PROVIDER_SECRET` 时页面提示明确、不落库
-- [ ] 人设选择「我的连接」后对话正常；抓包确认主站 **未**直连该 base_url（仅打 TOOLS）
-- [ ] 人设开启联网搜索 + `WEB_SEARCH_ENABLED=true`：问时事类问题触发 `/v1/web-search`
-- [ ] 审计日志 / 应用日志中 **不含** upstream api_key 明文
-- [ ] Fork 他人人设：新人设 `llmProviderId` 为空（不继承作者密钥）
-
-## J. Chatflow
-
-- [ ] 人设编辑器切「Chatflow 流程」保存后，卡片显示 Chatflow 徽章
-- [ ] `/chatflow?persona=<id>` 可加载（未保存图时显示默认 start→llm→answer）
-- [ ] 拖拽节点、连线、编辑属性后「保存并启用」成功
-- [ ] 非本人人设打开为只读（保存按钮禁用）
-- [ ] 微信对该人设发消息，回复由流程产出
-- [ ] 网页试聊 chatflow 人设可正常回复（走平台模型，不消耗作者额度）
-- [ ] `search` 节点在人设未开搜索 / 未配 TOOLS 时报错清晰
-- [ ] `http` 节点填非 allowlist 域名 → 被拒（`http_blocked`）
-- [ ] chatflow 人设不触发主动联系（skip: `chatflow_no_proactive`）
-- [ ] 图校验：无 answer / 多个 start / 超 `CHATFLOW_MAX_NODES` → 400
-
-## 验收结论
-
-全部关键项（A–D、F–G）通过即可判定：**系统已完成并可验收**。  
-E 为多 Bot 增强项；H 为用户对话增强项；真机扫码依赖本机微信与 iLink 可用性。  
-I / J 需先部署 HF 工具服务（`docs/ai-gateway.md`、`docs/chatflow.md`）；未部署时这两节整体跳过。
+关键项（A–G）全部通过后即可视为达到生产发布基线；H、I、J 按部署时启用的可选模块执行对应检查。
