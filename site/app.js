@@ -6,13 +6,15 @@
   const I18N = {
     zh: {
       pageTitle: "WeChat-AI — 自托管微信角色扮演对话平台",
+      ecoTag: "v0.13.1 · 自托管",
       navFeatures: "核心能力",
       navArch: "架构与存储",
       navDeploy: "快速部署",
       navDocs: "文档",
       navContact: "合作与社区",
-      heroEyebrow: "v0.13.1 · 开源 · 自托管",
-      heroTitle: "自托管微信角色扮演对话平台",
+      heroEyebrow: "WeChat-AI · v0.13.1 · Self-Hosted",
+      heroTitleMain: "自托管微信角色扮演平台。",
+      heroTitleSub: "直连 iLink，持久可控。",
       heroLead:
         "直连腾讯 iLink，数据默认持久化至 PostgreSQL，Redis 完全可选且不限任何云厂商。集扫码绑定、人设与表情包广场、长期记忆、Chatflow 编排、隔离式 AI 工具网关与多节点舰队于一体。",
       heroCtaDeploy: "立即部署",
@@ -31,8 +33,9 @@
       pillar3Desc: "内置 /app 用户中心、/admin 后台、/chatflow 与 /docs",
       pillar4Title: "多节点弹性舰队",
       pillar4Desc: "CF Worker 负载均衡、租约自动再平衡与差量 OTA 更新",
-      featKicker: "核心能力",
-      featTitle: "从扫码接入到多节点运维，一条链路打通",
+      featKicker: "Capabilities",
+      featTitleMain: "从扫码接入到多节点运维。",
+      featTitleSub: "一条链路打通。",
       featLead: "为个人与团队自托管设计，兼顾对话拟真度、出站安全隔离与长期可维护性。",
       f1Title: "扫码绑定与白名单控制",
       f1Desc:
@@ -52,8 +55,9 @@
       f6Title: "P2P 互聊与舰队运维",
       f6Desc:
         "绑定 LINUX DO 后支持微信内 @用户名 零 LLM 双向中继；/admin 提供全站 Token 统计、运行时热配置、广播推送、节点权重与差量 OTA。",
-      archKicker: "架构与存储",
-      archTitle: "双层存储，不绑定任何云厂商",
+      archKicker: "Architecture & Storage",
+      archTitleMain: "双层存储。",
+      archTitleSub: "不绑定任何云厂商。",
       archLead: "单机用 PostgreSQL 即可开箱运行；业务扩容时随时挂接任意自建或云托管 Redis / Valkey 兼容实例。",
       archSingleBtn: "单机极简 · 零 Redis",
       archFleetBtn: "多节点高可用舰队",
@@ -77,8 +81,9 @@
       toolsRole: "独立外网 AI 与搜索出口：隔离用户自定义 LLM API 与联网搜索流量，主站不直连用户任意 URL",
       toolsProviders:
         "Hugging Face Spaces 或自托管 Docker；搜索支持 DuckDuckGo（默认）、SearXNG、Tavily、Parallel Search MCP（免密钥）",
-      deployKicker: "快速部署",
-      deployTitle: "几分钟内启动你的实例",
+      deployKicker: "Quick Deploy",
+      deployTitleMain: "几分钟内启动实例。",
+      deployTitleSub: "随时横向扩展。",
       deployLead: "默认自带 PostgreSQL 服务与健康检查，也支持叠加可选 Redis Profile、独立工具网关或本地 pnpm 开发。",
       deployTabDocker: "Docker Compose",
       deployTabRedis: "Compose + Redis / Tools",
@@ -88,8 +93,9 @@
       copiedLabel: "已复制",
       deployCalloutHtml:
         '日常停止或更新请使用 <code>docker compose down</code>；使用内置 PostgreSQL 时请<strong>勿</strong>执行 <code>docker compose down -v</code>，否则会删除本地数据卷 <code>wechat-ai-pgdata</code>。',
-      docsKicker: "工程文档",
-      docsTitle: "完整工程与运维文档",
+      docsKicker: "Documentation",
+      docsTitleMain: "完整工程与运维文档。",
+      docsTitleSub: "随源码同步维护。",
       docsLead: "全部文档随源码维护在 GitHub 仓库中，覆盖存储选型、部署拓扑、API 契约与故障排查。",
       doc1: "PostgreSQL 主存储与可选 Redis（不限平台）配置、调优与排障",
       doc2: "Docker 单机、多节点同构部署、反代示例与 OTA 增量更新",
@@ -99,8 +105,9 @@
       doc6: "完整 REST API 概览：认证、广场、试聊、管理后台与节点权重",
       doc7: "生产运维手册：主动联系、P2P 互聊、广播、备份与故障排查",
       doc8: "Cloudflare Worker 多源站负载均衡、健康探测与边缘配置",
-      contactKicker: "社区与合作",
-      contactTitle: "加入社区，或联系广告与商务合作",
+      contactKicker: "Community & Contact",
+      contactTitleMain: "加入开源社区。",
+      contactTitleSub: "或联系商务合作。",
       contactLead: "问题反馈与功能建议欢迎前往 GitHub 或社区群交流；广告投放、赞助与合作事宜请直接发送邮件。",
       commTitle: "开源社区与交流",
       commDesc: "查看源码、追踪最新 Release 版本，或与开发者和自托管玩家交流部署经验。",
@@ -124,13 +131,15 @@
     },
     en: {
       pageTitle: "WeChat-AI — Self-Hosted WeChat Roleplay Agents",
+      ecoTag: "v0.13.1 · Self-Hosted",
       navFeatures: "Features",
       navArch: "Architecture",
       navDeploy: "Deploy",
       navDocs: "Docs",
       navContact: "Contact",
-      heroEyebrow: "v0.13.1 · Open Source · Self-Hosted",
-      heroTitle: "Self-Hosted WeChat Roleplay Agents",
+      heroEyebrow: "WeChat-AI · v0.13.1 · Open Source",
+      heroTitleMain: "Self-hosted WeChat roleplay.",
+      heroTitleSub: "Direct iLink. Yours to control.",
       heroLead:
         "Connect directly to Tencent iLink with PostgreSQL as the durable primary store and optional provider-agnostic Redis. QR bot binding, persona and sticker hubs, long-term memory, Chatflow orchestration, an isolated AI tools gateway, and multi-node fleet ops — all in one stack.",
       heroCtaDeploy: "Quick Deploy",
@@ -150,7 +159,8 @@
       pillar4Title: "Multi-Node Fleet",
       pillar4Desc: "CF Worker load balancing, lease rebalancing, and delta OTA updates",
       featKicker: "Capabilities",
-      featTitle: "From QR binding to multi-node ops in one cohesive stack",
+      featTitleMain: "From QR binding to fleet ops.",
+      featTitleSub: "One cohesive stack.",
       featLead: "Engineered for personal and team self-hosting with expressive chat pacing, strict egress isolation, and operational clarity.",
       f1Title: "QR Binding & Whitelist",
       f1Desc:
@@ -171,7 +181,8 @@
       f6Desc:
         "Bind LINUX DO accounts for @username zero-LLM WeChat relay. /admin ships daily token stats, hot runtime settings, broadcasts, node weights, and delta OTA.",
       archKicker: "Architecture & Storage",
-      archTitle: "Two-tier storage with zero vendor lock-in",
+      archTitleMain: "Two-tier storage.",
+      archTitleSub: "Zero vendor lock-in.",
       archLead: "Start on PostgreSQL alone for single-node simplicity, then attach any self-hosted or managed Redis / Valkey server when scaling out.",
       archSingleBtn: "Single-Node · Zero Redis",
       archFleetBtn: "Multi-Node Fleet",
@@ -197,7 +208,8 @@
       toolsProviders:
         "Hugging Face Spaces or self-hosted Docker. Search backends: DuckDuckGo (default), SearXNG, Tavily, Parallel Search MCP (keyless).",
       deployKicker: "Quick Deploy",
-      deployTitle: "Up and running in minutes",
+      deployTitleMain: "Up and running in minutes.",
+      deployTitleSub: "Ready to scale out.",
       deployLead: "Ships with a hardened PostgreSQL service and readiness probe, plus optional Redis and tools gateway profiles or local pnpm development.",
       deployTabDocker: "Docker Compose",
       deployTabRedis: "Compose + Redis / Tools",
@@ -208,7 +220,8 @@
       deployCalloutHtml:
         'Use <code>docker compose down</code> for routine restarts. <strong>Never</strong> run <code>docker compose down -v</code> with the bundled PostgreSQL service, as it deletes the <code>wechat-ai-pgdata</code> volume.',
       docsKicker: "Documentation",
-      docsTitle: "Guides & operations references",
+      docsTitleMain: "Guides & operations docs.",
+      docsTitleSub: "Maintained alongside code.",
       docsLead: "All documentation is maintained alongside the codebase on GitHub, covering storage choices, deployment topologies, API contracts, and runbooks.",
       doc1: "PostgreSQL primary storage & optional provider-agnostic Redis setup and tuning",
       doc2: "Single-node & multi-node Docker deployment, reverse proxies, and delta OTA",
@@ -219,7 +232,8 @@
       doc7: "Operations runbook: proactive outreach, P2P relay, broadcasts, backups, and troubleshooting",
       doc8: "Cloudflare Worker multi-origin load balancing, health probes, and edge setup",
       contactKicker: "Community & Contact",
-      contactTitle: "Join the community or reach out for partnerships",
+      contactTitleMain: "Join the community.",
+      contactTitleSub: "Or reach out directly.",
       contactLead: "Open issues or chat with fellow self-hosters on GitHub and Telegram. For advertising, sponsorships, or business inquiries, send us an email directly.",
       commTitle: "Open-Source Community",
       commDesc: "Browse source code, track releases, or discuss deployment tips with the community.",
@@ -467,7 +481,7 @@ DATABASE_URL=postgresql://... REDIS_URL=redis://... pnpm db:from-redis -- --veri
     const next = theme === "dark" ? "dark" : "light";
     document.documentElement.setAttribute("data-theme", next);
     const meta = $("themeColor");
-    if (meta) meta.setAttribute("content", next === "dark" ? "#0b0e14" : "#f7f8fa");
+    if (meta) meta.setAttribute("content", next === "dark" ? "#000000" : "#fbfbfd");
     try {
       localStorage.setItem("wa_site_theme", next);
     } catch (_) {}
@@ -498,12 +512,12 @@ DATABASE_URL=postgresql://... REDIS_URL=redis://... pnpm db:from-redis -- --veri
   }
 
   function createStickerArtSvg() {
-    return `<svg width="40" height="40" viewBox="0 0 48 48" fill="none" aria-hidden="true">
-      <circle cx="24" cy="24" r="19" fill="#2ea3ff" fill-opacity="0.16" stroke="#0071e3" stroke-width="2.2"/>
+    return `<svg width="38" height="38" viewBox="0 0 48 48" fill="none" aria-hidden="true">
+      <circle cx="24" cy="24" r="19" fill="#2997ff" fill-opacity="0.14" stroke="#0071e3" stroke-width="2.2"/>
       <circle cx="17.5" cy="20.5" r="2.2" fill="#0071e3"/>
       <circle cx="30.5" cy="20.5" r="2.2" fill="#0071e3"/>
       <path d="M16.5 28.5c2 3.2 4.6 4.8 7.5 4.8s5.5-1.6 7.5-4.8" stroke="#0071e3" stroke-width="2.4" stroke-linecap="round"/>
-      <path d="M35 8l1.2 3.4L39.6 12.6l-3.4 1.2L35 17.2l-1.2-3.4-3.4-1.2 3.4-1.2L35 8z" fill="#07c160"/>
+      <path d="M35 8l1.2 3.4L39.6 12.6l-3.4 1.2L35 17.2l-1.2-3.4-3.4-1.2 3.4-1.2L35 8z" fill="#30d158"/>
     </svg>`;
   }
 
@@ -626,7 +640,7 @@ DATABASE_URL=postgresql://... REDIS_URL=redis://... pnpm db:from-redis -- --veri
     $("archFleetBtn").setAttribute("aria-pressed", currentArch === "fleet" ? "true" : "false");
 
     const rows = ARCH_TOPOLOGIES[currentArch][currentLang];
-    const arrowSvg = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg>`;
+    const arrowSvg = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg>`;
 
     const container = $("archDiagram");
     container.innerHTML = rows
@@ -680,6 +694,30 @@ DATABASE_URL=postgresql://... REDIS_URL=redis://... pnpm db:from-redis -- --veri
     } catch (_) {
       return false;
     }
+  }
+
+  function initScrollChrome() {
+    const header = $("site-header");
+    const navLinks = Array.from(document.querySelectorAll(".nav-links a[href^='#']"));
+    const sections = navLinks
+      .map((a) => document.querySelector(a.getAttribute("href")))
+      .filter(Boolean);
+
+    const onScroll = () => {
+      if (header) header.classList.toggle("is-scrolled", window.scrollY > 40);
+      if (!sections.length) return;
+      const pivot = window.scrollY + 140;
+      let activeId = "";
+      sections.forEach((sec) => {
+        if (sec.offsetTop <= pivot) activeId = sec.id;
+      });
+      navLinks.forEach((a) => {
+        a.classList.toggle("is-active", a.getAttribute("href") === `#${activeId}`);
+      });
+    };
+
+    window.addEventListener("scroll", onScroll, { passive: true });
+    onScroll();
   }
 
   function bindEvents() {
@@ -743,8 +781,14 @@ DATABASE_URL=postgresql://... REDIS_URL=redis://... pnpm db:from-redis -- --veri
       }, 2000);
     });
 
+    const siteHeader = $("site-header");
     const mobileBtn = $("mobileMenuBtn");
     const mobileDrawer = $("mobileDrawer");
+    const syncDrawerTop = () => {
+      if (!siteHeader || !mobileDrawer) return;
+      const bottom = Math.max(52, Math.round(siteHeader.getBoundingClientRect().bottom));
+      mobileDrawer.style.top = `${bottom}px`;
+    };
     const closeDrawer = () => {
       mobileDrawer.classList.remove("open");
       mobileDrawer.setAttribute("aria-hidden", "true");
@@ -753,10 +797,15 @@ DATABASE_URL=postgresql://... REDIS_URL=redis://... pnpm db:from-redis -- --veri
 
     mobileBtn.addEventListener("click", () => {
       const opening = !mobileDrawer.classList.contains("open");
+      if (opening) syncDrawerTop();
       mobileDrawer.classList.toggle("open", opening);
       mobileDrawer.setAttribute("aria-hidden", opening ? "false" : "true");
       mobileBtn.setAttribute("aria-expanded", opening ? "true" : "false");
     });
+
+    window.addEventListener("scroll", () => {
+      if (mobileDrawer.classList.contains("open")) syncDrawerTop();
+    }, { passive: true });
 
     mobileDrawer.querySelectorAll("a").forEach((a) => {
       a.addEventListener("click", closeDrawer);
@@ -764,6 +813,7 @@ DATABASE_URL=postgresql://... REDIS_URL=redis://... pnpm db:from-redis -- --veri
 
     window.addEventListener("resize", () => {
       if (window.innerWidth > 1020) closeDrawer();
+      else if (mobileDrawer.classList.contains("open")) syncDrawerTop();
     });
   }
 
@@ -782,7 +832,7 @@ DATABASE_URL=postgresql://... REDIS_URL=redis://... pnpm db:from-redis -- --veri
           }
         });
       },
-      { threshold: 0.12, rootMargin: "0px 0px -24px 0px" }
+      { threshold: 0.08, rootMargin: "0px 0px -24px 0px" }
     );
     nodes.forEach((n) => io.observe(n));
   }
@@ -792,5 +842,6 @@ DATABASE_URL=postgresql://... REDIS_URL=redis://... pnpm db:from-redis -- --veri
   renderDeploy("docker");
   playScenario("roleplay", true);
   bindEvents();
+  initScrollChrome();
   initReveal();
 })();
